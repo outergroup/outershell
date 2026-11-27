@@ -90,6 +90,7 @@ private let legacyContainerBaseImagePrefix = "outershell/container-base:"
 private let legacyBootstrapCopyLine = "COPY --chmod=0755 .outershell/bootstrap/ /tmp/outershell-bootstrap/"
 private let legacyBootstrapRunLine = "RUN /tmp/outershell-bootstrap/install.sh && rm -rf /tmp/outershell-bootstrap"
 private let containerInitPath = "/usr/local/bin/outershell-container-init"
+private let containerStopTimeoutSeconds = "30"
 private let containerRuntimeArguments = [
     "--entrypoint", containerInitPath,
     "--user", "0",
@@ -1747,7 +1748,7 @@ final class SafeSpaceManager: @unchecked Sendable {
                 if sourceWasRunning {
                     try self.requireSuccess(
                         try self.runRuntime(source, [
-                            "stop", "--time", "15", self.containerName(source.id)
+                            "stop", "--time", containerStopTimeoutSeconds, self.containerName(source.id)
                         ]),
                         action: "pause the source container"
                     )
@@ -2316,7 +2317,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             if sourceWasRunning {
                 try requireSuccess(
                     try runRuntime(source, [
-                        "stop", "--time", "15", containerName(source.id)
+                        "stop", "--time", containerStopTimeoutSeconds, containerName(source.id)
                     ]),
                     action: "pause the current container"
                 )
@@ -2351,7 +2352,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             if !sourceWasRunning {
                 try requireSuccess(
                     try runRuntime(target, [
-                        "stop", "--time", "10", containerName(target.id)
+                        "stop", "--time", containerStopTimeoutSeconds, containerName(target.id)
                     ]),
                     action: "restore the container state"
                 )
@@ -2501,6 +2502,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             "--cpus", String(runnableResources(record).cpus),
             "--memory", "\(runnableResources(record).memoryInMB)m",
             "--init",
+            "--stop-timeout", containerStopTimeoutSeconds,
         ] + containerRuntimeArguments + [
             "--label", "org.outershell.container-id=\(record.id.uuidString)"
         ]
@@ -2548,16 +2550,11 @@ final class SafeSpaceManager: @unchecked Sendable {
         let previousState = try runtimeState(record)
         cancelAppEventMonitor(for: record.id)
         closePublishedForwards(record.id)
-        if previousState != "absent" {
-            let deletion = try removeRuntimeContainer(record, force: true)
-            if deletion.status != 0 && !runtimeObjectIsMissing(deletion) {
-                try requireSuccess(deletion, action: "update the container")
-            }
-        }
+        try removeRuntimeContainerForReplacement(record)
         try createRuntimeContainer(record, imageReference: imageReference)
         if previousState == "stopped" {
             try requireSuccess(
-                try runRuntime(record, ["stop", "--time", "10", containerName(record.id)]),
+                try runRuntime(record, ["stop", "--time", containerStopTimeoutSeconds, containerName(record.id)]),
                 action: "restore the container state"
             )
         }
@@ -2665,7 +2662,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         cancelAppEventMonitor(for: record.id)
         closePublishedForwards(record.id)
         try requireSuccess(
-            try runRuntime(record, ["stop", "--time", "10", containerName(record.id)]),
+            try runRuntime(record, ["stop", "--time", containerStopTimeoutSeconds, containerName(record.id)]),
             action: "stop the container"
         )
     }
@@ -2847,6 +2844,9 @@ final class SafeSpaceManager: @unchecked Sendable {
         cancelAppEventMonitor(for: record.id)
         closePublishedForwards(record.id)
         if recordOwnsContainer(record) {
+            if try runtimeState(record) == "running" {
+                _ = try runRuntime(record, ["stop", "--time", containerStopTimeoutSeconds, containerName(record.id)])
+            }
             let result = try removeRuntimeContainer(record, force: true)
             if result.status != 0 && !runtimeObjectIsMissing(result) {
                 try requireSuccess(result, action: "delete the container")
@@ -3443,7 +3443,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         guard state != "absent" else { return }
 
         if state != "stopped" {
-            let stop = try runRuntime(record, ["stop", "--time", "15", name])
+            let stop = try runRuntime(record, ["stop", "--time", containerStopTimeoutSeconds, name])
             if stop.status != 0 {
                 let currentState = try runtimeState(record)
                 if currentState != "stopped" {

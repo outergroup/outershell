@@ -18,13 +18,15 @@ for name in names:
     methods.append(match.group().replace("private func", "func", 1))
 structs = "\n".join(re.search(r"private struct " + name + r" \{.*?^}", source, re.M | re.S).group().replace("private struct", "struct", 1)
                     for name in ["CreateFieldLayout", "CreateTextLineFragment"])
-layout_class = source[source.index("private final class DockerfileTextLayout"):source.index("private final class DockerfileTextTileLayer")].replace("private final class", "final class")
-structs = layout_class + structs
 fixture = r''' 
 import AppKit
 import QuartzCore
 import CoreText
 STRUCTS
+final class CodeEditor {
+    let layer = CALayer()
+    func accessibilityTextResult(query: OuterframeAccessibilityTextQuery, range: NSRange, point: CGPoint) -> OuterframeAccessibilityTextResult? { nil }
+}
 final class Fixture {
     let rootLayer = CALayer()
     let createLayer = CALayer()
@@ -32,11 +34,9 @@ final class Fixture {
     var accessibilityCurrentNodes: [UInt32: OuterframeAccessibilityNode] = [:]
     var editorInputFieldFrame = CGRect(x: 10, y: 20, width: 100, height: 48)
     var editorInputTextFrame = CGRect(x: 10, y: 20, width: 100, height: 48)
-    var isDockerfileFragmentPrompt = true
-    var usesUnwrappedDockerfile = false
+    var isDockerfilePrompt = true
     var editorLineHeight: CGFloat = 16
-    var editorTextScale: CGFloat = 1
-    func cachedDockerfileLayout(for text: String) -> DockerfileTextLayout { DockerfileTextLayout(text: text) }
+    func codeEditor(forTextTarget target: String) -> CodeEditor? { nil }
     var createFieldLayouts: [String: CreateFieldLayout] = [:]
     METHODS
 }
@@ -61,7 +61,7 @@ f.editorInputTextFrame.size.width = 24
 precondition(query(.lineForIndex, NSRange(location: 7, length: 0))!.index > 1)
 precondition(query(.rangeForLine, NSRange(location: 999, length: 0)) == nil)
 f.accessibilityCurrentNodes[1] = OuterframeAccessibilityNode(identifier: 1, role: .textField, frame: f.editorInputFieldFrame, value: "")
-f.isDockerfileFragmentPrompt = false
+f.isDockerfilePrompt = false
 precondition(query(.frameForRange)?.frame.width == 1)
 precondition(query(.rangeForLine)?.range == NSRange(location: 0, length: 0))
 f.rootLayer.addSublayer(f.createLayer)

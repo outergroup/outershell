@@ -1906,7 +1906,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       <div class="form-grid">
         <div class="field"><label for="bash-name">Display name</label><input id="bash-name" name="name" placeholder="My server" required></div>
         <div class="field"><label for="bash-id">Identifier</label><input id="bash-id" class="mono" name="identifier" placeholder="my-server" aria-describedby="bash-id-help" required><span id="bash-id-help" class="field-note">Names the app’s service and files.</span></div>
-        <div class="field full"><label for="bash-command">${windowsCommands ? "Command Prompt commands (cmd.exe)" : "Bash commands"}</label><textarea id="bash-command" name="command" placeholder="${windowsCommands ? "cd /d C:\\dev\\my-app&#10;npm start" : "cd ~/dev/my-app&#10;npm start"}" required></textarea></div>
+        <div class="full">${codeEditorHTML({ id: "bash-command", name: "command", label: windowsCommands ? "Command Prompt commands (cmd.exe)" : "Bash commands", placeholder: windowsCommands ? "cd /d C:\\dev\\my-app\nnpm start" : "cd ~/dev/my-app\nnpm start", required: true })}</div>
         <div class="field"><label for="bash-transport">Connection</label><select id="bash-transport" name="frontendTransport">${windowsAdministrator ? "" : '<option value="port">TCP port</option>'}${windowsCommands ? '<option value="namedPipe">Named pipe</option>' : '<option value="unixSocket">Unix socket</option>'}</select></div>
         <div class="field" data-transport="port"><label for="bash-port">Port</label><input id="bash-port" class="mono" name="port" inputmode="numeric" placeholder="4000" required></div>
         <div class="field" data-transport="${windowsCommands ? "namedPipe" : "unixSocket"}" hidden><label for="bash-socket">${windowsCommands ? "Named pipe path" : "Socket path"}</label><input id="bash-socket" class="mono" name="socketPath" placeholder="${windowsAdministrator ? String.raw`\\.\pipe\my-app.s-1-5-32-544` : windowsCommands ? String.raw`\\.\pipe\my-app` : "/run/user/1000/my-app.sock"}"></div>
@@ -1960,6 +1960,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     transport.addEventListener("change", updateTransport);
     updateTransport();
     dialog.querySelector("#bash-form").addEventListener("submit", submitBashForm);
+    configureCodeEditor(dialog.querySelector("#bash-form [data-code-editor]"));
   }
 
   async function submitBashForm(event) {
@@ -2384,12 +2385,21 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     });
   }
 
-  function configureDockerfileZoom(form) {
-    const editor = form.elements.dockerfile;
-    const smaller = form.querySelector("[data-dockerfile-smaller]");
-    const larger = form.querySelector("[data-dockerfile-larger]");
-    const reset = form.querySelector("[data-dockerfile-reset]");
-    const key = "outershell.dockerfileTextScale", minimum = .25, maximum = 3;
+  function codeEditorHTML({ id, name, label, value = "", placeholder = "", required = false }) {
+    return `<div class="code-editor" data-code-editor><div class="code-editor-toolbar"><label for="${id}">${escapeHTML(label)}</label><div class="code-editor-tools"><div class="code-editor-zoom" role="group" aria-label="${escapeHTML(label)} text size"><span>Pinch to resize text</span><button type="button" data-code-smaller aria-label="Smaller text">A−</button><button type="button" data-code-reset title="Reset text size">100%</button><button type="button" data-code-larger aria-label="Larger text">A+</button></div><button type="button" class="code-editor-find-button" data-code-find aria-label="Find" title="Find (⌘F)"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.35-4.35"/></svg></button></div></div><div class="code-find-bar" role="search" aria-label="Find in ${escapeHTML(label)}" hidden><input type="text" data-code-find-input placeholder="Find" aria-label="Find in ${escapeHTML(label)}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="search"><span class="code-find-status" data-code-find-status role="status" aria-live="polite"></span><button type="button" data-code-find-previous aria-label="Previous match" title="Previous match (⇧⌘G)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button><button type="button" data-code-find-next aria-label="Next match" title="Next match (⌘G)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button><button type="button" class="code-find-done" data-code-find-done>Done</button></div><div class="field code-editor-field"><textarea id="${id}" name="${name}" class="code-editor-text" placeholder="${escapeHTML(placeholder)}" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off"${required ? " required" : ""}>${escapeHTML(value)}</textarea></div></div>`;
+  }
+
+  function configureCodeEditor(root) {
+    configureCodeEditorZoom(root);
+    configureCodeEditorFind(root);
+  }
+
+  function configureCodeEditorZoom(root) {
+    const editor = root.querySelector("textarea");
+    const smaller = root.querySelector("[data-code-smaller]");
+    const larger = root.querySelector("[data-code-larger]");
+    const reset = root.querySelector("[data-code-reset]");
+    const key = "outershell.codeEditorTextScale", minimum = .25, maximum = 3;
     let scale = window.matchMedia("(any-pointer: coarse)").matches ? .5 : 1;
     let frame = null, pending = null, saveTimer = null, touchPinch = null, gesturePinch = null;
     try {
@@ -2406,8 +2416,9 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       const left = (editor.scrollLeft + anchorX) * next / scale - anchorX;
       const top = (editor.scrollTop + anchorY) * next / scale - anchorY;
       scale = next;
-      editor.style.setProperty("--dockerfile-text-scale", String(scale));
+      root.style.setProperty("--code-editor-text-scale", String(scale));
       editor.scrollLeft = left; editor.scrollTop = top;
+      editor.dispatchEvent(new Event("scroll"));
       reset.textContent = `${Math.round(scale * 100)}%`;
       reset.setAttribute("aria-label", `Text size ${Math.round(scale * 100)}%. Reset to 100%.`);
       smaller.disabled = scale <= minimum; larger.disabled = scale >= maximum;
@@ -2475,6 +2486,179 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       if (gesturePinch) { gesturePinch = null; flush(); persist(); }
     }, { passive: false });
     apply(scale);
+  }
+
+  function configureCodeEditorFind(root) {
+    const editor = root.querySelector("textarea");
+    const bar = root.querySelector(".code-find-bar");
+    const input = root.querySelector("[data-code-find-input]");
+    const status = root.querySelector("[data-code-find-status]");
+    const previous = root.querySelector("[data-code-find-previous]");
+    const next = root.querySelector("[data-code-find-next]");
+    const overlay = document.createElement("div");
+    overlay.className = "code-find-highlights";
+    overlay.setAttribute("aria-hidden", "true");
+    editor.after(overlay);
+    let matches = [], query = "", current = -1, origin = { start: 0, end: 0, direction: "none" }, folded = null, frame = null;
+    const isOpen = () => !bar.hidden;
+    const isShown = () => editor.isConnected && editor.getClientRects().length > 0;
+    const foldText = text => {
+      const chunks = [], starts = [], ends = [];
+      for (let i = 0; i < text.length;) {
+        const code = text.codePointAt(i), size = code > 0xffff ? 2 : 1;
+        const piece = code < 128 ? (code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : text[i]) : text.slice(i, i + size).normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+        for (let k = 0; k < piece.length; k++) { starts.push(i); ends.push(i + size); }
+        chunks.push(piece); i += size;
+      }
+      return { source: text, text: chunks.join(""), starts, ends };
+    };
+    const selectedIndex = () => {
+      const start = editor.selectionStart, end = editor.selectionEnd;
+      let low = 0, high = matches.length;
+      while (low < high) { const middle = (low + high) >> 1; if (matches[middle].start < start) low = middle + 1; else high = middle; }
+      return matches[low]?.start === start && matches[low].end === end ? low : -1;
+    };
+    const compute = () => {
+      query = input.value; matches = []; current = -1;
+      const text = editor.value, needle = foldText(query).text;
+      if (!needle) return;
+      if (folded?.source !== text) folded = foldText(text);
+      for (let at = folded.text.indexOf(needle); at >= 0; at = folded.text.indexOf(needle, at + needle.length)) {
+        const start = folded.starts[at];
+        let end = folded.ends[at + needle.length - 1];
+        while (end < text.length && /\p{M}/u.test(text[end])) end++;
+        if (matches.length && start < matches[matches.length - 1].end) continue;
+        matches.push({ start, end });
+      }
+      current = selectedIndex();
+    };
+    const updateStatus = () => {
+      status.textContent = !query ? "" : !matches.length ? "No matches" : current >= 0 ? `${current + 1} of ${matches.length}` : matches.length === 1 ? "1 match" : `${matches.length} matches`;
+      previous.disabled = next.disabled = !matches.length;
+    };
+    const syncScroll = () => { overlay.scrollTop = editor.scrollTop; overlay.scrollLeft = editor.scrollLeft; };
+    const render = () => {
+      if (frame !== null) { cancelAnimationFrame(frame); frame = null; }
+      if (!isOpen() || !matches.length) { overlay.removeAttribute("style"); overlay.replaceChildren(); return; }
+      const style = getComputedStyle(editor);
+      overlay.removeAttribute("style");
+      for (const name of ["font-family", "font-size", "font-weight", "font-style", "font-variant-ligatures", "line-height", "letter-spacing", "word-spacing", "tab-size", "white-space", "overflow-wrap", "word-break", "text-indent", "text-transform", "padding-top", "padding-right", "padding-bottom", "padding-left", "border-top-width", "border-right-width", "border-bottom-width", "border-left-width", "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "box-sizing", "direction"]) {
+        overlay.style.setProperty(name, style.getPropertyValue(name));
+      }
+      Object.assign(overlay.style, { display: "block", left: editor.offsetLeft + "px", top: editor.offsetTop + "px", width: editor.offsetWidth + "px", height: editor.offsetHeight + "px", borderColor: "transparent" });
+      const text = editor.value, fragment = document.createDocumentFragment();
+      let last = 0;
+      for (const [index, match] of matches.entries()) {
+        fragment.append(text.slice(last, match.start));
+        const mark = document.createElement("mark");
+        mark.textContent = text.slice(match.start, match.end);
+        if (index === current) mark.className = "current";
+        fragment.append(mark);
+        last = match.end;
+      }
+      fragment.append(text.slice(last) + "\u200b");
+      overlay.replaceChildren(fragment);
+      syncScroll();
+    };
+    const schedule = () => { if (isOpen() && frame === null) frame = requestAnimationFrame(() => { frame = null; render(); }); };
+    const reveal = () => {
+      const mark = overlay.querySelector("mark.current");
+      if (!mark) return;
+      const bounds = overlay.getBoundingClientRect(), rect = mark.getBoundingClientRect(), inset = 24;
+      const clientTop = bounds.top + editor.clientTop, clientBottom = clientTop + editor.clientHeight;
+      const clientLeft = bounds.left + editor.clientLeft, clientRight = clientLeft + editor.clientWidth;
+      if (rect.top < clientTop + inset || rect.bottom > clientBottom - inset) editor.scrollTop += rect.top - (clientTop + Math.max(0, (editor.clientHeight - rect.height) / 2));
+      if (rect.left < clientLeft + inset) editor.scrollLeft -= clientLeft + inset - rect.left;
+      else if (rect.right > clientRight - inset) editor.scrollLeft += rect.right - clientRight + inset;
+      syncScroll();
+    };
+    const select = index => {
+      current = index;
+      const match = matches[index];
+      editor.setSelectionRange(match.start, match.end, "forward");
+      render(); reveal(); updateStatus();
+    };
+    const restoreOrigin = () => {
+      const length = editor.value.length;
+      editor.setSelectionRange(Math.min(origin.start, length), Math.min(origin.end, length), origin.direction);
+      current = -1; render(); updateStatus();
+    };
+    const searchFromOrigin = () => {
+      compute();
+      if (!matches.length) { restoreOrigin(); return; }
+      const index = matches.findIndex(match => match.start >= origin.start);
+      select(index < 0 ? 0 : index);
+    };
+    const captureOrigin = () => { origin = { start: editor.selectionStart, end: editor.selectionEnd, direction: editor.selectionDirection }; };
+    const seedFromSelection = () => {
+      const selected = editor.value.slice(editor.selectionStart, editor.selectionEnd);
+      if (selected && !/[\r\n]/.test(selected)) input.value = selected;
+    };
+    const open = seed => {
+      if (editor.disabled) return;
+      const wasOpen = isOpen();
+      if (!wasOpen || document.activeElement !== input) captureOrigin();
+      if (seed && document.activeElement !== input) seedFromSelection();
+      bar.hidden = false;
+      input.focus({ preventScroll: true }); input.select();
+      if (!wasOpen || input.value !== query || selectedIndex() < 0) searchFromOrigin();
+      else { current = selectedIndex(); render(); updateStatus(); }
+    };
+    const close = () => {
+      if (!isOpen()) return;
+      const focusEditor = bar.contains(document.activeElement) || document.activeElement === document.body;
+      if (frame !== null) { cancelAnimationFrame(frame); frame = null; }
+      bar.hidden = true; render();
+      if (focusEditor && !editor.disabled) editor.focus({ preventScroll: true });
+    };
+    const step = direction => {
+      if (editor.disabled) return;
+      if (!input.value) { open(false); return; }
+      bar.hidden = false; compute();
+      if (!matches.length) { render(); updateStatus(); return; }
+      const start = editor.selectionStart, end = editor.selectionEnd;
+      let index = current;
+      if (index >= 0) index = (index + direction + matches.length) % matches.length;
+      else if (direction < 0) { index = matches.findLastIndex(match => match.start < start); if (index < 0) index = matches.length - 1; }
+      else { index = matches.findIndex(match => match.start >= end); if (index < 0) index = 0; }
+      select(index);
+      origin = { start: matches[index].start, end: matches[index].end, direction: "forward" };
+    };
+    const useSelection = () => {
+      if (editor.disabled) return;
+      seedFromSelection();
+      if (isOpen()) { captureOrigin(); searchFromOrigin(); }
+      else { compute(); updateStatus(); }
+    };
+    input.addEventListener("input", () => { if (isOpen()) searchFromOrigin(); });
+    input.addEventListener("keydown", event => {
+      if (event.key !== "Enter" || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) return;
+      event.preventDefault(); step(event.shiftKey ? -1 : 1);
+    });
+    for (const button of [previous, next]) button.addEventListener("pointerdown", event => {
+      if (document.activeElement === input || document.activeElement === editor) event.preventDefault();
+    });
+    previous.addEventListener("click", () => step(-1));
+    next.addEventListener("click", () => step(1));
+    root.querySelector("[data-code-find-done]").addEventListener("click", close);
+    root.querySelector("[data-code-find]").addEventListener("click", () => open(true));
+    editor.addEventListener("input", () => { if (isOpen() && query) { compute(); updateStatus(); schedule(); } });
+    editor.addEventListener("scroll", syncScroll);
+    for (const type of ["select", "keyup", "pointerup", "focus", "blur"]) editor.addEventListener(type, () => {
+      if (!isOpen() || !matches.length) return;
+      const index = selectedIndex();
+      if (index !== current) { current = index; updateStatus(); schedule(); }
+    });
+    new ResizeObserver(schedule).observe(editor);
+    new MutationObserver(schedule).observe(root, { attributes: true, attributeFilter: ["style"] });
+    (root.closest(".dialog") || document).addEventListener("keydown", event => {
+      if (event.defaultPrevented || event.isComposing || editor.disabled || !isShown()) return;
+      const key = event.key.toLowerCase(), command = (event.metaKey || event.ctrlKey) && !event.altKey;
+      if (command && !event.shiftKey && key === "f") { event.preventDefault(); open(true); }
+      else if (command && key === "g" && (isOpen() || root.contains(document.activeElement))) { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
+      else if (event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey && key === "e" && root.contains(document.activeElement)) { event.preventDefault(); useSelection(); }
+      else if (event.key === "Escape" && isOpen() && root.contains(document.activeElement)) { event.preventDefault(); event.stopPropagation(); close(); }
+    });
   }
 
   function mountDisplayName(hostPath, guestPath) {
@@ -2695,7 +2879,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
         <label class="field">Name<input name="name" value="${escapeHTML(workspace.name)}" required></label>
         <div class="configuration-tabs" role="tablist" aria-label="Container configuration">${tabs.map(([key, label], index) => `<button type="button" role="tab" id="config-tab-${key}" aria-controls="config-panel-${key}" aria-selected="${index === 0}" data-config-tab="${key}">${label}</button>`).join("")}</div>
         <div class="configuration-content">
-        <section role="tabpanel" id="config-panel-dockerfile" aria-labelledby="config-tab-dockerfile" data-config-panel="dockerfile"><div class="dockerfile-toolbar"><label for="container-dockerfile">Dockerfile</label><div class="dockerfile-zoom" role="group" aria-label="Dockerfile text size"><span>Pinch to resize text</span><button type="button" data-dockerfile-smaller aria-label="Smaller Dockerfile text">A−</button><button type="button" data-dockerfile-reset title="Reset text size">100%</button><button type="button" data-dockerfile-larger aria-label="Larger Dockerfile text">A+</button></div></div><div class="field"><textarea id="container-dockerfile" name="dockerfile" class="dockerfile-editor" spellcheck="false" autocapitalize="off" autocorrect="off">${escapeHTML(definition.containerfile)}</textarea></div></section>
+        <section role="tabpanel" id="config-panel-dockerfile" aria-labelledby="config-tab-dockerfile" data-config-panel="dockerfile">${codeEditorHTML({ id: "container-dockerfile", name: "dockerfile", label: "Dockerfile", value: definition.containerfile })}</section>
         <section role="tabpanel" id="config-panel-agent" aria-labelledby="config-tab-agent" data-config-panel="agent" hidden>${codingAgent}</section>
         <section role="tabpanel" id="config-panel-mounts" aria-labelledby="config-tab-mounts" data-config-panel="mounts" hidden><div class="mounts-heading"><div><h3>Folder mounts</h3><p>${agentConnection().local ? "Share a folder with this container." : "Make an existing server folder available inside this container."}</p></div><button class="secondary-button" type="button" data-add-row="mounts"><span aria-hidden="true">＋</span> Add folder mount</button></div><div class="mount-list" data-rows="mounts">${(workspace.mounts || []).filter(mount => !mount.isInfrastructure).map(mount => configurationRow("mounts", mount)).join("")}</div><p class="mount-empty">No folder mounts yet. Add a folder to share files with this container.</p>${infrastructure.length ? `<details class="managed-mounts"><summary>Managed by Outer Shell <span>(${infrastructure.length})</span></summary><p>These folders support the container and are managed automatically.</p><div class="managed-mount-list">${infrastructure.map(mount => `<div><code>${escapeHTML(mount.hostPath)}</code><span aria-hidden="true">→</span><code>${escapeHTML(mount.guestPath)}</code></div>`).join("")}</div></details>` : ""}</section>
         <section role="tabpanel" id="config-panel-environment" aria-labelledby="config-tab-environment" data-config-panel="environment" hidden><div data-rows="environment">${(definition.environment || []).map(value => configurationRow("environment", value)).join("")}</div><button type="button" data-add-row="environment">Add variable</button></section>
@@ -2705,7 +2889,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
         </div>
       </div><footer class="dialog-footer"><p class="field-note container-rebuild-note">Rebuilding restarts the container. Changes outside its Dockerfile, persistent data, and mounted folders are not retained.</p><button type="button" data-action="close-dialog">Close</button><button type="submit" value="save">Save</button><button class="primary-button" type="submit" value="rebuild">Save &amp; rebuild</button></footer></form>`, "wide container-editor");
     const form = dialog.querySelector("form");
-    configureDockerfileZoom(form);
+    configureCodeEditor(form.querySelector("[data-code-editor]"));
     form.addEventListener("click", event => {
       const tab = event.target.closest("[data-config-tab]");
       if (tab) {

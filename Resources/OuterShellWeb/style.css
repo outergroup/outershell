@@ -926,7 +926,6 @@ h1 { margin: 0; font-size: clamp(30px, 5vw, 45px); line-height: 1.05; letter-spa
 .configuration-tabs { display: flex; gap: 4px; overflow-x: auto; margin: 14px 0; border-bottom: 1px solid var(--line); }
 .configuration-tabs button { flex-shrink: 0; min-height: 30px; padding: 3px 9px; border: 0; border-radius: 4px 4px 0 0; background: transparent; font-size: 12px; }
 .configuration-tabs [aria-selected="true"] { background: var(--accent-soft); color: var(--accent-strong); }
-.field .dockerfile-editor { min-height: 300px; tab-size: 4; white-space: pre; overflow-wrap: normal; }
 .configuration-row { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
 .configuration-row .field { flex: 1 1 140px; margin: 0; }
 .configuration-row > button { min-height: 28px; margin-bottom: 2px; }
@@ -1329,7 +1328,7 @@ h1 { margin: 0; font-size: clamp(30px, 5vw, 45px); line-height: 1.05; letter-spa
   .container-editor .container-form > .dialog-body { display: block; padding: 16px 16px 0; }
   .container-editor .configuration-content { overflow: visible; padding-bottom: 16px; scrollbar-gutter: auto; }
   .container-editor .dialog-footer { position: static; padding: 14px 16px; }
-  .container-editor .field .dockerfile-editor { min-height: 180px; height: max(180px, calc(var(--container-viewport-height, 100dvh) * .65)); }
+  #dialog-layer .container-editor .field textarea.code-editor-text { min-height: 180px; height: max(180px, calc(var(--container-viewport-height, 100dvh) * .65)); }
 }
 
 @media (max-width: 680px) {
@@ -1338,20 +1337,44 @@ h1 { margin: 0; font-size: clamp(30px, 5vw, 45px); line-height: 1.05; letter-spa
 
 html, body { touch-action: pan-x pan-y; }
 body .container-editor { touch-action: pan-x pan-y; }
-#dialog-layer .container-editor textarea.dockerfile-editor { font-size: calc(16px * var(--dockerfile-text-scale, 1)); line-height: 1.5; touch-action: pan-x pan-y; }
-.dockerfile-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
-.dockerfile-toolbar > label { font-size: 13px; font-weight: 500; }
-.dockerfile-zoom { display: flex; align-items: center; gap: 4px; }
-.dockerfile-zoom > span { margin-right: 8px; color: var(--muted); font-size: 11px; }
-.dockerfile-zoom button { min-height: 30px; padding: 4px 8px; font-size: 12px; background: var(--panel-strong); }
-.dockerfile-zoom [data-dockerfile-reset] { min-width: 55px; font-variant-numeric: tabular-nums; }
+.code-editor-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 8px; }
+.code-editor-toolbar > label { font-size: 13px; font-weight: 500; }
+.code-editor-tools { display: flex; align-items: center; gap: 4px; }
+.code-editor-zoom { display: flex; align-items: center; gap: 4px; }
+.code-editor-zoom > span { margin-right: 8px; color: var(--muted); font-size: 11px; }
+.code-editor-tools button { min-height: 30px; padding: 4px 8px; font-size: 12px; background: var(--panel-strong); }
+.code-editor-zoom [data-code-reset] { min-width: 55px; font-variant-numeric: tabular-nums; }
+.code-editor-find-button { display: flex; align-items: center; justify-content: center; min-width: 34px; margin-left: 4px; }
+.code-editor svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.code-find-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; padding: 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-solid); }
+.code-find-bar[hidden] { display: none; }
+.code-find-bar input { flex: 1; min-width: 0; max-width: 420px; height: 30px; min-height: 30px; padding: 0 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg); color: var(--text); font-size: 13px; }
+.code-find-status { flex: none; min-width: 5.5em; color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.code-find-bar button { flex: none; display: flex; align-items: center; justify-content: center; min-width: 30px; min-height: 30px; padding: 0 8px; border: 0; border-radius: 6px; background: transparent; font-size: 12px; }
+.code-find-bar button:hover:not(:disabled) { background: var(--accent-soft); }
+.code-find-bar button:disabled { opacity: .4; }
+.code-find-done { margin-left: auto; color: var(--accent); font-weight: 600; }
+.code-editor-field { position: relative; margin-bottom: 10px; }
+#dialog-layer .field textarea.code-editor-text { min-height: 300px; font-size: calc(16px * var(--code-editor-text-scale, 1)); line-height: 1.5; tab-size: 4; white-space: pre; overflow-wrap: normal; touch-action: pan-x pan-y; }
+#bash-form .field textarea.code-editor-text { min-height: 170px; padding: 12px; }
+.code-find-highlights { display: none; position: absolute; margin: 0; overflow: hidden; pointer-events: none; background: transparent; color: transparent; -webkit-text-fill-color: transparent; z-index: 1; }
+.code-find-highlights mark { color: transparent; -webkit-text-fill-color: transparent; background: #ffd23f80; border-radius: 2px; }
+.code-find-highlights mark.current { background: #ff9f0ac0; }
+.code-editor-text:focus + .code-find-highlights mark.current { background: #ffd23f80; }
+@media (prefers-color-scheme: dark) {
+  .code-find-highlights mark, .code-editor-text:focus + .code-find-highlights mark.current { background: #ffd23f4d; }
+  .code-find-highlights mark.current { background: #ff9f0a8c; }
+}
+@media (pointer: coarse) {
+  .code-find-bar input { font-size: 16px; }
+  .code-find-bar button { min-width: 40px; min-height: 40px; }
+}
 
 #bash-form .form-grid { align-items: start; gap: 22px 18px; }
 #bash-form .field { align-content: start; gap: 8px; }
 #bash-form .field > label { line-height: 1.5; }
 #bash-form .field-note { font-weight: 400; line-height: 1.5; }
 #bash-form .field > input, #bash-form .field > select { height: 42px; min-height: 42px; margin: 0; }
-#bash-form .field > textarea { min-height: 170px; padding: 12px; }
 #bash-form .dialog-footer { padding: 18px 0 0; margin-top: 12px; }
 
 .overview-add-more:hover, .overview-controls [data-action="edit-container"]:hover { border-color: var(--line-strong); }

@@ -15,11 +15,29 @@ export OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api
     --api-socket-path /run/user/0/outershelld-api --stay-alive --container-guest &
 daemon_pid=$!
 /usr/bin/printf '%s\n' "${daemon_pid}" >/run/user/0/outershelld.pid
-cleanup() {
-    /bin/kill "${daemon_pid}" 2>/dev/null || true
-    wait "${daemon_pid}" 2>/dev/null || true
+other_processes_remain() {
+    for stat in /proc/[0-9]*/stat; do
+        read -r pid rest <"${stat}" 2>/dev/null || continue
+        [ "${pid}" = 1 ] || [ "${pid}" = "$$" ] && continue
+        state=${rest##*) }
+        [ "${state%% *}" = Z ] && continue
+        return 0
+    done
+    return 1
 }
-trap cleanup EXIT INT TERM HUP
+cleanup() {
+    trap '' INT TERM HUP
+    kill "${daemon_pid}" 2>/dev/null || true
+    wait "${daemon_pid}" 2>/dev/null || true
+    kill -TERM -1 2>/dev/null || true
+    attempts=0
+    while other_processes_remain && [ "${attempts}" -lt 100 ]; do
+        attempts=$((attempts + 1))
+        /bin/sleep 0.1
+    done
+}
+trap cleanup EXIT
+trap 'exit 143' INT TERM HUP
 attempts=0
 while [ ! -S /run/user/0/outershelld-api ] && [ "${attempts}" -lt 120 ]; do
     attempts=$((attempts + 1))

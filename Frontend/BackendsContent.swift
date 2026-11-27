@@ -1353,242 +1353,6 @@ private enum FilePickerMode {
     case chooseFile
 }
 
-private final class DockerfileTextLayout {
-    struct Line {
-        let text: String
-        let start: Int
-        let end: Int
-        let shaped: CTLine
-        let ascent: CGFloat
-        let width: CGFloat
-    }
-
-    let text: String
-    let lines: [Line]
-    let width: CGFloat
-
-    init(text: String) {
-        self.text = text
-        let font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-        var lines: [Line] = []
-        var start = 0
-        var width: CGFloat = 0
-        for part in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            let value = String(part)
-            let shaped = CTLineCreateWithAttributedString(NSAttributedString(string: value, attributes: [
-                .font: font,
-                NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
-            ]))
-            var ascent: CGFloat = 0
-            let lineWidth = CGFloat(CTLineGetTypographicBounds(shaped, &ascent, nil, nil))
-            width = max(width, lineWidth)
-            let end = start + value.count
-            lines.append(Line(text: value, start: start, end: end, shaped: shaped, ascent: ascent, width: lineWidth))
-            start = end + 1
-        }
-        self.lines = lines
-        self.width = width
-    }
-
-    private var cachedCaretPosition: Int?
-    private var cachedCaret: (row: Int, offset: CGFloat) = (0, 0)
-
-    func caret(at position: Int) -> (row: Int, offset: CGFloat) {
-        if cachedCaretPosition == position { return cachedCaret }
-        var lower = 0
-        var upper = lines.count
-        while lower < upper {
-            let middle = (lower + upper) / 2
-            if lines[middle].start <= position { lower = middle + 1 } else { upper = middle }
-        }
-        let row = max(lower - 1, 0)
-        guard lines.indices.contains(row) else { return (0, 0) }
-        let line = lines[row]
-        let character = min(max(position - line.start, 0), line.end - line.start)
-        let index = line.text.index(line.text.startIndex, offsetBy: character)
-        let utf16Index = line.text[..<index].utf16.count
-        var secondary: CGFloat = 0
-        let primary = CTLineGetOffsetForStringIndex(line.shaped, utf16Index, &secondary)
-        let offset = max(primary, secondary)
-        cachedCaretPosition = position
-        cachedCaret = (row, offset.isFinite ? max(offset, 0) : 0)
-        return cachedCaret
-    }
-
-    func visibleRows(top: CGFloat, height: CGFloat, scale: CGFloat) -> Range<Int> {
-        let lineHeight = 16 * scale
-        let first = min(max(Int(floor((top - height) / lineHeight)), 0), lines.count)
-        let end = min(max(Int(ceil(top / lineHeight)), first), lines.count)
-        return first..<end
-    }
-}
-
-private final class DockerfileTextTileLayer: CALayer {
-    var line: DockerfileTextLayout.Line?
-    var textScale: CGFloat = 1
-    var horizontalOffset: CGFloat = 0
-    var textColor = CGColor(gray: 0, alpha: 1)
-
-    override init() {
-        super.init()
-        contentsScale = 2
-    }
-
-    override init(layer: Any) {
-        super.init(layer: layer)
-        if let layer = layer as? DockerfileTextTileLayer {
-            line = layer.line
-            textScale = layer.textScale
-            horizontalOffset = layer.horizontalOffset
-            textColor = layer.textColor
-        }
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-    }
-
-    override func action(forKey event: String) -> CAAction? { nil }
-
-    override func draw(in context: CGContext) {
-        guard let line else { return }
-        context.saveGState()
-        context.clip(to: bounds)
-        context.setFillColor(textColor)
-        context.textMatrix = .identity
-        context.translateBy(x: -horizontalOffset, y: bounds.height - line.ascent * textScale)
-        context.scaleBy(x: textScale, y: textScale)
-        context.textPosition = .zero
-        CTLineDraw(line.shaped, context)
-        context.restoreGState()
-    }
-}
-
-private final class DockerfileTextViewportLayer: CALayer {
-    struct TileKey: Hashable {
-        let row: Int
-        let column: Int
-    }
-
-    var textLayout: DockerfileTextLayout?
-    var textOrigin = CGPoint.zero
-    var textScale: CGFloat = 1
-    var textColor = CGColor(gray: 0, alpha: 1)
-    var sourceHighlight: Range<Int>?
-    var highlightColor = CGColor(gray: 0.5, alpha: 0.13)
-    private(set) var tiles: [TileKey: DockerfileTextTileLayer] = [:]
-    private var highlightedRows: [Int: CALayer] = [:]
-    private var renderedLayout: DockerfileTextLayout?
-    private var renderedScale: CGFloat = 0
-    private var renderedContentsScale: CGFloat = 0
-    private var renderedColor: CGColor?
-    private let tileWidth: CGFloat = 512
-
-    override init() {
-        super.init()
-        contentsScale = 2
-        masksToBounds = true
-    }
-
-    override init(layer: Any) {
-        super.init(layer: layer)
-    }
-
-    required init?(coder: NSCoder) {
-        super.init(coder: coder)
-    }
-
-    override func action(forKey event: String) -> CAAction? { nil }
-
-    func discardTiles() {
-        for tile in tiles.values {
-            tile.removeFromSuperlayer()
-            tile.contents = nil
-        }
-        tiles.removeAll()
-        for highlight in highlightedRows.values { highlight.removeFromSuperlayer() }
-        highlightedRows.removeAll()
-        renderedLayout = nil
-    }
-
-    override func layoutSublayers() {
-        super.layoutSublayers()
-        updateVisibleTiles()
-    }
-
-    func updateVisibleTiles() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        guard let textLayout, bounds.width > 0, bounds.height > 0 else {
-            discardTiles()
-            return
-        }
-        if renderedLayout !== textLayout || renderedScale != textScale ||
-            renderedContentsScale != contentsScale || renderedColor != textColor {
-            discardTiles()
-            renderedLayout = textLayout
-            renderedScale = textScale
-            renderedContentsScale = contentsScale
-            renderedColor = textColor
-        }
-        let lineHeight = 16 * textScale
-        let visible = textLayout.visibleRows(top: textOrigin.y, height: bounds.height, scale: textScale)
-        let rows = max(visible.lowerBound - 2, 0)..<min(visible.upperBound + 2, textLayout.lines.count)
-        let firstColumn = max(Int(floor(-textOrigin.x / tileWidth)) - 1, 0)
-        let lastColumn = max(Int(floor((bounds.width - textOrigin.x) / tileWidth)) + 1, firstColumn)
-        var required: Set<TileKey> = []
-        var requiredHighlights: Set<Int> = []
-        for row in rows {
-            let line = textLayout.lines[row]
-            let bottom = textOrigin.y - CGFloat(row + 1) * lineHeight
-            if let sourceHighlight, line.end > sourceHighlight.lowerBound, line.start < sourceHighlight.upperBound {
-                requiredHighlights.insert(row)
-                let highlight = highlightedRows[row] ?? CALayer()
-                highlight.frame = CGRect(x: 0, y: bottom, width: bounds.width, height: lineHeight)
-                highlight.backgroundColor = highlightColor
-                if highlightedRows[row] == nil {
-                    insertSublayer(highlight, at: 0)
-                    highlightedRows[row] = highlight
-                }
-            }
-            let width = line.width * textScale + 4
-            guard !line.text.isEmpty else { continue }
-            for column in firstColumn...lastColumn {
-                let offset = CGFloat(column) * tileWidth
-                guard offset < width else { continue }
-                let key = TileKey(row: row, column: column)
-                required.insert(key)
-                let tile: DockerfileTextTileLayer
-                if let cached = tiles[key] {
-                    tile = cached
-                } else {
-                    tile = DockerfileTextTileLayer()
-                    tile.line = line
-                    tile.textScale = textScale
-                    tile.horizontalOffset = offset
-                    tile.textColor = textColor
-                    tile.contentsScale = contentsScale
-                    tiles[key] = tile
-                    addSublayer(tile)
-                    tile.setNeedsDisplay()
-                }
-                tile.frame = CGRect(x: textOrigin.x + offset, y: bottom,
-                                    width: min(tileWidth, width - offset), height: lineHeight)
-            }
-        }
-        for key in Array(tiles.keys) where !required.contains(key) {
-            if let tile = tiles.removeValue(forKey: key) {
-                tile.removeFromSuperlayer()
-                tile.contents = nil
-            }
-        }
-        for row in Array(highlightedRows.keys) where !requiredHighlights.contains(row) {
-            highlightedRows.removeValue(forKey: row)?.removeFromSuperlayer()
-        }
-    }
-}
-
 private final class LogTextFragmentLayer: CALayer {
     var textLayoutFragment: NSTextLayoutFragment? {
         didSet {
@@ -1865,6 +1629,25 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
         return controller
     }()
+    private lazy var dockerfileEditor: CodeEditor = {
+        let editor = CodeEditor(elasticScrolling: elasticScrolling)
+        editor.host = self
+        editor.placeholder = "FROM debian:bookworm"
+        editor.tabText = "    "
+        editor.accessories = [
+            CodeEditor.Accessory(identifier: "cookbook", symbolName: "book.closed", title: "View cookbook"),
+            CodeEditor.Accessory(identifier: "copyPath", symbolName: "doc.on.doc", title: "Copy path to Dockerfile")
+        ]
+        return editor
+    }()
+    private lazy var bashCommandsEditor: CodeEditor = {
+        let editor = CodeEditor(elasticScrolling: elasticScrolling)
+        editor.host = self
+        editor.tabText = "\t"
+        return editor
+    }()
+    private var codeEditorTextScale: CGFloat = 1
+    private var codeEditorDrag: CodeEditor?
     private var isAddingWindowsContainerFolder = false
     private var pendingWorkspaceRename: LocalWorkspaceRecord?
     private var pendingWorkspaceDeletion: LocalWorkspaceRecord?
@@ -1883,7 +1666,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private var pendingDockerfileWorkspace: LocalWorkspaceRecord?
     private var safeSpaceDefinitionMessage = ""
     private var containerConfigurationTab = ContainerConfigurationTab.dockerfile
-    private var containerConfigurationDockerfile = ""
+    private var containerConfigurationDockerfile: String {
+        get { dockerfileEditor.text }
+        set { dockerfileEditor.setText(newValue) }
+    }
     private var containerConfigurationSavedDockerfile = ""
     private var containerConfigurationEnvironment = ""
     private var containerConfigurationSavedEnvironment = ""
@@ -1905,26 +1691,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         ports: String,
         mounts: [ContainerConfigurationMountDraft]
     )?
-    private var containerConfigurationHorizontalScroll: CGFloat = 0
     private var containerConfigurationTextWidth: CGFloat = 0
-    private let dockerfileTextSurface = DockerfileTextViewportLayer()
-    private var dockerfileTextLayout: DockerfileTextLayout?
-
-    private func cachedDockerfileLayout(for text: String) -> DockerfileTextLayout {
-        if let dockerfileTextLayout, dockerfileTextLayout.text == text { return dockerfileTextLayout }
-        let layout = DockerfileTextLayout(text: text)
-        dockerfileTextLayout = layout
-        return layout
-    }
-
-    private func updateDockerfileTextSurface() {
-        guard usesUnwrappedDockerfile, dockerfileTextSurface.superlayer != nil else { return }
-        dockerfileTextSurface.textOrigin = CGPoint(
-            x: 12 - containerConfigurationHorizontalScroll,
-            y: dockerfileTextSurface.bounds.height - 10 + containerConfigurationTextScroll)
-        dockerfileTextSurface.textScale = dockerfileTextScale
-        dockerfileTextSurface.setNeedsLayout()
-    }
 
     private var containerConfigurationTextScroll: CGFloat = 0
     private var containerConfigurationMountScroll: CGFloat = 0
@@ -2188,9 +1955,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private var containerConfigurationApplyResourcesFrame = CGRect.zero
     private var containerConfigurationCPUs = 4
     private var containerConfigurationMemoryInMB = 8192
-    private var containerConfigurationEditorToolbarFrame = CGRect.zero
-    private var containerConfigurationCookbookFrame = CGRect.zero
-    private var containerConfigurationCopyPathFrame = CGRect.zero
     private var containerConfigurationTextVisibleFrame = CGRect.zero
     private var containerConfigurationAddMountFrame = CGRect.zero
     private var containerConfigurationContentFrame = CGRect.zero
@@ -2344,8 +2108,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
         case .magnification(_, let magnification, let location, _):
             elasticScrolling.reset()
-            if isContainerConfigurationEditorVisible, containerConfigurationTab == .dockerfile, containerConfigurationContentFrame.contains(location) {
-                scheduleDockerfileMagnification(magnification)
+            if let editor = codeEditor(at: location) {
+                editor.magnify(by: magnification, at: editor.layer.convert(location, from: rootLayer))
             }
         case .magnificationEnded:
             elasticScrolling.reset()
@@ -2374,7 +2138,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                           isARepeat: isARepeat)
 
         case .textInput(let text, let hasReplacementRange, let replacementLocation, let replacementLength):
-            if isWorkspaceNamePromptVisible {
+            if let editor = focusedCodeEditor ?? (isDockerfileEditorInteractive ? dockerfileEditor : nil) {
+                editor.insertText(text, replacementRange: hasReplacementRange
+                    ? Int(replacementLocation)..<Int(replacementLocation + replacementLength) : nil)
+            } else if isWorkspaceNamePromptVisible {
                 insertWorkspaceRenameText(text,
                                           hasReplacementRange: hasReplacementRange,
                                           replacementLocation: replacementLocation,
@@ -2422,6 +2189,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 blurCreateField()
                 blurPasswordField()
                 blurEditorInput()
+                blurCodeEditors()
             }
             updateEditingAndPasteboardState()
             updateLayout()
@@ -2433,7 +2201,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 createInputController.breakUndoCoalescing()
                 editorInputController.breakUndoCoalescing()
                 passwordInputController.breakUndoCoalescing()
+                codeEditors.forEach { $0.breakUndoCoalescing() }
             }
+            codeEditors.forEach { $0.isActive = isActive && viewHasFocus }
             updateWindowActiveAppearance()
 
         case .selectionToPasteboardCopyRequest(let requestID):
@@ -3018,6 +2788,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func updateLayout(inCurrentTransaction: Bool = false) {
+        reconcileCodeEditorFocus()
         withEffectiveAppearance {
             let update = { [self] in
                 let width = max(currentSize.width, 1)
@@ -5535,8 +5306,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                         agentButton(added ? "\(snippet.name) added" : "Add \(snippet.name)", in: layer,
                                     frame: CGRect(x: innerLeft, y: y - 32, width: min(innerWidth, 220), height: 32)) { [weak self] in
                             guard let self, !self.containerConfigurationDockerfile.contains(snippet.marker) else { return }
-                            self.containerConfigurationDockerfile = self.containerConfigurationDockerfile
-                                .trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + snippet.text + "\n"
+                            self.dockerfileEditor.replaceAllText(with: self.containerConfigurationDockerfile
+                                .trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + snippet.text + "\n")
                             self.codingAgentMessage = "\(snippet.name) added. Choose Save & rebuild to install it."
                             self.updateLayout()
                         }
@@ -5728,8 +5499,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         note.string = "Names the app’s service and files."
         note.frame = CGRect(x: twoColumns ? left + columnWidth + gap : left, y: y - 21, width: columnWidth, height: 16)
         addCreateFormSublayer(note)
-        y -= 220
-        addCreateTextArea(key: "bashCommands", label: commandEditorLabel, placeholder: isWindowsCommandHost ? "python server.py" : "cd ~/dev/my-app\nnpm start", frame: CGRect(x: left, y: y, width: width, height: 184))
+        y -= 300
+        addBashCommandsEditor(placeholder: isWindowsCommandHost ? "python server.py" : "cd ~/dev/my-app\nnpm start", frame: CGRect(x: left, y: y, width: width, height: 264))
         y -= 72
         let connection = CreateFieldRecord(key: "bashFrontendTransport", label: "Connection", defaultValue: "port", fieldType: "choice", placeholder: "", suggestions: [], choices: [CreateChoiceRecord(title: "TCP port", value: "port"), CreateChoiceRecord(title: isWindowsCommandHost ? "Named pipe" : "Unix socket", value: isWindowsCommandHost ? "namedPipe" : "unixSocket")])
         addCreateChoiceField(connection, frame: CGRect(x: left, y: y, width: columnWidth, height: 50))
@@ -7936,6 +7707,21 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
     }
 
+    private func addBashCommandsEditor(placeholder: String, frame: CGRect) {
+        let labelLayer = makeTextLayer(size: 11, weight: .medium, color: .secondaryLabelColor)
+        labelLayer.string = commandEditorLabel
+        labelLayer.frame = CGRect(x: frame.minX, y: frame.maxY - 16, width: frame.width, height: 14)
+        addCreateFormSublayer(labelLayer)
+        let value = createValues["bashCommands", default: ""]
+        if bashCommandsEditor.text != value {
+            bashCommandsEditor.setText(value, historyKey: "bashCommands")
+        }
+        bashCommandsEditor.placeholder = placeholder
+        layoutCodeEditor(bashCommandsEditor,
+                         in: createFormContentLayer,
+                         frame: CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: max(frame.height - 20, 120)))
+    }
+
     private func addCreateTextArea(key: String,
                                    label: String,
                                    placeholder: String,
@@ -8156,6 +7942,13 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             }
         case .setSelectedTextRange:
             guard let target = accessibilityTextTargets[identifier] else { return }
+            if let editor = codeEditor(forTextTarget: target) {
+                let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+                if parts.count == 2, let location = Int(parts[0]), let length = Int(parts[1]) {
+                    editor.setAccessibilitySelectedRange(NSRange(location: location, length: length))
+                }
+                break
+            }
             let controller = target == "workspace" ? editorInputController : createInputController
             if target == "workspace" { focusEditorInput() }
             else { focusCreateField(target) }
@@ -8250,13 +8043,15 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             accessibilityTextTargets[identifier] = textTarget
             supported.insert(.setSelectedTextRange)
             let controller = textTarget == "workspace" ? editorInputController : createInputController
-            if controller.isFocused && (textTarget == "workspace" || activeCreateFieldKey == textTarget) {
+            if let editor = codeEditor(forTextTarget: textTarget) {
+                selectedRange = editor.accessibilitySelectedRange
+            } else if controller.isFocused && (textTarget == "workspace" || activeCreateFieldKey == textTarget) {
                 let selection = controller.selectionRange ?? controller.cursorPosition..<controller.cursorPosition
                 let start = utf16Offset(forCharacterIndex: selection.lowerBound, in: controller.text)
                 selectedRange = NSRange(location: start, length: utf16Offset(forCharacterIndex: selection.upperBound, in: controller.text) - start)
             }
         }
-        let textHasFocus = editorInputController.isFocused || createInputController.isFocused || passwordInputController.isFocused
+        let textHasFocus = editorInputController.isFocused || createInputController.isFocused || passwordInputController.isFocused || focusedCodeEditor != nil
         let node = OuterframeAccessibilityNode(identifier: identifier,
                                            role: role,
                                            frame: frame,
@@ -8280,6 +8075,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                          range: NSRange, point: CGPoint) -> OuterframeAccessibilityTextResult? {
         guard let target = accessibilityTextTargets[identifier],
               let node = accessibilityCurrentNodes[identifier], let text = node.value else { return nil }
+        if let editor = codeEditor(forTextTarget: target) {
+            guard var result = editor.accessibilityTextResult(query: query, range: range,
+                                                              point: editor.layer.convert(point, from: rootLayer)) else { return nil }
+            if result.frame != .zero {
+                result.frame = rootLayer.convert(result.frame, from: editor.layer)
+            }
+            return result
+        }
         let layout: CreateFieldLayout
         let sourceLayer: CALayer
         if target == "workspace" {
@@ -8420,15 +8223,16 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                         (containerConfigurationPortsTabFrame, "Network"),
                         (containerConfigurationRuntimeTabFrame, "Runtime"),
                         (containerConfigurationSaveFrame, "Save"),
-                        (dockerfileZoomFrame, "Dockerfile text size"),
                         (containerConfigurationDiscardFrame, "Discard changes"),
                         (containerConfigurationRebuildFrame, "Save & rebuild")]
             switch containerConfigurationTab {
             case .dockerfile, .environment, .ports:
                 fieldLabel = containerConfigurationTab == .dockerfile ? "Dockerfile contents" : containerConfigurationTab == .environment ? "Environment variables" : "Port mappings"
                 fieldFrame = containerConfigurationTextVisibleFrame
-                if containerConfigurationTab == .dockerfile {
-                    controls += [(containerConfigurationCookbookFrame, "Dockerfile cookbook"), (containerConfigurationCopyPathFrame, "Copy Dockerfile path")]
+                if usesDockerfileEditor {
+                    controls += dockerfileEditor.accessibilityControls.map {
+                        (rootLayer.convert($0.frame, from: dockerfileEditor.layer), $0.label)
+                    }
                 }
             case .mounts:
                 controls.append((containerConfigurationAddMountFrame, "Add folder mount"))
@@ -8485,8 +8289,15 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .button, frame: frame, label: label, value: selectedTab ? "Selected" : nil))
         }
         if let fieldLabel, !fieldFrame.isEmpty {
+            let editor = usesDockerfileEditor && editingResource == nil ? dockerfileEditor : nil
             nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: isDockerfilePrompt ? .textArea : .textField, frame: fieldFrame, label: fieldLabel,
-                                           value: workspaceRenameName, actions: isContainerConfigurationEditorVisible && !isRenamingContainerConfiguration ? [.press, .focus, .setValue, .scrollUp, .scrollDown] : [.press, .focus, .setValue], isFocused: editorInputController.isFocused, textTarget: "workspace"))
+                                           value: editor?.text ?? workspaceRenameName, actions: isContainerConfigurationEditorVisible && !isRenamingContainerConfiguration ? [.press, .focus, .setValue, .scrollUp, .scrollDown] : [.press, .focus, .setValue], isFocused: editor?.isEditorFocused ?? editorInputController.isFocused, textTarget: editor == nil ? "workspace" : "code:dockerfile"))
+            if let editor, let findFrame = editor.findFieldFrame {
+                nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .textField,
+                                               frame: rootLayer.convert(findFrame, from: editor.layer),
+                                               label: "Find in Dockerfile", value: editor.findQuery,
+                                               isFocused: editor.isFindFocused))
+            }
         }
         let interactiveFrames = nodes.map(\.frame)
         let visibleLayer = workspacePanelLayer.sublayers?.last(where: {
@@ -8733,6 +8544,33 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                            key: "create-field:\(field.key)",
                                            isFocused: createInputController.isFocused && activeCreateFieldKey == field.key,
                                            textTarget: field.key))
+        }
+
+        if isCodeEditorShown(bashCommandsEditor) {
+            let editor = bashCommandsEditor
+            if let frame = accessibilityFrame(editor.textAreaFrame, from: editor.layer, clippedBy: clipFrame) {
+                let description = createFieldAccessibilityDescription(key: "bashCommands")
+                nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier,
+                                               role: .textArea,
+                                               frame: frame,
+                                               label: description.label,
+                                               value: editor.text,
+                                               hint: description.hint,
+                                               key: "create-field:bashCommands",
+                                               actions: [.press, .focus, .setValue, .scrollUp, .scrollDown],
+                                               isFocused: editor.isEditorFocused,
+                                               textTarget: "code:bashCommands"))
+            }
+            for control in editor.accessibilityControls {
+                guard let frame = accessibilityFrame(control.frame, from: editor.layer, clippedBy: clipFrame) else { continue }
+                nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .button, frame: frame, label: control.label))
+            }
+            if let findFrame = editor.findFieldFrame,
+               let frame = accessibilityFrame(findFrame, from: editor.layer, clippedBy: clipFrame) {
+                nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .textField, frame: frame,
+                                               label: "Find in commands", value: editor.findQuery,
+                                               isFocused: editor.isFindFocused))
+            }
         }
 
         for choice in createChoiceFrames {
@@ -10852,7 +10690,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 !isRenamingContainerConfiguration {
                 switch containerConfigurationTab {
                 case .dockerfile:
-                    containerConfigurationDockerfile = editorInputController.text
+                    break
                 case .environment:
                     containerConfigurationEnvironment = editorInputController.text
                     scheduleContainerConfigurationEnvironmentSave()
@@ -10867,14 +10705,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             updateInputMode()
             updateEditingAndPasteboardState()
             updateLayout()
-            if usesUnwrappedDockerfile, let caret = editorInputCaretRect() {
-                let visible = containerConfigurationTextVisibleFrame
-                if caret.maxX > visible.maxX {
-                    scrollContainerConfigurationHorizontally(to: containerConfigurationHorizontalScroll + caret.maxX - visible.maxX)
-                } else if caret.minX < visible.minX {
-                    scrollContainerConfigurationHorizontally(to: max(containerConfigurationHorizontalScroll + caret.minX - visible.minX, 0))
-                }
-            }
             return
         }
 
@@ -10954,6 +10784,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleCreateKeyDown(keyCode: UInt16, characters: String?, modifierFlags: NSEvent.ModifierFlags) {
+        if isCodeEditorShown(bashCommandsEditor) {
+            if bashCommandsEditor.keyDown(keyCode: keyCode, charactersIgnoringModifiers: characters, modifierFlags: modifierFlags) {
+                return
+            }
+            if bashCommandsEditor.isFocused {
+                return
+            }
+        }
         if pendingFilePicker != nil {
             handleFilePickerKeyDown(keyCode: keyCode, characters: characters)
             return
@@ -11046,6 +10884,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                   replacementLocation: UInt64 = 0,
                                   replacementLength: UInt64 = 0) {
         guard mode == .create else { return }
+        if activeCreateFieldKey == "bashCommands", isCodeEditorShown(bashCommandsEditor) {
+            bashCommandsEditor.insertText(text, replacementRange: hasReplacementRange
+                ? Int(replacementLocation)..<Int(replacementLocation + replacementLength) : nil)
+            return
+        }
         if !createInputController.isFocused {
             focusActiveCreateField()
         }
@@ -11060,6 +10903,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                            replacementLocation: UInt64 = 0,
                                            replacementLength: UInt64 = 0) {
         guard isWorkspaceNamePromptVisible else { return }
+        if usesDockerfileEditor {
+            dockerfileEditor.insertText(text, replacementRange: hasReplacementRange
+                ? Int(replacementLocation)..<Int(replacementLocation + replacementLength) : nil)
+            return
+        }
         if !editorInputController.isFocused {
             focusEditorInput()
         }
@@ -11105,6 +10953,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                      hasReplacementRange: Bool,
                                      replacementLocation: Int,
                                      replacementLength: Int) {
+        if let editor = focusedCodeEditor ?? (isDockerfileEditorInteractive ? dockerfileEditor : nil) {
+            editor.setMarkedText(text, selectedLocation: selectedLocation, selectedLength: selectedLength,
+                                 replacementRange: hasReplacementRange ? replacementLocation..<(replacementLocation + replacementLength) : nil)
+            return
+        }
         if isWorkspaceNamePromptVisible {
             if !editorInputController.isFocused {
                 focusEditorInput()
@@ -11152,6 +11005,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleUnmarkText() {
+        if let editor = focusedCodeEditor {
+            editor.unmarkText()
+            return
+        }
         if isWorkspaceNamePromptVisible, editorInputController.isFocused {
             editorInputController.unmarkText()
             return
@@ -11181,8 +11038,13 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func focusEditorInput(selectAll: Bool = false,
                                            cursorPosition: Int? = nil) {
         guard isWorkspaceNamePromptVisible else { return }
+        if usesDockerfileEditor {
+            dockerfileEditor.focus(selectAll: selectAll)
+            return
+        }
         blurCreateField()
         blurPasswordField()
+        blurCodeEditors()
         isSynchronizingEditorInput = true
         let historyKey: String
         if let workspace = pendingDockerfileWorkspace, !isRenamingContainerConfiguration {
@@ -11194,7 +11056,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         editorInputController.allowsNewlines = editingResource == nil &&
             pendingDockerfileWorkspace != nil && !isRenamingContainerConfiguration
         editorInputController.visualLineWidth =
-            editorInputController.allowsNewlines && !usesUnwrappedDockerfile
+            editorInputController.allowsNewlines
                 ? max(editorInputTextFrame.width, 280)
                 : nil
         editorInputController.focus(selectAll: selectAll)
@@ -11209,6 +11071,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func blurEditorInput() {
+        if dockerfileEditor.isFocused {
+            dockerfileEditor.blur()
+        }
         editorInputController.blur()
         updateInputMode()
         updateEditingAndPasteboardState()
@@ -11230,6 +11095,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func focusPasswordField(selectAll: Bool = false, cursorPosition: Int? = nil) {
         guard pendingPasswordAction != nil, viewHasFocus else { return }
         blurCreateField()
+        blurCodeEditors()
         isSynchronizingPasswordInput = true
         passwordInputController.setText(sudoPasswordInput)
         passwordInputController.focus(selectAll: selectAll)
@@ -11254,6 +11120,13 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
     private func focusCreateField(_ key: String, selectAll: Bool = false, cursorPosition: Int? = nil) {
         blurPasswordField()
+        if key == "bashCommands" {
+            if createInputController.isFocused { blurCreateField() }
+            activeCreateFieldKey = key
+            bashCommandsEditor.focus(selectAll: selectAll)
+            return
+        }
+        blurCodeEditors()
         activeCreateFieldKey = key
         let value = createValues[key] ?? ""
         isSynchronizingCreateInput = true
@@ -11280,6 +11153,20 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleTextCommand(_ command: String) {
+        if let editor = activeCodeEditor, editor.performTextCommand(command) {
+            return
+        }
+        if bashCommandsEditor.isFocused, isCodeEditorShown(bashCommandsEditor) {
+            switch command {
+            case "insertBacktab":
+                retreatCreateField()
+            case "cancelOperation":
+                dismissCreateOverlay()
+            default:
+                break
+            }
+            return
+        }
         if editingResource != nil, editorInputController.isFocused {
             if command == "cancelOperation" {
                 cancelResourceEdit()
@@ -11403,6 +11290,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleTextInputFocus(fieldID: UUID, hasFocus: Bool) {
+        if let editor = codeEditors.first(where: { $0.owns(fieldID: fieldID) }) {
+            if hasFocus {
+                if isCodeEditorShown(editor) { editor.focus(fieldID: fieldID) }
+            } else {
+                editor.blur(fieldID: fieldID)
+            }
+            return
+        }
         if fieldID == Self.editorInputID {
             if hasFocus {
                 focusEditorInput()
@@ -11433,6 +11328,12 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleSetCursorPosition(fieldID: UUID, position: Int, modifySelection: Bool) {
+        if let editor = codeEditors.first(where: { $0.owns(fieldID: fieldID) }) {
+            if isCodeEditorShown(editor) {
+                editor.setCursorPosition(fieldID: fieldID, position: position, modifySelection: modifySelection)
+            }
+            return
+        }
         if fieldID == Self.editorInputID {
             focusEditorInput()
             editorInputController.setCursorPosition(
@@ -11456,7 +11357,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func updateInputMode() {
         let textInputIsFocused = createInputController.isFocused ||
             passwordInputController.isFocused ||
-            editorInputController.isFocused
+            editorInputController.isFocused ||
+            focusedCodeEditor != nil
         if textInputIsFocused, isContainerConfigurationEditorVisible {
             outerframeHost.setInputMode([.textInput, .rawKeys])
         } else {
@@ -11465,6 +11367,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func updateEditingAndPasteboardState() {
+        if let editor = focusedCodeEditor {
+            outerframeHost.setAcceptedPasteboardPasteTypes(editor.acceptedPasteboardTypes)
+            return
+        }
         if editorInputController.isFocused {
             outerframeHost.setAcceptedPasteboardPasteTypes(Self.workspaceRenamePasteboardTypes)
             return
@@ -11484,6 +11390,17 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func enabledEditCommands(in requestedCommands: OuterframeEditCommandSet) -> OuterframeEditCommandSet {
+        guard let editor = activeCodeEditor else {
+            return baseEnabledEditCommands(in: requestedCommands)
+        }
+        if editor.isFocused {
+            return editor.enabledEditCommands(in: requestedCommands)
+        }
+        return baseEnabledEditCommands(in: requestedCommands)
+            .union(editor.enabledEditCommands(in: requestedCommands))
+    }
+
+    private func baseEnabledEditCommands(in requestedCommands: OuterframeEditCommandSet) -> OuterframeEditCommandSet {
         if editorInputController.isFocused {
             return editorInputController.enabledEditCommands(in: requestedCommands)
         }
@@ -11520,52 +11437,106 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         return enabledCommands
     }
 
-    private var pendingDockerfileTextScale: CGFloat?
-    private var dockerfileZoomUpdateScheduled = false
-    private var dockerfileTextScale: CGFloat = 1
-    private var pendingTextZoomMenus: Set<UUID> = []
-    private var dockerfileZoomFrame = CGRect.zero
-    private var editorTextScale: CGFloat {
-        isContainerConfigurationEditorVisible && containerConfigurationTab == .dockerfile && !isRenamingContainerConfiguration ? dockerfileTextScale : 1
-    }
-    private var usesUnwrappedDockerfile: Bool {
+    private let editorLineHeight: CGFloat = 16
+
+    private var codeEditors: [CodeEditor] { [dockerfileEditor, bashCommandsEditor] }
+
+    private var usesDockerfileEditor: Bool {
         isContainerConfigurationEditorVisible && containerConfigurationTab == .dockerfile && !isRenamingContainerConfiguration
     }
-    private var editorLineHeight: CGFloat { 16 * editorTextScale }
 
-    private func scheduleDockerfileMagnification(_ magnification: CGFloat) {
-        guard magnification.isFinite else { return }
-        let scale = pendingDockerfileTextScale ?? dockerfileTextScale
-        pendingDockerfileTextScale = min(max(scale * (1 + magnification), 0.25), 3)
-        guard !dockerfileZoomUpdateScheduled else { return }
-        dockerfileZoomUpdateScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60.0) { [weak self] in
-            guard let self else { return }
-            self.dockerfileZoomUpdateScheduled = false
-            guard let scale = self.pendingDockerfileTextScale else { return }
-            self.pendingDockerfileTextScale = nil
-            guard self.isContainerConfigurationEditorVisible,
-                  self.containerConfigurationTab == .dockerfile else { return }
-            self.resizeDockerfileText(scale)
+    private var isDockerfileEditorInteractive: Bool {
+        usesDockerfileEditor &&
+            managementPanel == nil &&
+            pendingFilePicker == nil &&
+            containerConfigurationBuildError == nil &&
+            !isConfirmingContainerConfigurationDismissal &&
+            !isConfirmingContainerConfigurationRebuild
+    }
+
+    private var isBashCommandsEditorInteractive: Bool {
+        mode == .create && selectedCreateSection == .bashCommands &&
+            !isShowingWorkspacePanel && managementPanel == nil && pendingFilePicker == nil &&
+            pendingPasswordAction == nil && pendingInstallBackend == nil &&
+            pendingMessageDialog == nil && pendingOuterShellUpdate == nil
+    }
+
+    private func isCodeEditorShown(_ editor: CodeEditor) -> Bool {
+        guard editor.layer.superlayer != nil else { return false }
+        return editor === dockerfileEditor ? isDockerfileEditorInteractive : isBashCommandsEditorInteractive
+    }
+
+    /// The editor that receives find commands and typed text when nothing else is focused.
+    private var activeCodeEditor: CodeEditor? {
+        codeEditors.first { isCodeEditorShown($0) }
+    }
+
+    private var focusedCodeEditor: CodeEditor? {
+        codeEditors.first { $0.isFocused && isCodeEditorShown($0) }
+    }
+
+    private func codeEditor(at point: CGPoint) -> CodeEditor? {
+        codeEditors.first { editor in
+            isCodeEditorShown(editor) && (editor.layer.bounds.contains(editor.layer.convert(point, from: rootLayer)) || editor.isScrollTracking)
         }
     }
 
-    private func resizeDockerfileText(_ scale: CGFloat) {
-        pendingDockerfileTextScale = nil
-        guard scale.isFinite else { return }
-        let nextScale = min(max(scale, 0.25), 3)
-        guard nextScale != dockerfileTextScale else { return }
-        containerConfigurationHorizontalScroll *= nextScale / dockerfileTextScale
-        containerConfigurationTextScroll *= nextScale / dockerfileTextScale
-        dockerfileTextScale = nextScale
-        containerConfigurationTextFragmentsText = ""
-        withoutImplicitAnimations {
-            renderWorkspacePanelIfNeeded(width: max(currentSize.width, 1), height: max(currentSize.height, 1))
+    private func codeEditor(forTextTarget target: String) -> CodeEditor? {
+        switch target {
+        case "code:dockerfile": return dockerfileEditor
+        case "code:bashCommands": return bashCommandsEditor
+        default: return nil
         }
+    }
+
+    private func blurCodeEditors(except kept: CodeEditor? = nil) {
+        for editor in codeEditors where editor !== kept && editor.isFocused {
+            editor.blur()
+        }
+    }
+
+    private func reconcileCodeEditorFocus() {
+        for editor in codeEditors where editor.isFocused && !isCodeEditorShown(editor) {
+            editor.blur()
+        }
+    }
+
+    private func sendCodeEditorTextInputGeometryUpdate() {
+        queueTextInputGeometryUpdate(nil)
+    }
+
+    private func codeEditorTextInputGeometry() -> OuterframeContentTextInputGeometry? {
+        guard windowIsActive,
+              let editor = focusedCodeEditor,
+              let caret = editor.textInputCaretRect() else { return nil }
+        let frame = rootLayer.convert(caret.rect, from: editor.layer)
+        return OuterframeContentTextInputGeometry(
+            fieldID: caret.fieldID,
+            rect: CGRect(x: frame.minX, y: rootLayer.bounds.height - frame.maxY, width: frame.width, height: frame.height))
+    }
+
+    private func layoutCodeEditor(_ editor: CodeEditor, in layer: CALayer, frame: CGRect) {
+        editor.isActive = windowIsActive && viewHasFocus
+        if editor.textScale != codeEditorTextScale {
+            editor.setTextScale(codeEditorTextScale)
+        }
+        if editor.layer.superlayer !== layer {
+            layer.addSublayer(editor.layer)
+        }
+        editor.layer.contentsScale = layer.contentsScale
+        editor.layout(frame: frame)
+    }
+
+    private func pasteboardItems(for text: String?) -> [OuterframeContentPasteboardItem] {
+        guard let text, !text.isEmpty else { return [] }
+        return [OuterframeContentPasteboardItem(representations: [
+            OuterframeContentPasteboardRepresentation(typeIdentifier: NSPasteboard.PasteboardType.string.rawValue,
+                                                      data: Data(text.utf8))
+        ])]
     }
 
     private func createInputFont(monospaced: Bool) -> NSFont {
-        monospaced ? NSFont.monospacedSystemFont(ofSize: 12 * editorTextScale, weight: .regular) : NSFont.systemFont(ofSize: 12, weight: .regular)
+        monospaced ? NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) : NSFont.systemFont(ofSize: 12, weight: .regular)
     }
 
     private func makeCreateFieldLine(for text: String, monospaced: Bool) -> CTLine {
@@ -11589,12 +11560,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
     private func createTextAreaLineFragments(text: String, layout: CreateFieldLayout) -> [CreateTextLineFragment] {
         let lineHeight = editorLineHeight
-        if usesUnwrappedDockerfile && ["containerConfiguration", "dockerfileFragment"].contains(layout.key) {
-            return cachedDockerfileLayout(for: text).lines.enumerated().map { index, line in
-                CreateTextLineFragment(text: line.text, start: line.start, end: line.end,
-                    y: layout.textFrame.maxY - CGFloat(index + 1) * lineHeight)
-            }
-        }
         var fragments: [CreateTextLineFragment] = []
 
         var start = 0
@@ -11921,12 +11886,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
 
         let text = editorInputController.text
-        if usesUnwrappedDockerfile {
-            let caret = cachedDockerfileLayout(for: text).caret(at: editorInputController.cursorPosition)
-            return CGRect(x: editorInputTextFrame.minX + caret.offset * dockerfileTextScale,
-                          y: editorInputTextFrame.maxY - CGFloat(caret.row + 1) * editorLineHeight - 1,
-                          width: 1, height: editorLineHeight + 2)
-        }
         if isDockerfilePrompt {
             let layout = CreateFieldLayout(fieldFrame: editorInputFieldFrame,
                                            textFrame: editorInputTextFrame,
@@ -12017,7 +11976,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60.0) { [weak self] in
             guard let self else { return }
             self.textInputGeometryUpdateScheduled = false
-            let geometry = self.pendingTextInputGeometry
+            let geometry = self.pendingTextInputGeometry ?? self.codeEditorTextInputGeometry()
             guard !self.hasSentTextInputGeometry ||
                     geometry?.fieldID != self.lastSentTextInputGeometry?.fieldID ||
                     geometry?.rect != self.lastSentTextInputGeometry?.rect else { return }
@@ -12028,7 +11987,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func sendFocusedTextInputGeometryUpdate() {
-        if editorInputController.isFocused {
+        if focusedCodeEditor != nil {
+            sendCodeEditorTextInputGeometryUpdate()
+        } else if editorInputController.isFocused {
             updateEditorTextInputGeometry()
         } else if passwordInputController.isFocused {
             sendPasswordFieldTextInputGeometryUpdate()
@@ -12038,6 +11999,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func pasteboardItemsForCopy() -> [OuterframeContentPasteboardItem] {
+        if let editor = focusedCodeEditor {
+            return pasteboardItems(for: editor.copySelection())
+        }
         if editorInputController.isFocused,
            let selectedText = editorInputController.selectedTextContent(),
            !selectedText.isEmpty {
@@ -12283,6 +12247,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func pasteboardItemsForCut() -> [OuterframeContentPasteboardItem] {
+        if let editor = focusedCodeEditor {
+            return pasteboardItems(for: editor.cutSelection())
+        }
         if editorInputController.isFocused,
            let selectedText = editorInputController.cutSelectedTextContent(),
            !selectedText.isEmpty {
@@ -12310,6 +12277,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handlePasteboardItemsForPaste(_ items: [OuterframeContentPasteboardItem]) {
+        if let editor = focusedCodeEditor {
+            editor.paste(items)
+            return
+        }
         if isWorkspaceNamePromptVisible, editorInputController.isFocused {
             _ = insertPasteboardItemsIntoWorkspaceRenameField(items)
             return
@@ -12908,6 +12879,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
     private func handleMouseDragged(to point: CGPoint, modifierFlags: NSEvent.ModifierFlags) {
         _ = modifierFlags
+        if let editor = codeEditorDrag {
+            editor.mouseDragged(to: editor.layer.convert(point, from: rootLayer))
+            return
+        }
         if var drag = pendingOverviewGroupDrag {
             drag.current = point
             if hypot(point.x - drag.start.x, point.y - drag.start.y) > 5 { drag.active = true }
@@ -13050,6 +13025,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleMouseUp(at point: CGPoint, modifierFlags: NSEvent.ModifierFlags) {
+        if let editor = codeEditorDrag {
+            codeEditorDrag = nil
+            editor.mouseUp()
+            return
+        }
         if let drag = pendingOverviewGroupDrag {
             pendingOverviewGroupDrag = nil
             let targetPoint = appsScrollContentLayer.convert(point, from: rootLayer)
@@ -13134,6 +13114,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
     private func handleMouseMoved(to point: CGPoint, modifierFlags: NSEvent.ModifierFlags) {
         _ = modifierFlags
+        if let editor = codeEditor(at: point) {
+            setCursorIfNeeded(editor.isTextArea(editor.layer.convert(point, from: rootLayer)) ? .iBeam : .arrow)
+            return
+        }
         if isShowingWorkspacePanel {
             if isContainerConfigurationEditorVisible {
                 if containerConfigurationBuildError != nil {
@@ -13164,12 +13148,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                         containerConfigurationRebuildCancelFrame.contains(point)
                     setCursorIfNeeded(isInteractive ? .pointingHand : .arrow)
                 } else if workspaceCloseFrame.contains(point) ||
-                    containerConfigurationRenameFrame.contains(point) ||
-                    containerConfigurationCookbookFrame.contains(point) ||
-                    containerConfigurationCopyPathFrame.contains(point) {
+                    containerConfigurationRenameFrame.contains(point) {
                     setCursorIfNeeded(.pointingHand)
-                } else if editorInputFieldFrame.contains(point) &&
-                            !containerConfigurationEditorToolbarFrame.contains(point) {
+                } else if editorInputFieldFrame.contains(point) {
                     setCursorIfNeeded(.iBeam)
                 } else {
                     let panelPoint = workspacePanelLayer.convert(point, from: rootLayer)
@@ -13190,8 +13171,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                         containerConfigurationSelfModifyingFrame.contains(point) ||
                         containerConfigurationApplyResourcesFrame.contains(point) ||
                         containerConfigurationResourceFrames.contains(where: { $0.frame.contains(point) }) ||
-                        containerConfigurationCookbookFrame.contains(point) ||
-                        containerConfigurationCopyPathFrame.contains(point) ||
                         containerConfigurationAddMountFrame.contains(point) ||
                         containerConfigurationSaveFrame.contains(point) ||
                         containerConfigurationDiscardFrame.contains(point) ||
@@ -13326,6 +13305,12 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         guard managementPanel == nil else { return }
         _ = modifierFlags
         _ = clickCount
+        if let editor = codeEditor(at: point) {
+            if let menu = editor.contextMenu(at: editor.layer.convert(point, from: rootLayer)) {
+                outerframeHost.showContextMenu(menuID: UUID(), items: menu.items, at: point, attributedText: menu.selectedText)
+            }
+            return
+        }
         if handleStatusRightMouseDown(at: point) {
             return
         }
@@ -13349,14 +13334,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                     return
                 }
             }
-            if isContainerConfigurationEditorVisible,
-               containerConfigurationCopyPathFrame.contains(point) {
-                showContainerPathMenu(at: point)
-                return
-            }
             guard isWorkspaceNamePromptVisible,
-                  editorInputFieldFrame.contains(point),
-                  !containerConfigurationEditorToolbarFrame.contains(point) else {
+                  editorInputFieldFrame.contains(point) else {
                 return
             }
             let index = characterIndexForEditorInput(at: point)
@@ -13530,6 +13509,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleScroll(at point: CGPoint, delta: CGPoint, precise: Bool, phase: NSEvent.Phase = [], momentumPhase: NSEvent.Phase = []) {
+        if let editor = codeEditor(at: point) {
+            editor.scroll(delta: delta, precise: precise, phase: phase, momentumPhase: momentumPhase)
+            sendCodeEditorTextInputGeometryUpdate()
+            return
+        }
         defer { elasticScrolling.present() }
         let multiplier: CGFloat = precise ? 1 : wheelScrollLineHeight
         if managementPanel != nil {
@@ -13589,11 +13573,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             let contentHeight = CGFloat(lineCount) * editorLineHeight + 8
             let maximum = max(contentHeight - visibleFrame.height, 0)
             let nextScroll = elasticScrolling.scroll("editor", by: -delta.y * multiplier, offset: containerConfigurationTextScroll, maximum: maximum, viewport: visibleFrame.height, phase: phase, momentumPhase: momentumPhase, precise: precise, direction: 1) { [weak self] in self.map { [$0.containerConfigurationTextViewportLayer?.superlayer].compactMap { $0 } } ?? [] }
-            if usesUnwrappedDockerfile {
-                let nextX = min(max(containerConfigurationHorizontalScroll - delta.x * multiplier, 0),
-                    max(containerConfigurationTextWidth - visibleFrame.width, 0))
-                scrollContainerConfigurationHorizontally(to: nextX)
-            }
             scrollContainerConfigurationText(to: nextScroll)
             return
         }
@@ -13650,18 +13629,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
     }
 
-    private func scrollContainerConfigurationHorizontally(to nextScroll: CGFloat) {
-        let delta = nextScroll - containerConfigurationHorizontalScroll
-        guard abs(delta) > 0.001 else { return }
-        containerConfigurationHorizontalScroll = nextScroll
-        editorInputTextFrame.origin.x -= delta
-        withoutImplicitAnimations {
-            containerConfigurationTextViewportLayer?.frame.origin.x -= delta
-            updateDockerfileTextSurface()
-        }
-        updateEditorTextInputGeometry()
-    }
-
     private func scrollContainerConfigurationText(to nextScroll: CGFloat) {
         let delta = nextScroll - containerConfigurationTextScroll
         guard abs(delta) > 0.001 else { return }
@@ -13672,13 +13639,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             if let layer = containerConfigurationTextViewportLayer {
                 layer.frame = layer.frame.offsetBy(dx: 0, dy: delta)
             }
-            updateDockerfileTextSurface()
         }
 
-        if usesUnwrappedDockerfile {
-            updateEditorTextInputGeometry()
-            return
-        }
         let refreshDistance = max(editorInputFieldFrame.height * 0.65, 120)
         if abs(nextScroll - containerConfigurationRenderedTextScroll) >= refreshDistance {
             updateLayout()
@@ -13757,10 +13719,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             handleFilePickerMouseDown(at: point, modifierFlags: modifierFlags, clickCount: clickCount)
             return
         }
-        if isContainerConfigurationEditorVisible, !isRenamingContainerConfiguration, dockerfileZoomFrame.contains(point) {
-            let menuID = UUID()
-            pendingTextZoomMenus.insert(menuID)
-            outerframeHost.showContextMenu(menuID: menuID, items: [50, 75, 100, 125, 150, 200].map { OuterframeContextMenuItem(id: String($0), title: "\($0)%", isEnabled: true) }, at: point)
+        if let editor = codeEditor(at: point) {
+            pendingButtonClick = nil
+            editor.mouseDown(at: editor.layer.convert(point, from: rootLayer), clickCount: clickCount, modifierFlags: modifierFlags)
+            codeEditorDrag = editor
             return
         }
         if isContainerConfigurationEditorVisible, codingAgentTabFrame.contains(point), containerConfigurationBuildError == nil, !isConfirmingContainerConfigurationDismissal, !isConfirmingContainerConfigurationRebuild {
@@ -14003,18 +13965,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                         workspaceID: workspace.id
                     )
                 }
-            } else if containerConfigurationCookbookFrame.contains(point) {
-                armButtonClick(frame: containerConfigurationCookbookFrame) { [weak self] in
-                    guard let self,
-                          let url = URL(string: "https://outershell.org/cookbook") else {
-                        return
-                    }
-                    self.outerframeHost.openURLExternally(url)
-                }
-            } else if containerConfigurationCopyPathFrame.contains(point) {
-                armButtonClick(frame: containerConfigurationCopyPathFrame) { [weak self] in
-                    self?.showContainerPathMenu(at: point)
-                }
             } else if containerConfigurationSaveFrame.contains(point) {
                 armButtonClick(frame: containerConfigurationSaveFrame) { [weak self] in
                     self?.saveContainerConfigurationDockerfile()
@@ -14023,8 +13973,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 armButtonClick(frame: containerConfigurationDiscardFrame) { [weak self] in
                     self?.discardContainerConfigurationDockerfileChanges()
                 }
-            } else if containerConfigurationEditorToolbarFrame.contains(point) {
-                return
             } else if editorInputFieldFrame.contains(point) {
                 let wasFocused = editorInputController.isFocused
                 let index = characterIndexForEditorInput(at: point)
@@ -14628,11 +14576,20 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 }
                 return
             }
+            if isDockerfileEditorInteractive,
+               dockerfileEditor.keyDown(keyCode: keyCode,
+                                        charactersIgnoringModifiers: charactersIgnoringModifiers,
+                                        modifierFlags: modifierFlags) {
+                return
+            }
             if modifierFlags.contains(.command),
                !isConfirmingContainerConfigurationDismissal,
                !isConfirmingContainerConfigurationRebuild,
                charactersIgnoringModifiers?.lowercased() == "s" {
                 saveContainerConfigurationDockerfile()
+                return
+            }
+            if dockerfileEditor.isFocused && usesDockerfileEditor {
                 return
             }
             if keyCode == 53 {
@@ -14671,7 +14628,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             case 53:
                 dismissWorkspaceRename()
             default:
-                if !editorInputController.isFocused,
+                if usesDockerfileEditor, let characters, !characters.isEmpty {
+                    dockerfileEditor.insertText(characters, replacementRange: nil)
+                } else if !editorInputController.isFocused,
                    let characters,
                    !characters.isEmpty {
                     focusEditorInput()
@@ -17393,7 +17352,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         codingAgentScope = nil
         codingAgentScroll = 0
         codingAgentMessage = ""
-        containerConfigurationDockerfile = definition.containerfile
+        dockerfileEditor.blur()
+        dockerfileEditor.setText(definition.containerfile, historyKey: "configuration:\(workspace.id):dockerfile")
+        dockerfileEditor.resetFind()
+        dockerfileEditor.resetScroll()
         containerConfigurationSavedDockerfile = definition.containerfile
         containerConfigurationEnvironment = definition.environment.map {
             "\($0.name)=\($0.value)"
@@ -17431,7 +17393,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         pendingContainerConfigurationPreviousRequiresRebuild = nil
         pendingContainerConfigurationRuntimeSave = nil
         containerConfigurationTextScroll = 0
-        containerConfigurationHorizontalScroll = 0
         containerConfigurationMountScroll = 0
         containerConfigurationBuildError = nil
         containerConfigurationBuildErrorScroll = 0
@@ -17467,10 +17428,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         editingResource = nil
         guard pendingDockerfileWorkspace != nil else { return }
         blurEditorInput()
-        dockerfileTextSurface.removeFromSuperlayer()
-        dockerfileTextSurface.discardTiles()
-        dockerfileTextSurface.textLayout = nil
-        dockerfileTextLayout = nil
+        dockerfileEditor.blur()
+        dockerfileEditor.resetFind()
         pendingDockerfileWorkspace = nil
         isShowingWorkspacePanel = false
         workspaceNamePromptDismissesPanel = false
@@ -17495,7 +17454,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         pendingContainerConfigurationPreviousRequiresRebuild = nil
         pendingContainerConfigurationRuntimeSave = nil
         containerConfigurationTextScroll = 0
-        containerConfigurationHorizontalScroll = 0
         containerConfigurationMountScroll = 0
         containerConfigurationBuildError = nil
         containerConfigurationBuildErrorScroll = 0
@@ -17516,7 +17474,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         if editorInputController.isFocused {
             switch containerConfigurationTab {
             case .dockerfile:
-                containerConfigurationDockerfile = editorInputController.text
+                break
             case .environment:
                 containerConfigurationEnvironment = editorInputController.text
                 scheduleContainerConfigurationEnvironmentSave(after: 0)
@@ -17529,7 +17487,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
         containerConfigurationTab = tab
         containerConfigurationTextScroll = 0
-        containerConfigurationHorizontalScroll = 0
         if tab == .mounts {
             containerConfigurationMountScroll = 0
         }
@@ -17579,10 +17536,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
               !isPerformingWorkspaceOperation else {
             return false
         }
-        if containerConfigurationTab == .dockerfile,
-           editorInputController.isFocused {
-            containerConfigurationDockerfile = editorInputController.text
-        }
+        dockerfileEditor.breakUndoCoalescing()
         let dockerfile = containerConfigurationDockerfile
         guard !dockerfile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             workspacePanelMessage = "The Dockerfile cannot be empty."
@@ -17608,11 +17562,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func discardContainerConfigurationDockerfileChanges() {
         guard containerConfigurationTab == .dockerfile,
               !isPerformingWorkspaceOperation else { return }
-        containerConfigurationDockerfile = containerConfigurationSavedDockerfile
-        workspaceRenameName = containerConfigurationSavedDockerfile
-        isSynchronizingEditorInput = true
-        editorInputController.setText(containerConfigurationSavedDockerfile)
-        isSynchronizingEditorInput = false
+        dockerfileEditor.replaceAllText(with: containerConfigurationSavedDockerfile)
         workspacePanelMessage = ""
         updateLayout()
     }
@@ -17778,19 +17728,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         isConfirmingContainerConfigurationRebuild = false
         containerConfigurationRebuildAfterDockerfileSave = false
         containerConfigurationDockerfile = containerConfigurationSavedDockerfile
-        workspaceRenameName = containerConfigurationSavedDockerfile
-        isSynchronizingEditorInput = true
-        editorInputController.setText(containerConfigurationSavedDockerfile)
-        isSynchronizingEditorInput = false
         rebuildContainerConfiguration()
     }
 
     private func requestContainerConfigurationDismissal() {
         guard isContainerConfigurationEditorVisible else { return }
-        if containerConfigurationTab == .dockerfile,
-           editorInputController.isFocused {
-            containerConfigurationDockerfile = editorInputController.text
-        }
         if pendingContainerConfigurationDockerfileSave != nil {
             containerConfigurationDismissAfterDockerfileSave = true
             blurEditorInput()
@@ -17952,7 +17894,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         if editorInputController.isFocused {
             switch containerConfigurationTab {
             case .dockerfile:
-                containerConfigurationDockerfile = editorInputController.text
+                break
             case .environment:
                 containerConfigurationEnvironment = editorInputController.text
             case .ports:
@@ -17976,7 +17918,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         workspaceNamePromptDismissesPanel = true
         workspacePanelMessage = ""
         containerConfigurationTextScroll = 0
-        containerConfigurationHorizontalScroll = 0
         switch containerConfigurationTab {
         case .dockerfile:
             workspaceRenameName = containerConfigurationDockerfile
@@ -18496,7 +18437,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         workspacePanelLayer.frame = workspacePanelFrame
         workspacePanelLayer.backgroundColor = resolvedCGColor(.windowBackgroundColor)
         applyPopoverStyle(workspacePanelLayer)
-        dockerfileTextSurface.removeFromSuperlayer()
         workspacePanelLayer.sublayers = nil
         containerConfigurationTextViewportLayer = nil
         containerConfigurationBuildErrorViewportLayer = nil
@@ -18611,9 +18551,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             tabX += tabWidth + 8
         }
 
-        containerConfigurationEditorToolbarFrame = .zero
-        containerConfigurationCookbookFrame = .zero
-        containerConfigurationCopyPathFrame = .zero
         let contentTop = tabY - 14
         let contentFrame = CGRect(x: 24,
                                   y: 108,
@@ -18635,10 +18572,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 width: contentFrame.width,
                 height: max(contentFrame.height - progressHeight, 100)
             )
-            renderContainerConfigurationTextEditor(
-                in: editorFrame,
-                placeholder: "FROM debian:bookworm"
-            )
+            renderDockerfileEditor(in: editorFrame,
+                                   workspace: workspace)
             if let progress = activeBuildProgress {
                 renderContainerBuildProgress(
                     progress,
@@ -18700,16 +18635,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         save.frame = saveFrame
         workspacePanelLayer.addSublayer(save)
         containerConfigurationSaveFrame = rootLayer.convert(saveFrame, from: workspacePanelLayer)
-        dockerfileZoomFrame = .zero
-        var messageLeft: CGFloat = 24
-        if containerConfigurationTab == .dockerfile {
-            let zoomFrame = CGRect(x: 24, y: 18, width: min(130, max(buttonX - 112, 60)), height: 30)
-            let zoom = makeButtonLayer(title: "\(Int(dockerfileTextScale * 100))% · Text size", emphasized: false)
-            zoom.frame = zoomFrame
-            workspacePanelLayer.addSublayer(zoom)
-            dockerfileZoomFrame = rootLayer.convert(zoomFrame, from: workspacePanelLayer)
-            messageLeft = zoomFrame.maxX + 12
-        }
+        let messageLeft: CGFloat = 24
 
         if isActiveContainerBuildProgress(workspace.buildProgress) ||
             !workspacePanelMessage.isEmpty || !safeSpaceDefinitionMessage.isEmpty {
@@ -18747,11 +18673,23 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         updateEditorTextInputGeometry()
     }
 
+    private func renderDockerfileEditor(in frame: CGRect, workspace: LocalWorkspaceRecord) {
+        editorInputFieldFrame = .zero
+        editorInputTextFrame = .zero
+        containerConfigurationTextViewportLayer = nil
+        containerConfigurationTextSelectionLayer = nil
+        containerConfigurationTextFragments = []
+        dockerfileEditor.highlightedRange = workspace.buildProgress.flatMap {
+            dockerfileSourceCharacterRange(for: $0, in: dockerfileEditor.text)
+        }
+        layoutCodeEditor(dockerfileEditor, in: workspacePanelLayer, frame: frame)
+        containerConfigurationTextVisibleFrame = rootLayer.convert(dockerfileEditor.textAreaFrame, from: dockerfileEditor.layer)
+    }
+
     private func renderContainerConfigurationTextEditor(
         in contentFrame: CGRect,
         placeholder: String
     ) {
-        let toolbarHeight: CGFloat = containerConfigurationTab == .dockerfile ? 36 : 0
         let localFieldFrame = CGRect(x: contentFrame.minX,
                                      y: contentFrame.minY,
                                      width: contentFrame.width,
@@ -18775,7 +18713,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         textClip.frame = CGRect(x: 0,
                                 y: 0,
                                 width: field.bounds.width,
-                                height: max(field.bounds.height - toolbarHeight, 1))
+                                height: max(field.bounds.height, 1))
         textClip.masksToBounds = true
         field.addSublayer(textClip)
 
@@ -18793,14 +18731,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             x: editorInputFieldFrame.minX + 12,
             y: editorInputFieldFrame.minY + 10,
             width: max(editorInputFieldFrame.width - 24, 1),
-            height: max(editorInputFieldFrame.height - 20 - toolbarHeight, 1)
+            height: max(editorInputFieldFrame.height - 20, 1)
         )
         containerConfigurationTextVisibleFrame = visibleTextFrame
         editorInputTextFrame = visibleTextFrame.offsetBy(
             dx: 0,
             dy: containerConfigurationTextScroll
         )
-        editorInputController.visualLineWidth = usesUnwrappedDockerfile ? nil : visibleTextFrame.width
+        editorInputController.visualLineWidth = visibleTextFrame.width
 
         let text: String
         if isRenamingContainerConfiguration {
@@ -18811,17 +18749,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 : workspaceRenameName
         }
         containerConfigurationTextWidth = visibleTextFrame.width
-        if usesUnwrappedDockerfile {
-            containerConfigurationTextWidth = max(visibleTextFrame.width,
-                cachedDockerfileLayout(for: text).width * dockerfileTextScale + 4)
-            containerConfigurationHorizontalScroll = min(containerConfigurationHorizontalScroll,
-                max(containerConfigurationTextWidth - visibleTextFrame.width, 0))
-        } else {
-            containerConfigurationHorizontalScroll = 0
-        }
-        viewport.frame.origin.x = -containerConfigurationHorizontalScroll
-        editorInputTextFrame.origin.x -= containerConfigurationHorizontalScroll
-        editorInputTextFrame.size.width = containerConfigurationTextWidth
         let layout = CreateFieldLayout(fieldFrame: editorInputFieldFrame,
                                        textFrame: editorInputTextFrame,
                                        key: "containerConfiguration",
@@ -18832,7 +18759,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         containerConfigurationTextFragmentsText = text
         containerConfigurationTextFragmentsWidth = editorInputTextFrame.width
         if text.isEmpty {
-            let placeholderLayer = makeTextLayer(size: 12 * editorTextScale,
+            let placeholderLayer = makeTextLayer(size: 12,
                                                  weight: .regular,
                                                  color: .placeholderTextColor,
                                                  monospaced: true)
@@ -18849,128 +18776,30 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         viewport.addSublayer(selectionLayer)
         containerConfigurationTextSelectionLayer = selectionLayer
         updateContainerConfigurationSelectionLayers()
-        let buildSourceRange = pendingDockerfileWorkspace?.buildProgress.flatMap {
-            dockerfileSourceCharacterRange(for: $0, in: text)
-        }
-        if usesUnwrappedDockerfile {
-            dockerfileTextSurface.frame = textClip.bounds
-            dockerfileTextSurface.textLayout = cachedDockerfileLayout(for: text)
-            dockerfileTextSurface.textColor = resolvedCGColor(.textColor)
-            dockerfileTextSurface.sourceHighlight = buildSourceRange
-            dockerfileTextSurface.highlightColor = resolvedCGColor(NSColor.controlAccentColor.withAlphaComponent(0.13))
-            textClip.addSublayer(dockerfileTextSurface)
-            updateDockerfileTextSurface()
-        } else {
-            for fragment in fragments {
-                let localY = fragment.y - editorInputFieldFrame.minY
-                guard localY > -localFieldFrame.height,
-                      localY < localFieldFrame.height * 2 else {
-                    continue
-                }
-                let line = makeTextLayer(size: 12 * editorTextScale,
-                                         weight: .regular,
-                                         color: .textColor,
-                                         monospaced: true)
-                if let buildSourceRange,
-                   fragment.end > buildSourceRange.lowerBound,
-                   fragment.start < buildSourceRange.upperBound {
-                    let highlight = CALayer()
-                    highlight.frame = CGRect(
-                        x: 7,
-                        y: localY - 1,
-                        width: max(visibleTextFrame.width + 10, 1),
-                        height: editorLineHeight + 2
-                    )
-                    highlight.backgroundColor = resolvedCGColor(
-                        NSColor.controlAccentColor.withAlphaComponent(0.13)
-                    )
-                    highlight.cornerRadius = 3
-                    viewport.insertSublayer(highlight, below: selectionLayer)
-                }
-                line.string = fragment.text
-                line.frame = CGRect(x: 12,
-                                    y: localY,
-                                    width: containerConfigurationTextWidth,
-                                    height: editorLineHeight)
-                viewport.addSublayer(line)
+        for fragment in fragments {
+            let localY = fragment.y - editorInputFieldFrame.minY
+            guard localY > -localFieldFrame.height,
+                  localY < localFieldFrame.height * 2 else {
+                continue
             }
+            let line = makeTextLayer(size: 12,
+                                     weight: .regular,
+                                     color: .textColor,
+                                     monospaced: true)
+            line.string = fragment.text
+            line.frame = CGRect(x: 12,
+                                y: localY,
+                                width: containerConfigurationTextWidth,
+                                height: editorLineHeight)
+            viewport.addSublayer(line)
         }
         if !isRenamingContainerConfiguration,
            let cursorFrame = editorInputCaretRect() {
             addBlinkingTextCaret(
                 to: viewport,
-                frame: cursorFrame.offsetBy(dx: -editorInputFieldFrame.minX + containerConfigurationHorizontalScroll,
+                frame: cursorFrame.offsetBy(dx: -editorInputFieldFrame.minX,
                                             dy: -editorInputFieldFrame.minY)
             )
-        }
-
-        if toolbarHeight > 0 {
-            let toolbar = CALayer()
-            toolbar.frame = CGRect(x: 0,
-                                   y: field.bounds.height - toolbarHeight,
-                                   width: field.bounds.width,
-                                   height: toolbarHeight)
-            toolbar.backgroundColor = resolvedCGColor(.controlBackgroundColor)
-            field.addSublayer(toolbar)
-
-            let divider = CALayer()
-            divider.frame = CGRect(x: 0,
-                                   y: 0,
-                                   width: toolbar.bounds.width,
-                                   height: 0.5)
-            divider.backgroundColor = resolvedCGColor(.separatorColor)
-            toolbar.addSublayer(divider)
-
-            let copyActionWidth: CGFloat = 190
-            let cookbookActionWidth: CGFloat = 130
-            let copyActionX = max(toolbar.bounds.width - copyActionWidth - 6, 6)
-            let cookbookActionX = max(copyActionX - cookbookActionWidth - 6, 6)
-
-            let cookbookIcon = makeSymbolButtonLayer(
-                symbolName: "book.closed",
-                accessibilityTitle: "View cookbook"
-            )
-            cookbookIcon.applyStyle(tintCGColor: resolvedCGColor(.controlAccentColor),
-                                    backgroundCGColor: resolvedCGColor(.clear))
-            cookbookIcon.frame = CGRect(x: cookbookActionX + 2, y: 5, width: 26, height: 26)
-            toolbar.addSublayer(cookbookIcon)
-
-            let cookbookLabel = makeTextLayer(size: 11,
-                                              weight: .medium,
-                                              color: .controlAccentColor)
-            cookbookLabel.string = "View cookbook"
-            cookbookLabel.frame = CGRect(x: cookbookActionX + 30, y: 10, width: 100, height: 16)
-            toolbar.addSublayer(cookbookLabel)
-
-            let icon = makeSymbolButtonLayer(
-                symbolName: "doc.on.doc",
-                accessibilityTitle: "Copy path to Dockerfile"
-            )
-            icon.applyStyle(tintCGColor: resolvedCGColor(.controlAccentColor),
-                            backgroundCGColor: resolvedCGColor(.clear))
-            icon.frame = CGRect(x: copyActionX + 2, y: 5, width: 26, height: 26)
-            toolbar.addSublayer(icon)
-
-            let label = makeTextLayer(size: 11,
-                                      weight: .medium,
-                                      color: .controlAccentColor)
-            label.string = "Copy path to Dockerfile"
-            label.frame = CGRect(x: copyActionX + 30, y: 10, width: 160, height: 16)
-            toolbar.addSublayer(label)
-
-            let cookbookActionFrame = CGRect(x: cookbookActionX, y: 2,
-                                             width: cookbookActionWidth, height: 32)
-            let copyActionFrame = CGRect(x: copyActionX, y: 2,
-                                         width: copyActionWidth, height: 32)
-            containerConfigurationEditorToolbarFrame = toolbar.frame
-                .offsetBy(dx: editorInputFieldFrame.minX,
-                          dy: editorInputFieldFrame.minY)
-            containerConfigurationCookbookFrame = cookbookActionFrame
-                .offsetBy(dx: containerConfigurationEditorToolbarFrame.minX,
-                          dy: containerConfigurationEditorToolbarFrame.minY)
-            containerConfigurationCopyPathFrame = copyActionFrame
-                .offsetBy(dx: containerConfigurationEditorToolbarFrame.minX,
-                          dy: containerConfigurationEditorToolbarFrame.minY)
         }
     }
 
@@ -21017,10 +20846,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func handleContextMenuSelection(menuID: UUID, itemID: String) {
-        if pendingTextZoomMenus.remove(menuID) != nil, let percentage = Double(itemID) {
-            resizeDockerfileText(percentage / 100)
-            return
-        }
         if itemID == "terminal", let selection = pendingContainerCommandMenuActions.removeValue(forKey: menuID) {
             openInTerminal(selection.workspace, commandID: selection.command?.id)
             return
@@ -21795,4 +21620,54 @@ private func withoutImplicitAnimations(_ body: () -> Void) {
     CATransaction.setDisableActions(true)
     body()
     CATransaction.commit()
+}
+
+extension BackendsHandler: CodeEditorHost {
+    func codeEditorTextDidChange(_ editor: CodeEditor) {
+        if editor === dockerfileEditor {
+            workspacePanelMessage = ""
+        } else if editor === bashCommandsEditor {
+            createValues["bashCommands"] = editor.text
+        }
+        updateLayout()
+    }
+
+    func codeEditorStateDidChange(_ editor: CodeEditor) {
+        if editor.isFocused {
+            if createInputController.isFocused { blurCreateField() }
+            if passwordInputController.isFocused { blurPasswordField() }
+            if editorInputController.isFocused { editorInputController.blur() }
+            blurCodeEditors(except: editor)
+            if editor === bashCommandsEditor { activeCreateFieldKey = "bashCommands" }
+        }
+        updateInputMode()
+        updateEditingAndPasteboardState()
+        sendCodeEditorTextInputGeometryUpdate()
+        notifyAccessibilityLayoutChanged()
+    }
+
+    func codeEditorTextScaleDidChange(_ editor: CodeEditor) {
+        codeEditorTextScale = editor.textScale
+        for other in codeEditors where other !== editor {
+            other.setTextScale(codeEditorTextScale)
+        }
+        sendCodeEditorTextInputGeometryUpdate()
+    }
+
+    func codeEditor(_ editor: CodeEditor, didActivateAccessory identifier: String, at point: CGPoint) {
+        switch identifier {
+        case "cookbook":
+            if let url = URL(string: "https://outershell.org/cookbook") {
+                outerframeHost.openURLExternally(url)
+            }
+        case "copyPath":
+            showContainerPathMenu(at: rootLayer.convert(point, from: editor.layer))
+        default:
+            break
+        }
+    }
+
+    func codeEditor(_ editor: CodeEditor, resolvedColor color: NSColor) -> CGColor {
+        resolvedCGColor(color)
+    }
 }

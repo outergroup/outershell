@@ -31,6 +31,7 @@ SUPPORT_IMAGE = "outershell/support"
 SUPPORT_LINE = "COPY --from=outershell/support /outershell-rootfs/ /"
 SUPPORT_CONTEXT_LABEL = "org.outershell.support-context"
 CONTAINER_INIT = "/usr/local/bin/outershell-container-init"
+CONTAINER_STOP_TIMEOUT_SECONDS = "30"
 CONTAINER_ENVIRONMENT = [
     "XDG_RUNTIME_DIR=/run/user/0",
     "OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api",
@@ -1118,6 +1119,7 @@ def stage_build_context(container_id):
 
 def remove_runtime_container(container_id):
     stop_relays(container_id)
+    docker(["stop", "--time", CONTAINER_STOP_TIMEOUT_SECONDS, container_name(container_id)])
     docker(["rm", "--force", container_name(container_id)])
 
 
@@ -1191,6 +1193,7 @@ def create_runtime_container(container_id):
     ]
     if settings["useInit"]:
         arguments.append("--init")
+    arguments += ["--stop-timeout", CONTAINER_STOP_TIMEOUT_SECONDS]
     arguments += ["--network", settings["networkMode"], "--restart", settings["restartPolicy"],
                   "--entrypoint", CONTAINER_INIT, "--user", "0"]
     for variable in CONTAINER_ENVIRONMENT:
@@ -1643,7 +1646,7 @@ def operation_start(request):
 
 def operation_stop(request):
     container_id = request["workspaceID"]
-    docker(["stop", container_name(container_id)], check=True)
+    docker(["stop", "--time", CONTAINER_STOP_TIMEOUT_SECONDS, container_name(container_id)], check=True)
     stop_relays(container_id)
 
 
