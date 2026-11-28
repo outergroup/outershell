@@ -4155,6 +4155,7 @@ static bool lookup_launchd_backend_any_for_scope(const char *service_id,
 #define BACKEND_FLAG_MENU_BAR_VISIBILITY_ENABLED 0x200u
 #define BACKEND_FLAG_MENU_BAR_VISIBILITY_AVAILABLE 0x400u
 #define BACKEND_FLAG_HAS_ICON_DATA 0x800u
+#define BACKEND_FLAG_CAN_UNREGISTER 0x1000u
 #define LOG_FILE_FLAG_READABLE 0x01u
 #define FILE_PICKER_FLAG_IS_DIRECTORY 0x01u
 #define FILE_PICKER_FLAG_WILL_CREATE 0x02u
@@ -4610,7 +4611,8 @@ static bool append_registered_backend_payloads(const RegistryStore *database,
                                                BinaryPayloadList *payloads,
                                                bool *bundled_installed,
                                                size_t bundled_installed_count,
-                                               const char *registry_scope) {
+                                               const char *registry_scope,
+                                               bool primary_registry) {
     bool ok = true;
     for (size_t i = 0; ok && database && i < database->backend_count; i++) {
         const RegistryBackendRecord *record = &database->backends[i];
@@ -4687,6 +4689,7 @@ static bool append_registered_backend_payloads(const RegistryStore *database,
         }
 #endif
         if (owns_plist) flags |= BACKEND_FLAG_OWNS_LAUNCHD_PLIST;
+        if (primary_registry && !record->owns_unit && !is_self && !bundled_app) flags |= BACKEND_FLAG_CAN_UNREGISTER;
 
         StringBuilder frontends = {0};
         StringBuilder logs = {0};
@@ -4774,12 +4777,12 @@ static void send_backends_response(int fd) {
     if (have_user_database) {
         ok = ok && append_registered_backend_payloads(&user_database, &payloads, bundled_installed,
                                                        sizeof(bundled_installed) / sizeof(bundled_installed[0]),
-                                                       primary_registry_scope);
+                                                       primary_registry_scope, true);
     }
     if (have_system_database) {
         ok = ok && append_registered_backend_payloads(&system_database, &payloads, system_bundled_installed,
                                                        sizeof(bundled_installed) / sizeof(bundled_installed[0]),
-                                                       "system");
+                                                       "system", false);
     }
     for (size_t i = 0; ok && i < sizeof(kBundledApps) / sizeof(kBundledApps[0]); i++) {
         if (!bundled_app_is_available_on_platform(&kBundledApps[i])) continue;
@@ -5405,6 +5408,7 @@ static bool install_bundled_app(const BundledAppDefinition *app,
                                 char *message,
                                 size_t message_size);
 static bool uninstall_backend(const char *service_id, const char *requested_scope, const char *sudo_password, bool *needs_password, char *message, size_t message_size);
+static bool unregister_external_backend(const char *service_id, char *message, size_t message_size);
 
 static void send_control_response(int fd, const char *query, const char *body) {
     char service_id[PATH_MAX] = "";
@@ -5624,6 +5628,15 @@ static void send_control_response(int fd, const char *query, const char *body) {
 	        send_action_response_ex(fd, ok ? 200 : (needs_password ? 401 : 500), ok, message, needs_password);
 	        return;
 	    }
+
+    if (strcmp(operation, "unregister") == 0) {
+        char message[4096] = "";
+        bool ok = unregister_external_backend(service_id, message, sizeof(message));
+        log_event("%s backend %s: %s", ok ? "Unregistered" : "Failed to unregister", service_id, message);
+        if (ok) mark_backend_event_changed();
+        send_action_response(fd, ok ? 200 : 400, ok, message);
+        return;
+    }
 
     if (strcmp(operation, "uninstall") == 0) {
         char message[4096] = "";
@@ -9308,6 +9321,32 @@ static bool unregister_backend_records(const char *service_id, char *error, size
     if (!registry_store_open_user_readwrite(&database, error, error_size)) return false;
     (void)registry_store_remove_backend_and_owned_records(&database, service_id);
     return registry_store_close(&database, true, error, error_size);
+}
+
+static bool unregister_external_backend(const char *service_id, char *message, size_t message_size) {
+    if (is_home_screen_service_id(service_id) || bundled_app_for_service_id(service_id)) {
+        snprintf(message, message_size, "Outer Shell installed %s. Uninstall it instead.", service_id);
+        return false;
+    }
+    RegistryStore database;
+    char error[1024] = "";
+    if (!registry_store_open_user_readwrite(&database, error, sizeof(error))) {
+        snprintf(message, message_size, "%s", error);
+        return false;
+    }
+    const RegistryBackendRecord *record = registry_store_find_backend_const(&database, service_id);
+    if (!record || record->owns_unit) {
+        snprintf(message, message_size, record ? "Outer Shell installed %s. Uninstall it instead." : "%s is not registered.", service_id);
+        (void)registry_store_close(&database, false, error, sizeof(error));
+        return false;
+    }
+    (void)registry_store_remove_backend_and_owned_records(&database, service_id);
+    if (!registry_store_close(&database, true, error, sizeof(error))) {
+        snprintf(message, message_size, "%s", error);
+        return false;
+    }
+    snprintf(message, message_size, "Removed %s from Outer Shell.", service_id);
+    return true;
 }
 
 static bool uninstall_local_home_screen(const char *sudo_password,

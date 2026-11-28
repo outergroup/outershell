@@ -326,6 +326,7 @@
       hasRootSupport: Boolean(flags & 0x100),
       menuBarVisibilityEnabled: Boolean(flags & 0x200),
       menuBarVisibilityAvailable: Boolean(flags & 0x400),
+      canUnregister: Boolean(flags & 0x1000),
       frontends: reader.child(68).payloadArray().map(decodeFrontend),
       logFiles: reader.child(76).payloadArray().map(decodeLogFile),
       installedVersion: "",
@@ -1082,6 +1083,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     openAddDialog("agent");
   }
 
+  const gearIcon = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.42 4.36L10.59 2.10A10 10 0 0 1 13.41 2.10L13.58 4.36A7.8 7.8 0 0 1 16.28 5.48L18.00 4.00A10 10 0 0 1 20.00 6.00L18.52 7.72A7.8 7.8 0 0 1 19.64 10.42L21.90 10.59A10 10 0 0 1 21.90 13.41L19.64 13.58A7.8 7.8 0 0 1 18.52 16.28L20.00 18.00A10 10 0 0 1 18.00 20.00L16.28 18.52A7.8 7.8 0 0 1 13.58 19.64L13.41 21.90A10 10 0 0 1 10.59 21.90L10.42 19.64A7.8 7.8 0 0 1 7.72 18.52L6.00 20.00A10 10 0 0 1 4.00 18.00L5.48 16.28A7.8 7.8 0 0 1 4.36 13.58L2.10 13.41A10 10 0 0 1 2.10 10.59L4.36 10.42A7.8 7.8 0 0 1 5.48 7.72L4.00 6.00A10 10 0 0 1 6.00 4.00L7.72 5.48A7.8 7.8 0 0 1 10.42 4.36Z"/><circle cx="12" cy="12" r="3"/></svg>';
   function renderOverview(entries) {
     if (state.groupDrag || state.endpointDrag) return;
     if (renderInitialLoading()) return;
@@ -1111,13 +1113,12 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       const order = state.endpointOrder[group.id] || [];
       const ranks = new Map(order.map((key, index) => [key, index]));
       const listed = group.entries.filter(entry => !pins.includes(entry.key)).sort((a, b) => (ranks.get(a.key) ?? Infinity) - (ranks.get(b.key) ?? Infinity));
-      const controls = workspace?.runtimeKind === "wsl" ? `<div class="overview-controls">${!safeSpaceIsRunning(workspace) ? `<button type="button" data-action="start-safe-space" data-safe-space-id="${id}" ${preparing ? "disabled" : ""}>${preparing ? "Starting…" : "Start"}</button>` : ""}<button type="button" data-action="edit-container" data-safe-space-id="${id}" aria-label="Manage ${escapeHTML(group.name)}">Manage…</button></div>` : "";
-      const addMore = workspace?.runtimeKind === "wsl"
-        ? `<button class="overview-add-more" type="button" data-action="open-wsl-add" data-safe-space-id="${id}" data-scope="${group.id.endsWith(":root") ? "system" : "user"}" >Add more…</button>`
-        : workspace
-        ? `<button class="overview-add-more" type="button" data-action="manage-container" data-safe-space-id="${id}" aria-label="Manage ${escapeHTML(group.name)}">Manage…</button>`
-        : `<button class="overview-add-more" type="button" data-action="open-add" data-scope="${group.id === "root" ? "system" : "user"}">Add more…</button>`;
-      return `<section class="overview-identity" data-group-id="${escapeHTML(group.id)}"><div class="overview-apps"><header class="overview-group-handle" tabindex="0" aria-label="Reorder ${escapeHTML(group.name)}${group.shield ? ", Administrator" : ""}. Hold and drag, or use arrow keys." title="Hold and drag to reorder" data-group-handle><div class="overview-group-heading"><h2>${escapeHTML(group.name)}</h2><p>${shield}${escapeHTML(group.note)}</p></div>${controls}</header><div class="overview-shortcuts" data-endpoint-area="pins">${pins.map(key => group.entries.find(entry => entry.key === key)).filter(Boolean).map(overviewShortcut).join("")}</div><div class="overview-list" data-endpoint-area="list">${listed.map(overviewEndpoint).join("") || `<p class="overview-empty">${state.loading || (workspace && state.safeSpacesLoading) ? "Loading…" : group.entries.length ? "" : "No registered endpoints."}</p>`}</div>${workspace?.buildProgress ? `<details class="container-build-progress"><summary>${escapeHTML(workspace.buildProgress.detail || workspace.buildProgress.phase)}</summary><pre>${escapeHTML(workspace.buildProgress.log || "")}</pre></details>` : ""}</div><div class="overview-tools">${containerCommandsHTML(workspace)}</div><footer class="overview-footer">${addMore}</footer></section>`;
+      const gearAction = workspace
+        ? `data-action="edit-container" data-safe-space-id="${id}" data-scope="${group.id.endsWith(":root") ? "system" : "user"}"`
+        : `data-action="host-settings" data-scope="${group.id === "root" ? "system" : "user"}"`;
+      const startButton = workspace?.runtimeKind === "wsl" && !safeSpaceIsRunning(workspace) ? `<button type="button" data-action="start-safe-space" data-safe-space-id="${id}" ${preparing ? "disabled" : ""}>${preparing ? "Starting…" : "Start"}</button>` : "";
+      const controls = `<div class="overview-controls">${startButton}<button class="overview-settings" type="button" ${gearAction} aria-label="Settings for ${escapeHTML(group.name)}" title="Settings">${gearIcon}</button></div>`;
+      return `<section class="overview-identity" data-group-id="${escapeHTML(group.id)}"><div class="overview-apps"><header class="overview-group-handle" tabindex="0" aria-label="Reorder ${escapeHTML(group.name)}${group.shield ? ", Administrator" : ""}. Hold and drag, or use arrow keys." title="Hold and drag to reorder" data-group-handle><div class="overview-group-heading"><h2>${escapeHTML(group.name)}</h2><p>${shield}${escapeHTML(group.note)}</p></div>${controls}</header><div class="overview-shortcuts" data-endpoint-area="pins">${pins.map(key => group.entries.find(entry => entry.key === key)).filter(Boolean).map(overviewShortcut).join("")}</div><div class="overview-list" data-endpoint-area="list">${listed.map(overviewEndpoint).join("") || `<p class="overview-empty">${state.loading || (workspace && state.safeSpacesLoading) ? "Loading…" : group.entries.length ? "" : "No registered endpoints."}</p>`}</div>${workspace?.buildProgress ? `<details class="container-build-progress"><summary>${escapeHTML(workspace.buildProgress.detail || workspace.buildProgress.phase)}</summary><pre>${escapeHTML(workspace.buildProgress.log || "")}</pre></details>` : ""}</div><div class="overview-tools">${containerCommandsHTML(workspace)}</div></section>`;
     }).join("") + `<button class="overview-add-container" type="button" data-action="manage-containers"><span aria-hidden="true">+</span>Manage containers</button>`;
     if (state.overviewMarkup !== markup) {
       const template = document.createElement("template");
@@ -1823,7 +1824,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     dialog.style.visibility = "hidden";
     const bounds = dialog.getBoundingClientRect();
     const inset = 9;
-    const left = Math.max(inset, Math.min(point.x, window.innerWidth - bounds.width - inset));
+    const left = Math.max(inset, Math.min(point.alignRight ? point.x - bounds.width : point.x, window.innerWidth - bounds.width - inset));
     const top = Math.max(inset, Math.min(point.y, window.innerHeight - bounds.height - inset));
     dialog.style.left = `${left}px`;
     dialog.style.top = `${top}px`;
@@ -1889,6 +1890,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const container = addContainer();
     if (!["agent", "catalog", "bash", "dockerfile"].includes(tab)) tab = "agent";
     if ((container && (!managedContainer(container) || !["agent", "dockerfile"].includes(tab))) || (tab === "dockerfile" && (!container || !managedContainer(container)))) tab = "agent";
+    if (!state.addWorkspace && tab === "agent") tab = "catalog";
     const windowsCommands = state.hostPlatform === "windows" && !state.addWorkspace;
     const windowsAdministrator = windowsCommands && state.addScope === "system";
     state.addTab = tab;
@@ -1917,22 +1919,22 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       <footer class="dialog-footer"><button class="secondary-button" type="button" data-action="close-dialog">Cancel</button><button class="primary-button" type="submit">Create app</button></footer>
     </form>`;
     const codingAgent = codingAgentHTML();
-    const dockerfile = container ? `<div class="customize-intro"><h3>Edit your Dockerfile directly</h3><p>Write the Dockerfile changes yourself, or use the Coding agent option to help write them. Both approaches preserve your setup across rebuilds.</p><p class="dockerfile-details">The container editor also includes folder mounts, environment values, and runtime settings for ${escapeHTML(container.name)}.</p><div class="add-actions"><button class="primary-button" type="button" data-action="configure-container" data-safe-space-id="${escapeHTML(container.id)}">Edit container…</button></div></div>` : "";
+    const dockerfile = container ? `<div class="customize-intro"><h3>Edit your Dockerfile directly</h3><p>Write the Dockerfile changes yourself, or ask a coding agent to help. Either way, your setup survives rebuilds.</p><p class="dockerfile-details">The container editor also includes folder mounts, environment values, and runtime settings for ${escapeHTML(container.name)}.</p><div class="add-actions"><button class="primary-button" type="button" data-action="configure-container" data-safe-space-id="${escapeHTML(container.id)}">Edit container…</button></div></div>` : "";
     const categories = [
       ["agent", "Coding agent", '<path d="M21 11a8 8 0 0 1-8 8H7l-5 3V11a9 9 0 0 1 19 0Z"/><path d="m7 9 3 3-3 3m6 0h4"/>'],
       ...(container && managedContainer(container) ? [["dockerfile", "Manual", '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6M8 13h8M8 17h6"/>']] : []),
       ["catalog", "Outer Shell app catalog", '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'],
       ["bash", windowsCommands ? "Run commands" : "Run bash commands", '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="m6 8 3 3-3 3m6 0h5"/>'],
-    ].filter(([id]) => (!container || id === "agent" || managedContainer(container) && id === "dockerfile") && (!(state.addWorkspace || windowsCommands) || state.addScope !== "system" || id === "catalog" || id === "agent" || id === "dockerfile" || windowsCommands && id === "bash"));
+    ].filter(([id]) => (state.addWorkspace || id !== "agent") && (!container || id === "agent" || managedContainer(container) && id === "dockerfile") && (!(state.addWorkspace || windowsCommands) || state.addScope !== "system" || id === "catalog" || id === "agent" || id === "dockerfile" || windowsCommands && id === "bash"));
     const dialog = openDialog(`
-      <header class="dialog-header"><div class="dialog-title-wrap">${container ? `<button class="container-back" type="button" data-action="manage-container" data-safe-space-id="${escapeHTML(container.id)}">‹ Manage</button>` : ""}<h2 id="dialog-title">${container ? "Edit container" : "Add Apps"}${state.addWorkspace ? ` · ${escapeHTML(state.addWorkspace.name)}${container ? "" : ` / ${state.addScope === "system" ? "root" : escapeHTML(state.addWorkspace.userName || "user")}`}` : ""}</h2></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
+      <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${container ? "Edit container" : "Add Apps"}${state.addWorkspace ? ` · ${escapeHTML(state.addWorkspace.name)}${container ? "" : ` / ${state.addScope === "system" ? "root" : escapeHTML(state.addWorkspace.userName || "user")}`}` : ""}</h2></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
       <div class="dialog-body">
         <nav class="add-categories" aria-label="Add app type">${categories.map(([id, title, paths]) => `<button class="add-category" type="button" data-action="add-tab" data-tab="${id}" aria-pressed="${tab === id}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg><span>${title}</span></button>`).join("")}</nav>
         <section class="add-content" aria-label="${categories.find(([id]) => id === tab)?.[1] || "Apps"}">${tab === "dockerfile" ? dockerfile : tab === "catalog" ? catalog : tab === "bash" ? bash : codingAgent}</section>
       </div>`, "add-apps-dialog");
     if (tab === "bash" && windowsAdministrator) {
       const content = dialog.querySelector(".add-content");
-      content.innerHTML = '<p>Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose Administrator → Add more… → Run commands, and approve the Windows UAC prompt.</p>';
+      content.innerHTML = '<p>Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose the gear on Administrator → Add Apps… → Run commands, and approve the Windows UAC prompt.</p>';
       fetch("/api/admin-commands", { cache: "no-store" }).then(response => response.json()).then(capabilities => {
         if (!dialog.isConnected || !capabilities.localSetup) return;
         content.innerHTML = bash;
@@ -2058,11 +2060,13 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
         management.push(`<button class="context-menu-item menu-toggle" type="button" data-action="toggle-menu-bar" data-backend-key="${key}" data-enabled="${backend.menuBarVisibilityEnabled ? "true" : "false"}" role="menuitemcheckbox" aria-checked="${backend.menuBarVisibilityEnabled ? "true" : "false"}">${contextMenuGlyph(backend.menuBarVisibilityEnabled ? "✓" : "")}<span>Show in macOS menu bar when backends are running</span></button>`);
       }
     }
-    if (isOuterShell || backend.canUninstall) {
+    if (backend.canUnregister) {
+      management.push(`<button class="context-menu-item danger" type="button" data-action="unregister-backend" data-backend-key="${escapeHTML(backendKey(backend))}" role="menuitem">${contextMenuGlyph("×")}<span>Remove from Outer Shell…</span></button>`);
+    } else if (isOuterShell || backend.canUninstall) {
       management.push(`<button class="context-menu-item danger" type="button" data-action="${isOuterShell ? "uninstall-outer-shell" : "uninstall"}" data-backend-key="${escapeHTML(backendKey(backend))}" role="menuitem">${contextMenuGlyph("−")}<span>Uninstall</span></button>`);
     }
     sections.push(...management);
-    showContextMenu(`<div class="context-menu-app-heading">${launcherIconHTML(item)}<strong>${escapeHTML(item.displayName)}</strong></div><section class="context-menu-section">${sections.filter(Boolean).join("")}</section>`, point, `${item.displayName} actions`);
+    showContextMenu(`<section class="context-menu-section">${sections.filter(Boolean).join("")}</section>`, point, `${item.displayName} actions`);
   }
 
   function managedContainer(workspace) {
@@ -2075,47 +2079,6 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
 
   function containerDialogHeader(title) {
     return `<header class="dialog-header"><h2 id="dialog-title">${escapeHTML(title)}</h2><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>`;
-  }
-
-  function containerManagementDetails(workspace) {
-    const rows = [
-      ["Status", safeSpaceState(workspace)],
-      ["Image", workspace.definition?.baseImage],
-      ["Runtime", safeSpaceRuntimeDescription(workspace)],
-      ["Resources", workspace.cpus && workspace.memoryInMB ? `${workspace.cpus} CPUs · ${formatMemoryMB(workspace.memoryInMB)} memory` : ""]
-    ].filter(([, value]) => value);
-    return `<dl class="container-management-details">${rows.map(([label, value]) => `<div><dt>${label}</dt><dd>${escapeHTML(value)}</dd></div>`).join("")}</dl>`;
-  }
-
-  async function openContainerManagement(id) {
-    const workspace = findSafeSpace(id);
-    if (!workspace) return;
-    state.addWorkspace = null;
-    const managed = managedContainer(workspace);
-    const preparing = containerPreparing(workspace);
-    const running = safeSpaceIsRunning(workspace);
-    const attributes = `data-safe-space-id="${escapeHTML(id)}"`;
-    const dialog = openDialog(`${containerDialogHeader(`Container: ${workspace.name}`)}
-      <div class="dialog-body">
-        <div data-container-details>${containerManagementDetails(workspace)}</div>
-        <div class="container-management-actions">
-          <button type="button" data-action="${managed ? "configure-container" : "open-container-add"}" ${attributes} ${preparing ? "disabled" : ""}><span><strong>Edit…</strong><small>${managed ? "Use a coding agent or edit the container configuration manually." : "Use a coding agent to work inside this container."}</small></span><span aria-hidden="true">›</span></button>
-          ${managed ? `<button type="button" data-action="share-container" ${attributes} ${preparing ? "disabled" : ""}><span><strong>Share…</strong><small>Export this container to use on another machine.</small></span><span aria-hidden="true">›</span></button>` : ""}
-        </div>
-        <div class="container-lifecycle-actions">
-          <button type="button" data-action="container-control" data-operation="${running ? "stop" : "start"}" ${attributes} ${preparing ? "disabled" : ""}>${preparing ? "Preparing…" : running ? "Stop" : "Start"}</button>
-          <button class="danger" type="button" data-action="delete-container" ${attributes} ${preparing ? "disabled" : ""}>${managed ? "Delete…" : "Remove from Outer Shell…"}</button>
-        </div>
-        <p class="form-message" data-management-message role="status"></p>
-      </div>`, "container-management-dialog");
-    try {
-      const result = await safeSpaceRequest("listDetails", { workspaceID: id, configurationOnly: true });
-      if (!dialog.isConnected) return;
-      const current = result.workspaces?.find(value => value.id === id);
-      if (current) dialog.querySelector("[data-container-details]").innerHTML = containerManagementDetails({ ...workspace, ...current });
-    } catch (error) {
-      if (dialog.isConnected) dialog.querySelector("[data-management-message]").textContent = error.message || String(error);
-    }
   }
 
   function openManageContainers() {
@@ -2870,9 +2833,8 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       return;
     }
     state.addWorkspace = workspace;
-    const codingAgent = codingAgentHTML(null, true);
     const infrastructure = (workspace.mounts || []).filter(mount => mount.isInfrastructure);
-    const tabs = [["dockerfile", "Dockerfile"], ["agent", "Coding agent"], ["mounts", "Folder mounts"], ["environment", "Environment"], ["ports", "Network"], ["runtime", "Runtime"]];
+    const tabs = [["dockerfile", "Dockerfile"], ["mounts", "Folder mounts"], ["environment", "Environment"], ["ports", "Network"], ["runtime", "Runtime"]];
     const resourceProvider = state.providers.find(provider => provider.id === workspace.runtime?.providerID);
     const dialog = openDialog(`${containerDialogHeader(`Container: ${workspace.name}`)}
       <form class="container-form" novalidate><div class="dialog-body">
@@ -2880,7 +2842,6 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
         <div class="configuration-tabs" role="tablist" aria-label="Container configuration">${tabs.map(([key, label], index) => `<button type="button" role="tab" id="config-tab-${key}" aria-controls="config-panel-${key}" aria-selected="${index === 0}" data-config-tab="${key}">${label}</button>`).join("")}</div>
         <div class="configuration-content">
         <section role="tabpanel" id="config-panel-dockerfile" aria-labelledby="config-tab-dockerfile" data-config-panel="dockerfile">${codeEditorHTML({ id: "container-dockerfile", name: "dockerfile", label: "Dockerfile", value: definition.containerfile })}</section>
-        <section role="tabpanel" id="config-panel-agent" aria-labelledby="config-tab-agent" data-config-panel="agent" hidden>${codingAgent}</section>
         <section role="tabpanel" id="config-panel-mounts" aria-labelledby="config-tab-mounts" data-config-panel="mounts" hidden><div class="mounts-heading"><div><h3>Folder mounts</h3><p>${agentConnection().local ? "Share a folder with this container." : "Make an existing server folder available inside this container."}</p></div><button class="secondary-button" type="button" data-add-row="mounts"><span aria-hidden="true">＋</span> Add folder mount</button></div><div class="mount-list" data-rows="mounts">${(workspace.mounts || []).filter(mount => !mount.isInfrastructure).map(mount => configurationRow("mounts", mount)).join("")}</div><p class="mount-empty">No folder mounts yet. Add a folder to share files with this container.</p>${infrastructure.length ? `<details class="managed-mounts"><summary>Managed by Outer Shell <span>(${infrastructure.length})</span></summary><p>These folders support the container and are managed automatically.</p><div class="managed-mount-list">${infrastructure.map(mount => `<div><code>${escapeHTML(mount.hostPath)}</code><span aria-hidden="true">→</span><code>${escapeHTML(mount.guestPath)}</code></div>`).join("")}</div></details>` : ""}</section>
         <section role="tabpanel" id="config-panel-environment" aria-labelledby="config-tab-environment" data-config-panel="environment" hidden><div data-rows="environment">${(definition.environment || []).map(value => configurationRow("environment", value)).join("")}</div><button type="button" data-add-row="environment">Add variable</button></section>
         <section role="tabpanel" id="config-panel-ports" aria-labelledby="config-tab-ports" data-config-panel="ports" hidden>${definition.supportsRuntimeSettings ? `<label class="field">Network mode<select name="networkMode"><option value="bridge" ${definition.networkMode !== "host" ? "selected" : ""}>Isolated network</option><option value="host" ${definition.networkMode === "host" ? "selected" : ""}>Host network</option></select></label><p class="field-note">Host networking shares the server’s network for LAN device discovery. Apps listen directly on server ports and may be reachable from other devices. Port mappings are not used.</p>` : ""}<p class="field-note">Publish a container TCP port on this server when using an isolated network.</p><div data-rows="ports">${(definition.publishedPorts || []).map(value => configurationRow("ports", value)).join("")}</div><button type="button" data-add-row="ports">Add port</button></section>
@@ -2993,10 +2954,10 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
   function openShareContainer(id) {
     const workspace = findSafeSpace(id);
     if (!workspace || !managedContainer(workspace)) return;
-    const dialog = openDialog(`${containerDialogHeader("Share Container")}
+    const dialog = openDialog(`${containerDialogHeader("Export Container")}
       <form class="container-form"><div class="dialog-body">
         <p>Create a portable archive of ${escapeHTML(workspace.name)} with its Dockerfile and build-context files.</p>
-        <label class="container-check"><input name="persistent" type="checkbox">Include persistent data</label>
+        <label class="container-check"><input name="persistent" type="checkbox">Include persistent data (may contain credentials)</label>
         <label class="container-check"><input name="mounts" type="checkbox">Include mounted folders from this server</label>
         <p class="field-note">The archive includes configured environment values. Only include data you intend to share.</p>
         <p class="container-message" role="status"></p><div class="container-download"></div>
@@ -3155,9 +3116,60 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     dialog.querySelector('[data-action="close-dialog"]')?.focus();
   }
 
+  function openCardSettingsMenu(settings, point) {
+    const scope = settings.dataset.scope === "system" ? "system" : "user";
+    if (settings.dataset.action === "host-settings") {
+      const name = settings.closest(".overview-identity")?.querySelector("h2")?.textContent || "Settings";
+      openHostSettingsMenu(scope, name, point);
+      return;
+    }
+    const workspace = findSafeSpace(settings.dataset.safeSpaceId);
+    if (workspace) openContainerSettingsMenu(workspace, point, scope);
+  }
+
+  function openHostSettingsMenu(scope, name, point) {
+    const item = (action, glyph, label) => `<button class="context-menu-item" type="button" data-action="${action}" data-scope="${scope}" role="menuitem">${contextMenuGlyph(glyph)}<span>${label}</span></button>`;
+    showContextMenu(`<section class="context-menu-section">${item("open-add", "+", "Add Apps…")}${item("open-agent-instructions", "›_", "Coding Agent Instructions…")}</section>`, point, `${name} settings`);
+  }
+
+  function openAgentInstructions(scope) {
+    state.addWorkspace = null;
+    state.addScope = scope;
+    openDialog(`<header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">Coding Agent Instructions</h2></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
+      <div class="dialog-body">${codingAgentHTML()}</div>`, "add-apps-dialog agent-instructions-dialog");
+  }
+
+  function openContainerAgentInstructions(workspace) {
+    state.addWorkspace = workspace;
+    state.addScope = "user";
+    openDialog(`<header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">Coding Agent Instructions · ${escapeHTML(workspace.name || "Container")}</h2></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
+      <div class="dialog-body">${codingAgentHTML("server")}</div>`, "add-apps-dialog agent-instructions-dialog");
+  }
+
+  function openContainerSettingsMenu(workspace, point, scope = "user") {
+    const id = escapeHTML(workspace.id);
+    const name = workspace.name || "Container";
+    const running = safeSpaceIsRunning(workspace);
+    const preparing = containerPreparing(workspace);
+    const disabled = preparing ? "disabled" : "";
+    const item = (action, glyph, label, extra = "", danger = false) => `<button class="context-menu-item${danger ? " danger" : ""}" type="button" data-action="${action}" data-safe-space-id="${id}" ${extra} role="menuitem" ${disabled}>${contextMenuGlyph(glyph)}<span>${label}</span></button>`;
+    const isWSL = workspace.runtimeKind === "wsl";
+    const managed = !isWSL && managedContainer(workspace);
+    const primary = isWSL ? [
+      item("open-wsl-add", "+", "Add Apps…", `data-scope="${scope === "system" ? "system" : "user"}"`)
+    ] : [
+      ...(managed ? [item("configure-container", "✎", "Edit Container…")] : []),
+      item("open-container-agent-instructions", "›_", "Coding Agent Instructions…")
+    ];
+    const lifecycle = item("container-control", running ? "■" : "▶", preparing ? "Preparing…" : running ? "Stop" : "Start", `data-operation="${running ? "stop" : "start"}" data-service-id="" data-frontend-key=""`);
+    const removal = isWSL ? "" : `<section class="context-menu-section">${managed ? item("share-container", "⇪", "Export Container…") : ""}${item("delete-container", "×", managed ? "Delete…" : "Remove from Outer Shell…", "", true)}</section>`;
+    showContextMenu(`<section class="context-menu-section">${primary.join("")}</section><section class="context-menu-section">${lifecycle}</section>${removal}`, point, `${name} settings`);
+  }
+
   function openContainerMenu(id, serviceID, frontendKey, point = null, context = "endpoint") {
     const workspace = findSafeSpace(id);
     if (!workspace) return;
+    if (!serviceID) { openContainerSettingsMenu(workspace, point); return; }
     const app = serviceID ? findSafeSpaceApp(workspace, serviceID, frontendKey) : null;
     if (serviceID && !app) return;
     const name = app ? state.endpointNames[containerBookmarkKey(workspace, app)] || app.displayName || app.serviceID : workspace.name || "Container";
@@ -3166,8 +3178,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const operation = app ? (running ? "stopApp" : "startApp") : (running ? "stop" : "start");
     const attributes = `data-safe-space-id="${escapeHTML(id)}" data-service-id="${escapeHTML(serviceID || "")}" data-frontend-key="${escapeHTML(frontendKey || "")}"`;
     const url = app ? safeSpaceAppURL(app) : "";
-    showContextMenu(`<div class="context-menu-app-heading">${app ? launcherIconHTML(findItem(containerBookmarkKey(workspace, app))) : ""}<strong>${escapeHTML(name)}</strong></div>
-      <section class="context-menu-section">
+    showContextMenu(`<section class="context-menu-section">
         ${!app && managedContainer(workspace) ? `<button class="context-menu-item" type="button" data-action="configure-container" data-safe-space-id="${escapeHTML(id)}" role="menuitem" ${preparing ? "disabled" : ""}>${contextMenuGlyph("✎")}<span>Edit container…</span></button><button class="context-menu-item" type="button" data-action="share-container" data-safe-space-id="${escapeHTML(id)}" role="menuitem" ${preparing ? "disabled" : ""}>${contextMenuGlyph("↗")}<span>Share Container…</span></button>` : ""}
         ${app ? pinMenuHTML(containerBookmarkKey(workspace, app), context === "shortcut") + renameEndpointMenuHTML(findItem(containerBookmarkKey(workspace, app))) : ""}
         ${app ? `<a class="context-menu-item" href="${escapeHTML(url)}" data-action="launch-safe-space-app" ${attributes} role="menuitem">${contextMenuGlyph("↗")}<span>Open</span></a>` : `<p class="container-details">${escapeHTML(safeSpaceRuntimeDescription(workspace))}</p>`}
@@ -3372,6 +3383,37 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const approval = state.hostPlatform === "windows" && backend.serviceScope === "system" ? " Windows will ask for administrator approval." : "";
     if (!window.confirm(`Uninstall ${backend.displayName}?${approval}`)) return;
     await performControl(key, "uninstall", button);
+  }
+
+  function openUnregisterBackend(key) {
+    const backend = findBackend(key);
+    if (!backend) return;
+    const label = "Remove";
+    const dialog = openDialog(`${containerDialogHeader(`Remove ${backend.displayName} from Outer Shell?`)}
+      <form><div class="dialog-body"><p>Outer Shell will forget this endpoint. The service itself is not stopped, and nothing is deleted.</p><p class="form-message" role="status"></p></div>
+      <footer class="dialog-footer"><button class="secondary-button" type="button" data-action="close-dialog">Cancel</button><button class="danger-button" type="submit">${label}</button></footer></form>`);
+    const form = dialog.querySelector("form");
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const button = form.querySelector('[type="submit"]');
+      if (button.disabled) return;
+      const message = form.querySelector(".form-message");
+      button.disabled = true;
+      button.textContent = "Removing…";
+      message.textContent = "";
+      try {
+        const result = await control(backend, "unregister");
+        if (!result.ok) throw new Error(result.message || "Outer Shell could not remove this endpoint.");
+        if (dialog.isConnected) closeDialog();
+        toast(result.message);
+        await refreshBackends({ quiet: true });
+      } catch (error) {
+        message.textContent = error.message || String(error);
+        button.disabled = false;
+        button.textContent = label;
+      }
+    });
+    dialog.querySelector('[data-action="close-dialog"]')?.focus();
   }
 
   async function copyText(text) {
@@ -3749,7 +3791,13 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const identity = itemIdentityFromTarget(target);
     const context = identity ? menuContext(target) : "endpoint";
     if (replacingMenu) closeDialog();
-    if (!identity) return;
+    if (!identity) {
+      const settings = target?.closest?.(".overview-identity")?.querySelector(".overview-settings");
+      if (!settings || target.closest("a, button, input, textarea, select, pre, code, summary, [contenteditable]")) return;
+      event.preventDefault();
+      openCardSettingsMenu(settings, { x: event.clientX, y: event.clientY });
+      return;
+    }
     event.preventDefault();
     cancelLongPress();
     finishEndpointDrag(false);
@@ -3805,7 +3853,6 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     if (action === "rename-endpoint") { const item = findItem(actionElement.dataset.appKey); if (item) openRenameEndpoint(item); return; }
     if (action === "show-container-command") { const bounds = actionElement.getBoundingClientRect(); openContainerCommand(actionElement.dataset.safeSpaceId, actionElement.dataset.commandId, { x: bounds.left, y: bounds.bottom }, true); return; }
     if (action === "open-container-command") { openContainerCommand(actionElement.dataset.safeSpaceId, actionElement.dataset.commandId); return; }
-    if (action === "manage-container") { await openContainerManagement(actionElement.dataset.safeSpaceId); return; }
     if (action === "manage-containers") { openManageContainers(); return; }
     if (action === "container-storage") { await openContainerStorage(); return; }
     if (action === "import-container") { openContainerImport(); return; }
@@ -3821,7 +3868,9 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     }
     if (action === "edit-container" || action === "edit-container-bookmark") {
       const bounds = actionElement.getBoundingClientRect();
-      openContainerMenu(actionElement.dataset.safeSpaceId, actionElement.dataset.serviceId, actionElement.dataset.frontendKey, { x: bounds.left, y: bounds.bottom + 4 }, menuContext(actionElement));
+      const point = actionElement.classList.contains("overview-settings") ? { x: bounds.right, y: bounds.bottom + 4, alignRight: true } : { x: bounds.left, y: bounds.bottom + 4 };
+      if (!actionElement.dataset.serviceId) { openCardSettingsMenu(actionElement, point); return; }
+      openContainerMenu(actionElement.dataset.safeSpaceId, actionElement.dataset.serviceId, actionElement.dataset.frontendKey, point, menuContext(actionElement));
       return;
     }
     if (action === "copy-container-url") {
@@ -3865,6 +3914,13 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       return;
     }
     if (action === "open-wsl-add") { const workspace = findSafeSpace(actionElement.dataset.safeSpaceId); if (workspace) await openWorkspaceAdd(workspace, actionElement.dataset.scope); return; }
+    if (action === "host-settings") {
+      const bounds = actionElement.getBoundingClientRect();
+      openCardSettingsMenu(actionElement, { x: bounds.right, y: bounds.bottom + 4, alignRight: true });
+      return;
+    }
+    if (action === "open-container-agent-instructions") { const workspace = findSafeSpace(actionElement.dataset.safeSpaceId); if (workspace) openContainerAgentInstructions(workspace); return; }
+    if (action === "open-agent-instructions") { openAgentInstructions(actionElement.dataset.scope === "system" ? "system" : "user"); return; }
     if (action === "open-add") { state.addWorkspace = null; state.addScope = actionElement.dataset.scope || (state.backends.some(backend => backend.serviceID === "org.outershell.OuterShell" && backend.serviceScope === "system") ? "system" : "user"); openAddDialog(); return; }
     if (action === "start-safe-space") {
       try { await startSafeSpace(actionElement.dataset.safeSpaceId); }
@@ -3922,6 +3978,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     if (action === "update-app") { await updateApp(actionElement.dataset.backendKey); return; }
     if (action === "control") { await performControl(actionElement.dataset.backendKey, actionElement.dataset.operation, actionElement); return; }
     if (action === "uninstall") { await uninstallBackend(actionElement.dataset.backendKey, actionElement); return; }
+    if (action === "unregister-backend") { openUnregisterBackend(actionElement.dataset.backendKey); return; }
     if (action === "copy-script") { const script = actionElement.dataset.script; closeDialog(); await copyText(script); return; }
     if (action === "retry-launch") {
       actionElement.disabled = true;

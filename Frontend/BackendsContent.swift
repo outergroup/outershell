@@ -143,6 +143,7 @@ private struct BackendRecord {
     let menuBarVisibilityAvailable: Bool
     let frontends: [FrontendRecord]
     let logFiles: [LogFileRecord]
+    var canUnregister = false
 
     var isBundledPlaceholder: Bool {
         (isBundled ?? false) && !(isInstalled ?? true)
@@ -449,7 +450,8 @@ private extension BackendRecord {
                              menuBarVisibilityEnabled: (flags & 0x200) != 0,
                              menuBarVisibilityAvailable: (flags & 0x400) != 0,
                              frontends: try reader.child(at: 68).payloadArray().map(FrontendRecord.decodeBinary),
-                             logFiles: try reader.child(at: 76).payloadArray().map(LogFileRecord.decodeBinary))
+                             logFiles: try reader.child(at: 76).payloadArray().map(LogFileRecord.decodeBinary),
+                             canUnregister: (flags & 0x1000) != 0)
     }
 }
 
@@ -1216,6 +1218,13 @@ private struct MessageDialog {
     let text: String
 }
 
+private struct ExportContainerDialog {
+    let workspace: LocalWorkspaceRecord
+    var includePersistentData = false
+    var includeMountedFolders = false
+    var hasMountedFolders = false
+}
+
 private struct CreateFieldLayout {
     let fieldFrame: CGRect
     let textFrame: CGRect
@@ -1803,6 +1812,16 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private var pendingOuterShellUpdate: PendingOuterShellUpdate?
     private var didShowAutomaticOuterShellUpdatePrompt = false
     private var pendingMessageDialog: MessageDialog?
+    private var pendingExportDialog: ExportContainerDialog?
+    private var workspaceOverlayWasVisible = false
+    private var managementPanelLastVisibleTime: CFTimeInterval = 0
+    private var managementOverlayWasVisible = false
+    private let exportDialogOverlayLayer = CALayer()
+    private var exportDialogPanelFrame = CGRect.zero
+    private var exportDialogPersistentFrame = CGRect.zero
+    private var exportDialogMountsFrame = CGRect.zero
+    private var exportDialogCloseFrame = CGRect.zero
+    private var exportDialogPrepareFrame = CGRect.zero
     private var iconMatchLayers: [String: CALayer] = [:]
     private struct RunningBadgeSymbolKey: Hashable {
         let symbolName: String
@@ -1823,10 +1842,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         command: LocalWorkspaceCommandRecord?,
         commandByItemID: [String: String],
         anchor: CGPoint
-    )] = [:]
-    private var pendingShareScopeMenuActions: [UUID: (
-        workspace: LocalWorkspaceRecord,
-        options: [String: (includePersistentData: Bool, includeMountedFolders: Bool)]
     )] = [:]
     private var pendingImportRuntimeMenuActions: [UUID: (url: URL, providerByItemID: [String: String])] = [:]
     private var containerImportMenuPoint = CGPoint.zero
@@ -1898,7 +1913,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private var workspaceOverviewActionFrames: [(frame: CGRect, workspace: LocalWorkspaceRecord, operation: String)] = []
     private var workspaceOverviewAppFrames: [(frame: CGRect, workspace: LocalWorkspaceRecord, app: LocalWorkspaceAppRecord)] = []
     private var overviewMenuFrames: [(frame: CGRect, item: AppLauncherItem)] = []
-    private var overviewAddFrames: [CGRect] = []
+    private var overviewSettingsFrames: [(frame: CGRect, groupID: String, workspace: LocalWorkspaceRecord?)] = []
+    private var pendingHostSettingsMenuScopes: [UUID: String] = [:]
+    private var showsAgentInstructionsOnly = false
+    private var agentInstructionsWorkspace: LocalWorkspaceRecord?
     private var catalogScope = "user"
     private var catalogWorkspaceID: UUID?
     private var catalogWorkspace: LocalWorkspaceRecord?
@@ -2508,6 +2526,15 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
     }
 
+    private func fadeInOverlay(_ layer: CALayer) {
+        let animation = CABasicAnimation(keyPath: "opacity")
+        animation.fromValue = 0
+        animation.toValue = 1
+        animation.duration = 0.14
+        animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(animation, forKey: "overlay-fade-in")
+    }
+
     private func returnToAppsFromCreate() {
         if outerframeHost.canGoBackInHistory() {
             outerframeHost.goBackInHistory()
@@ -2659,6 +2686,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         rootLayer.addSublayer(installOverlayLayer)
         rootLayer.addSublayer(updateOverlayLayer)
         rootLayer.addSublayer(messageDialogOverlayLayer)
+        rootLayer.addSublayer(exportDialogOverlayLayer)
         rootLayer.addSublayer(passwordOverlayLayer)
         rootLayer.addSublayer(workspaceOverlayLayer)
         workspaceOverlayLayer.addSublayer(workspacePanelLayer)
@@ -2704,6 +2732,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         installOverlayLayer.isHidden = true
         updateOverlayLayer.isHidden = true
         messageDialogOverlayLayer.isHidden = true
+        exportDialogOverlayLayer.isHidden = true
         passwordOverlayLayer.isHidden = true
         workspaceOverlayLayer.isHidden = true
         copyConfirmationLayer.isHidden = true
@@ -2835,6 +2864,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 renderInstallPromptIfNeeded(width: width, height: height)
                 renderUpdatePromptIfNeeded(width: width, height: height)
                 renderMessageDialogIfNeeded(width: width, height: height)
+                renderExportDialogIfNeeded(width: width, height: height)
                 renderPasswordPromptIfNeeded(width: width, height: height)
                 renderWorkspacePanelIfNeeded(width: width, height: height)
                 renderFilePickerIfNeeded(width: width, height: height)
@@ -3078,7 +3108,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         appsOverlayLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
         appCardFrames.removeAll()
         overviewMenuFrames.removeAll()
-        overviewAddFrames.removeAll()
+        overviewSettingsFrames.removeAll()
         overviewDropFrames.removeAll()
         overviewGroupFrames.removeAll()
         appBadgeFrames.removeAll()
@@ -3517,12 +3547,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             let commands = group.workspace?.commandLaunchers ?? []
             let hasTerminal = !(group.workspace?.shellCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             let commandCount = commands.count + (hasTerminal ? 1 : 0)
-            let canAddApps = true
             let rowStart = (index / columns) * columns
             let rowDimensions = dimensions[rowStart..<min(rowStart + columns, dimensions.count)]
             let appsHeight = rowDimensions.map(\.apps).max() ?? 0
             let rowCommandsHeight = rowDimensions.map(\.commands).max() ?? 0
-            let cardHeight = 80 + appsHeight + rowCommandsHeight + 62
+            let rowShowsFooter = groups[rowStart..<min(rowStart + columns, groups.count)].contains {
+                $0.workspace?.runtimeKind != "wsl" && $0.workspace?.buildProgress?.phase == "failed"
+            }
+            let cardHeight = 80 + appsHeight + rowCommandsHeight + (rowShowsFooter ? 62 : 18)
             let frame = CGRect(x: horizontalInset + CGFloat(column) * (cardWidth + gap),
                                y: tops[column] - cardHeight, width: cardWidth, height: cardHeight)
             let card = CALayer()
@@ -3531,7 +3563,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             card.backgroundColor = resolvedCGColor(.controlBackgroundColor)
             addAppsSublayer(card)
             overviewGroupFrames.append((frame, CGRect(x: frame.minX, y: frame.maxY - 70, width: frame.width, height: 70), group.id))
-            let titleWidth = innerWidth
+            let titleWidth = max(innerWidth - 36, 1)
             let heading = makeTextLayer(size: 18, weight: .semibold, color: .labelColor)
             heading.string = group.name
             heading.frame = CGRect(x: frame.minX + 16, y: frame.maxY - 41, width: titleWidth, height: 24)
@@ -3552,6 +3584,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 addAppsSublayer(shield)
             }
             addAppsSublayer(note)
+            let settingsFrame = CGRect(x: frame.maxX - 16 - 28, y: frame.maxY - 43, width: 28, height: 28)
+            let settings = makeSymbolButtonLayer(symbolName: "gearshape", accessibilityTitle: "Settings for \(group.name)")
+            settings.frame = settingsFrame
+            addAppsSublayer(settings)
+            overviewSettingsFrames.append((settingsFrame, group.id, group.workspace))
             if let workspace = group.workspace {
                 workspaceOverviewRowFrames.append((frame, workspace))
 
@@ -3614,20 +3651,10 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 status.frame = CGRect(x: frame.minX + 16, y: top - 24, width: innerWidth, height: 18)
                 addAppsSublayer(status)
             }
-            if canAddApps {
-                let add = CGRect(x: frame.minX + 16, y: frame.minY + 16,
-                                 width: min(innerWidth, 106), height: 28)
-                renderOverviewButton(group.workspace == nil || group.workspace?.runtimeKind == "wsl" ? "Add more…" : "Manage…", frame: add)
-                if let workspace = group.workspace, workspace.runtimeKind != "wsl" {
-                    workspaceOverviewActionFrames.append((add, workspace, "menu"))
-                } else {
-                    overviewAddFrames.append(add)
-                }
-            }
             if let workspace = group.workspace, workspace.runtimeKind != "wsl",
                workspace.buildProgress?.phase == "failed" {
-                let logFrame = CGRect(x: frame.minX + 16 + min(innerWidth, 106) + 8, y: frame.minY + 16,
-                                      width: min(max(innerWidth - 114, 1), 136), height: 28)
+                let logFrame = CGRect(x: frame.minX + 16, y: frame.minY + 16,
+                                      width: min(innerWidth, 136), height: 28)
                 renderOverviewButton("View Build Log…", frame: logFrame)
                 workspaceOverviewActionFrames.append((logFrame, workspace, "viewBuildLog"))
             }
@@ -4737,7 +4764,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             (.appCatalog, "Outer Shell app catalog", "square.grid.2x2"),
             (.bashCommands, commandSectionTitle, "terminal"),
             (.nativeApp, "New App", "hammer")
-        ].filter { (catalogScope != "system" || (!isWindowsHost && catalogWorkspaceID == nil) || $0.0 == .appCatalog || $0.0 == .codingAgent || (isWindowsCommandHost && $0.0 == .bashCommands)) && (!isWindowsCommandHost || $0.0 != .nativeApp) }
+        ].filter { (catalogWorkspaceID != nil || $0.0 != .codingAgent) && (catalogScope != "system" || (!isWindowsHost && catalogWorkspaceID == nil) || $0.0 == .appCatalog || $0.0 == .codingAgent || (isWindowsCommandHost && $0.0 == .bashCommands)) && (!isWindowsCommandHost || $0.0 != .nativeApp) }
 
         var x = left
         var y = top - cardHeight
@@ -5091,7 +5118,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func renderAgentGuide(in layer: CALayer, frame: CGRect,
-                                   workspace: LocalWorkspaceRecord?, scope: String?) -> CGFloat {
+                                   workspace: LocalWorkspaceRecord?, scope: String?,
+                                   showsAccessBar: Bool = true) -> CGFloat {
         var y = frame.maxY
         let width = frame.width
         if let workspace, scope == nil {
@@ -5121,7 +5149,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             return y - (columns == 2 ? 172 : 360)
         }
         let scope = scope ?? "server"
-        if workspace != nil {
+        if workspace != nil && showsAccessBar {
             let barHeight: CGFloat = 48
             let bar = CALayer()
             bar.frame = CGRect(x: frame.minX, y: y - barHeight, width: width, height: barHeight)
@@ -6632,6 +6660,111 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         messageDialogDoneFrame = doneLocal.offsetBy(dx: panelFrame.minX, dy: panelFrame.minY)
     }
 
+    private func renderExportDialogIfNeeded(width: CGFloat, height: CGFloat) {
+        exportDialogOverlayLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
+        guard let dialog = pendingExportDialog else {
+            exportDialogOverlayLayer.isHidden = true
+            exportDialogPanelFrame = .zero
+            exportDialogPersistentFrame = .zero
+            exportDialogMountsFrame = .zero
+            exportDialogCloseFrame = .zero
+            exportDialogPrepareFrame = .zero
+            return
+        }
+        exportDialogOverlayLayer.isHidden = false
+        exportDialogOverlayLayer.frame = CGRect(x: 0, y: 0, width: width, height: height)
+        exportDialogOverlayLayer.backgroundColor = resolvedCGColor(NSColor.black.withAlphaComponent(0.22))
+
+        let panelWidth = min(max(width - 48, 340), 480)
+        let textWidth = panelWidth - 36
+        let intro = "Create a portable archive of \(dialog.workspace.name) with its Dockerfile and build-context files."
+        let note = "The archive includes configured environment values. Only include data you intend to share."
+        let introLines = dockerfileWrappedLines(intro, width: textWidth, font: .systemFont(ofSize: 13)).count
+        let noteLines = dockerfileWrappedLines(note, width: textWidth, font: .systemFont(ofSize: 11)).count
+        let introHeight = CGFloat(introLines) * 17
+        let noteHeight = CGFloat(noteLines) * 15
+        let showsMounts = dialog.hasMountedFolders
+        let checkboxesHeight: CGFloat = showsMounts ? 60 : 30
+        let panelHeight = 46 + introHeight + 14 + checkboxesHeight + 2 + noteHeight + 66
+        let panelFrame = CGRect(x: floor((width - panelWidth) / 2),
+                                y: floor((height - panelHeight) / 2),
+                                width: panelWidth,
+                                height: panelHeight)
+        exportDialogPanelFrame = panelFrame
+        let panel = CALayer()
+        panel.frame = panelFrame
+        applyPopoverStyle(panel)
+        panel.backgroundColor = resolvedCGColor(.windowBackgroundColor)
+        exportDialogOverlayLayer.addSublayer(panel)
+
+        var y = panelHeight - 18
+        let title = makeTextLayer(size: 15, weight: .semibold, color: .labelColor)
+        title.string = "Export Container"
+        title.frame = CGRect(x: 18, y: y - 20, width: textWidth, height: 20)
+        panel.addSublayer(title)
+        y -= 28
+
+        let introLayer = makeTextLayer(size: 13, weight: .regular, color: .labelColor)
+        introLayer.string = intro
+        introLayer.isWrapped = true
+        introLayer.frame = CGRect(x: 18, y: y - introHeight, width: textWidth, height: introHeight)
+        panel.addSublayer(introLayer)
+        y -= introHeight + 14
+
+        func checkbox(_ label: String, selected: Bool) -> CGRect {
+            let rowFrame = CGRect(x: 18, y: y - 24, width: textWidth, height: 24)
+            let icon = CALayer()
+            icon.frame = CGRect(x: rowFrame.minX, y: rowFrame.minY + 3, width: 18, height: 18)
+            icon.contentsGravity = .resizeAspect
+            icon.contentsScale = 2
+            icon.contents = symbolCGImage(named: selected ? "checkmark.square.fill" : "square", pointSize: 18)
+            panel.addSublayer(icon)
+            let text = makeTextLayer(size: 13, weight: .regular, color: .labelColor)
+            text.string = label
+            text.truncationMode = .end
+            text.frame = CGRect(x: rowFrame.minX + 26, y: rowFrame.minY + 3, width: rowFrame.width - 26, height: 18)
+            panel.addSublayer(text)
+            y -= 30
+            return rowFrame.offsetBy(dx: panelFrame.minX, dy: panelFrame.minY)
+        }
+        exportDialogPersistentFrame = checkbox("Include persistent data (may contain credentials)", selected: dialog.includePersistentData)
+        exportDialogMountsFrame = showsMounts
+            ? checkbox("Include mounted folders from this server", selected: dialog.includeMountedFolders)
+            : .zero
+        y -= 2
+
+        let noteLayer = makeTextLayer(size: 11, weight: .regular, color: .secondaryLabelColor)
+        noteLayer.string = note
+        noteLayer.isWrapped = true
+        noteLayer.frame = CGRect(x: 18, y: y - noteHeight, width: textWidth, height: noteHeight)
+        panel.addSublayer(noteLayer)
+
+        let prepare = makeButtonLayer(title: "Prepare archive", emphasized: true)
+        let prepareLocal = CGRect(x: panelWidth - 18 - 130, y: 18, width: 130, height: 30)
+        prepare.frame = prepareLocal
+        panel.addSublayer(prepare)
+        exportDialogPrepareFrame = prepareLocal.offsetBy(dx: panelFrame.minX, dy: panelFrame.minY)
+        let close = makeButtonLayer(title: "Close", emphasized: false)
+        let closeLocal = CGRect(x: prepareLocal.minX - 8 - 76, y: 18, width: 76, height: 30)
+        close.frame = closeLocal
+        panel.addSublayer(close)
+        exportDialogCloseFrame = closeLocal.offsetBy(dx: panelFrame.minX, dy: panelFrame.minY)
+    }
+
+    private func dismissExportDialog() {
+        pendingExportDialog = nil
+        updateLayout()
+    }
+
+    private func submitExportDialog() {
+        guard let dialog = pendingExportDialog else { return }
+        pendingExportDialog = nil
+        prepareSharedContainer(dialog.workspace,
+                               includePersistentData: dialog.includePersistentData,
+                               includeMountedFolders: dialog.includeMountedFolders)
+        updateLayout()
+    }
+
     private func renderMessageDialogTextLines(in layer: CALayer) {
         let font = messageDialogTextFont()
         let lineHeight = messageDialogTextLineHeight()
@@ -7540,7 +7673,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                     y: panelFrame.maxY - 38,
                                     width: 28,
                                     height: 28)
-        let dismiss = makeSymbolButtonLayer(symbolName: "x.circle", accessibilityTitle: "Close Add Apps")
+        let dismiss = makeSymbolButtonLayer(symbolName: "x.circle", accessibilityTitle: showsAgentInstructionsOnly ? "Close Coding Agent Instructions" : "Close Add Apps")
         dismiss.frame = createDismissFrame
         createLayer.addSublayer(dismiss)
 
@@ -7555,6 +7688,26 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
 
         let top = max(panelFrame.maxY - 62, 0) + createScroll
+
+        if showsAgentInstructionsOnly {
+            let pageTitle = makeTextLayer(size: 22, weight: .semibold, color: .labelColor)
+            pageTitle.string = agentInstructionsWorkspace.map { "Coding Agent Instructions · \($0.name)" } ?? "Coding Agent Instructions"
+            pageTitle.frame = CGRect(x: left, y: top, width: max(pageWidth - 48, 1), height: 28)
+            addCreateFormSublayer(pageTitle)
+            codingAgentActions.removeAll()
+            createContentBottom = renderAgentGuide(in: createFormContentLayer,
+                                                   frame: CGRect(x: left, y: 0, width: pageWidth, height: top - 30),
+                                                   workspace: agentInstructionsWorkspace,
+                                                   scope: "server",
+                                                   showsAccessBar: false)
+            if clampCreateScrollUsingRenderedContent() {
+                renderCreateForm()
+            }
+            return
+        }
+        if catalogWorkspaceID == nil && selectedCreateSection == .codingAgent {
+            selectedCreateSection = .appCatalog
+        }
 
         let pageTitle = makeTextLayer(size: 22, weight: .semibold, color: .labelColor)
         pageTitle.string = catalogWorkspace.map { "Add Apps · \($0.name) / \(catalogScope == "system" ? "root" : ($0.userName ?? "user"))" } ?? "Add Apps"
@@ -8217,7 +8370,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             controls = [(workspaceCloseFrame, "Close container editor"),
                         (containerConfigurationRenameFrame, "Rename container"),
                         (containerConfigurationDockerfileTabFrame, "Dockerfile"),
-                        (codingAgentTabFrame, "Coding agent"),
                         (containerConfigurationMountsTabFrame, "Folder mounts"),
                         (containerConfigurationEnvironmentTabFrame, "Environment"),
                         (containerConfigurationPortsTabFrame, "Network"),
@@ -8398,9 +8550,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .button, frame: frame, label: "Actions for \(overviewTitle(for: target.item))", key: "menu:\(target.item.identityKey)"))
             }
         }
-        for target in overviewAddFrames {
-            if let frame = accessibilityFrame(target, from: appsScrollContentLayer, clippedBy: clipFrame) {
-                nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .button, frame: frame, label: "Add more…", key: "add-more:\(overviewGroupFrames.first(where: { $0.frame.contains(CGPoint(x: target.midX, y: target.midY)) })?.id ?? "unknown")"))
+        for target in overviewSettingsFrames {
+            if let frame = accessibilityFrame(target.frame, from: appsScrollContentLayer, clippedBy: clipFrame) {
+                nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier, role: .button, frame: frame, label: "Settings", key: "settings:\(target.groupID)"))
             }
         }
         for target in workspaceOverviewActionFrames {
@@ -9407,7 +9559,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                  menuBarVisibilityEnabled: backend.menuBarVisibilityEnabled,
                                  menuBarVisibilityAvailable: backend.menuBarVisibilityAvailable,
                                  frontends: backend.frontends,
-                                 logFiles: backend.logFiles)
+                                 logFiles: backend.logFiles,
+                                 canUnregister: backend.canUnregister)
         }
         updateLayout()
     }
@@ -12796,6 +12949,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             outerframeHost.openURLExternally(url)
         case .addApp:
             catalogScope = isDirectRootSession ? "system" : "user"
+            showsAgentInstructionsOnly = false
+            if selectedCreateSection == .codingAgent { selectedCreateSection = .appCatalog }
             navigateToMode(.create, pushHistory: true)
         case .appBadge(let endpoint, let displayName, let opensInNewTab):
             openLauncherEndpoint(endpoint,
@@ -13209,6 +13364,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             setCursorIfNeeded((installConfirmFrame.contains(point) || installRootConfirmFrame.contains(point) || installCancelFrame.contains(point)) ? .pointingHand : .arrow)
             return
         }
+        if pendingExportDialog != nil {
+            let buttons = [exportDialogPersistentFrame, exportDialogMountsFrame, exportDialogCloseFrame, exportDialogPrepareFrame]
+            setCursorIfNeeded(buttons.contains { $0.contains(point) } ? .pointingHand : .arrow)
+            return
+        }
         if pendingMessageDialog != nil {
             if messageDialogDoneFrame.contains(point) {
                 setCursorIfNeeded(.pointingHand)
@@ -13275,7 +13435,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                             workspaceOverviewCreateFrame.contains(appsPoint) ||
                             workspaceOverviewActionFrames.contains { $0.frame.contains(appsPoint) } ||
                             workspaceOverviewAppFrames.contains { $0.frame.contains(appsPoint) } ||
-                            overviewAddFrames.contains { $0.contains(appsPoint) } ||
+                            overviewSettingsFrames.contains { $0.frame.contains(appsPoint) } ||
                             addAppFrame.contains(appsPoint)
         }
         if isOverCreateField || isOverPasswordField || isOverCreateMessage {
@@ -13302,7 +13462,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func handleRightMouseDown(at point: CGPoint,
                                       modifierFlags: NSEvent.ModifierFlags,
                                       clickCount: Int) {
-        guard managementPanel == nil else { return }
+        guard managementPanel == nil, pendingExportDialog == nil else { return }
         _ = modifierFlags
         _ = clickCount
         if let editor = codeEditor(at: point) {
@@ -13391,6 +13551,16 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             }
             if let card = appCardFrames.first(where: { $0.frame.contains(appsPoint) }) {
                 showAppActionsMenu(for: card.item, at: point)
+                return
+            }
+            if workspaceOverviewActionFrames.contains(where: { $0.frame.contains(appsPoint) }) ||
+                overviewMenuFrames.contains(where: { $0.frame.contains(appsPoint) }) ||
+                appBadgeFrames.contains(where: { $0.frame.contains(appsPoint) }) {
+                return
+            }
+            if let group = overviewGroupFrames.first(where: { $0.frame.contains(appsPoint) }),
+               let target = overviewSettingsFrames.first(where: { $0.groupID == group.id }) {
+                showOverviewSettingsMenu(groupID: target.groupID, workspace: target.workspace, at: point)
             }
             return
         }
@@ -14135,6 +14305,22 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             }
             return
         }
+        if pendingExportDialog != nil {
+            if exportDialogPersistentFrame.contains(point) {
+                pendingExportDialog?.includePersistentData.toggle()
+                updateLayout()
+            } else if exportDialogMountsFrame.contains(point) {
+                pendingExportDialog?.includeMountedFolders.toggle()
+                updateLayout()
+            } else if exportDialogPrepareFrame.contains(point) {
+                armButtonClick(frame: exportDialogPrepareFrame) { [weak self] in self?.submitExportDialog() }
+            } else if exportDialogCloseFrame.contains(point) {
+                armButtonClick(frame: exportDialogCloseFrame) { [weak self] in self?.dismissExportDialog() }
+            } else if !exportDialogPanelFrame.contains(point) {
+                dismissExportDialog()
+            }
+            return
+        }
         if pendingMessageDialog != nil {
             if messageDialogDoneFrame.contains(point) {
                 armButtonClick(frame: messageDialogDoneFrame, action: .messageDialogDismiss)
@@ -14288,20 +14474,13 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 })
                 return
             }
-            if let frame = overviewAddFrames.first(where: { $0.contains(appsPoint) }) {
-                let groupID = overviewGroupFrames.first { $0.frame.contains(appsPoint) }?.id
-                armButtonClick(frame: rootFrame(frame, from: appsScrollContentLayer),
+            if let target = overviewSettingsFrames.first(where: { $0.frame.contains(appsPoint) }) {
+                let anchorFrame = rootFrame(target.frame, from: appsScrollContentLayer)
+                armButtonClick(frame: anchorFrame,
                                performAtPoint: { [weak self] _ in
-                    guard let self else { return }
-                    self.catalogScope = groupID == "root" || groupID?.hasSuffix(":root") == true ? "system" : "user"
-                    self.catalogWorkspace = self.localWorkspaces.first {
-                        $0.runtimeKind == "wsl" && groupID?.hasPrefix("container:\($0.id.uuidString.lowercased()):") == true
-                    }
-                    self.catalogWorkspaceID = self.catalogWorkspace?.id
-                    self.workspaceCatalogBackends = []
-                    self.selectedCreateSection = .codingAgent
-                    self.navigateToMode(.create, pushHistory: true)
-                    self.fetchWorkspaceCatalog()
+                    self?.showOverviewSettingsMenu(groupID: target.groupID,
+                                                   workspace: target.workspace,
+                                                   at: CGPoint(x: anchorFrame.minX, y: anchorFrame.minY - 4))
                 })
                 return
             }
@@ -14645,6 +14824,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
         if pendingOuterShellUpdate != nil {
             handleUpdatePromptKeyDown(keyCode: keyCode)
+            return
+        }
+        if pendingExportDialog != nil {
+            switch keyCode {
+            case 36, 76: submitExportDialog()
+            case 53: dismissExportDialog()
+            default: break
+            }
             return
         }
         if pendingMessageDialog != nil {
@@ -16314,36 +16501,43 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
     private func showShareContainerOptions(for workspace: LocalWorkspaceRecord,
                                            at point: CGPoint) {
-        let menuID = UUID()
-        var options: [String: (includePersistentData: Bool, includeMountedFolders: Bool)] = [
-            "project": (false, false),
-            "persistent": (true, false)
-        ]
-        var items = [
-            OuterframeContextMenuItem(
-                id: "project",
-                title: "Container project only (recommended)",
-                isEnabled: true,
-                systemImageName: "doc.zipper"
-            ),
-            OuterframeContextMenuItem(
-                id: "persistent",
-                title: "Include persistent data (may contain credentials)",
-                isEnabled: true,
-                systemImageName: "externaldrive"
-            )
-        ]
-        if !workspace.overviewMounts.isEmpty {
-            options["complete"] = (true, true)
-            items.append(OuterframeContextMenuItem(
-                id: "complete",
-                title: "Include persistent data and mounted folders…",
-                isEnabled: true,
-                systemImageName: "folder.badge.plus"
-            ))
+        _ = point
+        blurCreateField()
+        blurPasswordField()
+        let userMounts: ([LocalWorkspaceRecord.Mount]) -> Bool = { mounts in
+            mounts.contains { !$0.isInfrastructureMount && !$0.isBuildContextInfrastructureMount }
         }
-        pendingShareScopeMenuActions[menuID] = (workspace, options)
-        outerframeHost.showContextMenu(menuID: menuID, items: items, at: point)
+        pendingExportDialog = ExportContainerDialog(workspace: workspace,
+                                                    hasMountedFolders: userMounts(workspace.visibleMounts))
+        updateLayout()
+        Task { @MainActor [weak self] in
+            guard let self, let endpoint = self.safeSpacesEndpoint, let session = self.urlSession else { return }
+            do {
+                var request = URLRequest(url: endpoint)
+                request.httpMethod = "POST"
+                request.setValue(ContainerMessage.contentType, forHTTPHeaderField: "Content-Type")
+                request.httpBody = try ContainerMessage.request(operation: "list",
+                                                                workspaceID: workspace.id.uuidString,
+                                                                arguments: ["configurationOnly": true])
+                let (data, _) = try await session.data(for: request)
+                struct MountsResponse: Decodable {
+                    struct Configuration: Decodable {
+                        let id: UUID
+                        let mounts: [LocalWorkspaceRecord.Mount]?
+                    }
+                    let workspaces: [Configuration]
+                }
+                let result = try ContainerMessage.decode(MountsResponse.self,
+                                                         from: data,
+                                                         defaults: ["workspaces": [Any]()])
+                guard let mounts = result.workspaces.first(where: { $0.id == workspace.id })?.mounts,
+                      self.pendingExportDialog?.workspace.id == workspace.id else { return }
+                self.pendingExportDialog?.hasMountedFolders = userMounts(mounts)
+                self.updateLayout()
+            } catch {
+                return
+            }
+        }
     }
 
     private func prepareSharedContainer(_ workspace: LocalWorkspaceRecord,
@@ -16986,7 +17180,15 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         managementOverlayLayer.sublayers?.forEach { $0.removeFromSuperlayer() }
         managementActions.removeAll()
         managementPanelFrame = .zero
-        guard let model = managementPanel else { return }
+        guard let model = managementPanel else {
+            managementOverlayWasVisible = false
+            return
+        }
+        if !managementOverlayWasVisible {
+            fadeInOverlay(managementOverlayLayer)
+        }
+        managementOverlayWasVisible = true
+        managementPanelLastVisibleTime = CACurrentMediaTime()
         managementOverlayLayer.frame = CGRect(x: 0, y: 0, width: width, height: height)
         managementOverlayLayer.backgroundColor = resolvedCGColor(NSColor.black.withAlphaComponent(0.25))
         rootLayer.addSublayer(managementOverlayLayer)
@@ -18338,6 +18540,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
     private func renderWorkspacePanelIfNeeded(width: CGFloat, height: CGFloat) {
         workspaceOverlayLayer.isHidden = !isShowingWorkspacePanel
+        let workspaceOverlayAppeared = isShowingWorkspacePanel && !workspaceOverlayWasVisible
+        workspaceOverlayWasVisible = isShowingWorkspacePanel
+        if workspaceOverlayAppeared && CACurrentMediaTime() - managementPanelLastVisibleTime > 0.3 {
+            fadeInOverlay(workspaceOverlayLayer)
+        }
         guard isShowingWorkspacePanel else {
             workspacePanelLayer.sublayers = nil
             workspacePanelFrame = .zero
@@ -18511,7 +18718,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
         let tabs: [(ContainerConfigurationTab, String)] = [
             (.dockerfile, "Dockerfile"),
-            (.codingAgent, "Coding agent"),
             (.mounts, "Folder Mounts"),
             (.environment, "Environment"),
             (.ports, "Network"),
@@ -20522,7 +20728,12 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                                        isEnabled: !isPerformingAction))
             }
         }
-        if backend.canUninstallBackend {
+        if backend.canUnregister {
+            operationByItemID["unregister"] = "unregister"
+            items.append(OuterframeContextMenuItem(id: "unregister",
+                                                   title: "Remove from Outer Shell",
+                                                   isEnabled: !isPerformingAction))
+        } else if backend.canUninstallBackend {
             operationByItemID["uninstall"] = "uninstall"
             items.append(OuterframeContextMenuItem(id: "uninstall",
                                                    title: "Uninstall",
@@ -20547,20 +20758,64 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                        at: point)
     }
 
+    private func showOverviewSettingsMenu(groupID: String, workspace: LocalWorkspaceRecord?, at point: CGPoint) {
+        let scope = groupID == "root" || groupID.hasSuffix(":root") ? "system" : "user"
+        if let workspace {
+            showWorkspaceOverviewActionsMenu(for: workspace, scope: scope, at: point)
+            return
+        }
+        let menuID = UUID()
+        pendingHostSettingsMenuScopes[menuID] = scope
+        outerframeHost.showContextMenu(menuID: menuID, items: [
+            OuterframeContextMenuItem(id: "addApps", title: "Add Apps…", isEnabled: true, systemImageName: "plus"),
+            OuterframeContextMenuItem(id: "agentInstructions", title: "Coding Agent Instructions…", isEnabled: true, systemImageName: "terminal")
+        ], at: point)
+    }
+
+    private func openAddApps(scope: String, workspace: LocalWorkspaceRecord?) {
+        catalogScope = scope
+        catalogWorkspace = workspace?.runtimeKind == "wsl" ? workspace : nil
+        catalogWorkspaceID = catalogWorkspace?.id
+        workspaceCatalogBackends = []
+        showsAgentInstructionsOnly = false
+        agentInstructionsWorkspace = nil
+        selectedCreateSection = catalogWorkspace == nil ? .appCatalog : .codingAgent
+        navigateToMode(.create, pushHistory: true)
+        fetchWorkspaceCatalog()
+    }
+
+    private func showAgentInstructions(scope: String, workspace: LocalWorkspaceRecord?) {
+        catalogScope = scope
+        catalogWorkspace = nil
+        catalogWorkspaceID = nil
+        showsAgentInstructionsOnly = true
+        agentInstructionsWorkspace = workspace
+        selectedCreateSection = .codingAgent
+        createScroll = 0
+        navigateToMode(.create, pushHistory: true)
+    }
+
     private func showWorkspaceOverviewActionsMenu(for workspace: LocalWorkspaceRecord,
+                                                  scope: String = "user",
                                                   at point: CGPoint) {
         let displayedState = displayedWorkspaceState(for: workspace)
         let stateOperation = displayedState == "running" ? "stop" : "start"
         let canChangeState = displayedState != "creating" && displayedState != "starting"
         let menuID = UUID()
-        var operations = [
-            "state": stateOperation,
-            "delete": "delete"
-        ]
+        var operations = ["state": stateOperation]
         var items: [OuterframeContextMenuItem] = []
-        if let image = workspace.definition?.baseImage ?? workspace.runtime?.operatingSystemName, !image.isEmpty {
-            items.append(OuterframeContextMenuItem(id: "image", title: image, kind: .label, isEnabled: false))
+        if workspace.runtimeKind == "wsl" {
+            operations["addApps"] = "addApps:\(scope)"
+            items.append(OuterframeContextMenuItem(id: "addApps", title: "Add Apps…", isEnabled: true, systemImageName: "plus"))
+        } else {
+            if workspace.isManagedContainer {
+                operations["editContainer"] = "editContainer"
+                items.append(OuterframeContextMenuItem(id: "editContainer", title: "Edit Container…", isEnabled: !isPerformingWorkspaceOperation, systemImageName: "square.and.pencil"))
+            }
+            operations["agentInstructions"] = "agentInstructions"
+            items.append(OuterframeContextMenuItem(id: "agentInstructions", title: "Coding Agent Instructions…", isEnabled: true, systemImageName: "terminal"))
         }
+        items.append(OuterframeContextMenuItem(id: "state-separator", title: "", kind: .separator, isEnabled: false))
         items.append(
             OuterframeContextMenuItem(id: "state",
                                       title: canChangeState
@@ -20571,33 +20826,31 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                         ? "stop.fill"
                                         : "play.fill")
         )
-        if workspace.isManagedContainer {
-            operations["editContainer"] = "editContainer"
-            items.append(OuterframeContextMenuItem(id: "editContainer", title: "Edit Container…", isEnabled: !isPerformingWorkspaceOperation, systemImageName: "square.and.pencil"))
-            operations["share"] = "share"
-            items.append(
-                OuterframeContextMenuItem(id: "share",
-                                          title: "Share Container…",
+        if workspace.runtimeKind != "wsl" {
+            operations["delete"] = "delete"
+            items.append(contentsOf: [
+                OuterframeContextMenuItem(id: "delete-separator",
+                                          title: "",
+                                          kind: .separator,
+                                          isEnabled: false)
+            ])
+            if workspace.isManagedContainer {
+                operations["share"] = "share"
+                items.append(OuterframeContextMenuItem(id: "share", title: "Export Container…", isEnabled: !isPerformingWorkspaceOperation, systemImageName: "square.and.arrow.up"))
+            }
+            items.append(contentsOf: [
+                OuterframeContextMenuItem(id: "delete",
+                                          title: workspace.isManagedContainer
+                                            ? "Delete Container…"
+                                            : "Remove from Outer Shell…",
                                           isEnabled: !isPerformingWorkspaceOperation,
-                                          systemImageName: "square.and.arrow.up")
-            )
+                                          systemImageName: workspace.isManagedContainer
+                                            ? "trash"
+                                            : "minus.circle")
+            ])
         }
-        items.append(contentsOf: [
-            OuterframeContextMenuItem(id: "delete-separator",
-                                      title: "",
-                                      kind: .separator,
-                                      isEnabled: false),
-            OuterframeContextMenuItem(id: "delete",
-                                      title: workspace.isManagedContainer
-                                        ? "Delete Container…"
-                                        : "Remove from Outer Shell…",
-                                      isEnabled: !isPerformingWorkspaceOperation,
-                                      systemImageName: workspace.isManagedContainer
-                                        ? "trash"
-                                        : "minus.circle")
-        ])
         pendingWorkspaceOverviewMenuActions[menuID] = (workspace, operations, point)
-        showManagementPanel(id: menuID, title: "Container: \(workspace.name)", detail: "\(workspace.runtimeDescription) · \(displayedState.capitalized)", items: items)
+        outerframeHost.showContextMenu(menuID: menuID, items: items, at: point)
     }
 
     private func showAppActionsMenu(for item: AppLauncherItem, at point: CGPoint) {
@@ -20809,7 +21062,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         let management = backendManagementMenuItems(for: item.backend, includePlaceholderRunActions: false)
         let managementOperationByItemID = management.operationByItemID
         var managementItems = management.items
-        managementItems = managementItems.filter { $0.id == "uninstall" } + managementItems.filter { $0.id != "uninstall" }
+        managementItems = managementItems.filter { $0.id == "uninstall" || $0.id == "unregister" } + managementItems.filter { $0.id != "uninstall" && $0.id != "unregister" }
         if !managementItems.isEmpty {
             appendSeparatorIfNeeded()
         }
@@ -20857,13 +21110,6 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             showCommandCopiedConfirmation(at: selection.anchor)
             return
         }
-        if let selection = pendingShareScopeMenuActions.removeValue(forKey: menuID),
-           let option = selection.options[itemID] {
-            prepareSharedContainer(selection.workspace,
-                                   includePersistentData: option.includePersistentData,
-                                   includeMountedFolders: option.includeMountedFolders)
-            return
-        }
         if let selection = pendingImportRuntimeMenuActions.removeValue(forKey: menuID),
            let providerID = selection.providerByItemID[itemID] {
             importSharedContainer(at: selection.url, runtimeProviderID: providerID)
@@ -20894,9 +21140,21 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             }
             return
         }
+        if let scope = pendingHostSettingsMenuScopes.removeValue(forKey: menuID) {
+            if itemID == "addApps" {
+                openAddApps(scope: scope, workspace: nil)
+            } else if itemID == "agentInstructions" {
+                showAgentInstructions(scope: scope, workspace: nil)
+            }
+            return
+        }
         if let action = pendingWorkspaceOverviewMenuActions.removeValue(forKey: menuID),
            let operation = action.operationByItemID[itemID] {
             switch operation {
+            case "agentInstructions":
+                showAgentInstructions(scope: "user", workspace: action.workspace)
+            case let value where value.hasPrefix("addApps:"):
+                openAddApps(scope: String(value.dropFirst("addApps:".count)), workspace: action.workspace)
             case "delete":
                 showWorkspaceDeletionConfirmation(action.workspace)
             case "editContainer":
@@ -21054,6 +21312,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             return "Couldn't Remove \(administrativeRoleName) Support from \(backend.displayName)"
         case "uninstall", "uninstallOuterShell":
             return "Couldn't Uninstall \(backend.displayName)"
+        case "unregister":
+            return "Couldn't Remove \(backend.displayName)"
         case "checkUpdate":
             return "Couldn't Check for \(backend.displayName) Updates"
         case "update":
@@ -21083,6 +21343,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             return "Uninstalling \(backend.displayName)..."
         case "uninstallOuterShell":
             return "Uninstalling \(backend.displayName)..."
+        case "unregister":
+            return "Removing \(backend.displayName)..."
         case "checkUpdate":
             return "Checking for \(backend.displayName) updates..."
         case "update":
