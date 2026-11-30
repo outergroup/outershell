@@ -165,9 +165,10 @@ entry.
 
 The Windows host does not implement Unix recipes/installers, container creation,
 content-type/openers registration, or cross-app Open With. Unsupported actions
-return errors. User app registry changes add allowlist entries; removing an app
-does not revoke an independently granted allowlist entry. Edit the allowlist to
-revoke access.
+return errors. User app registry changes add allowlist entries. Outer Shell
+records the entries it added, and removes them when no registered endpoint uses
+them. It never removes entries that were already there. Administrator pipes
+aren't recorded; uninstalling an administrator app removes its entry.
 
 HTTP uses one request per connection, at most 64 concurrent requests, 64 KiB
 headers, 16 MiB request bodies, and a 35-second inactivity timeout. Content-length

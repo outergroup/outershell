@@ -248,6 +248,11 @@ target a TCP host and port or a Unix socket. `--path` is the URL path opened
 inside the endpoint; `--url` is accepted as command-line convenience and is
 parsed into scheme, host, port, and path before the socket request is sent.
 
+Registering a Unix socket or named pipe adds it to OuterSSH's allowlist. The
+entries Outer Shell added are recorded in the registry resource
+`outershell.allowlist-entries` and removed once no endpoint uses the path.
+Entries that were already there are never removed.
+
 Container hosts can publish the host-side endpoint without changing the app's
 name, icon, local socket, or other metadata:
 

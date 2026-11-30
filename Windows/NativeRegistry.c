@@ -91,6 +91,7 @@ static bool quarantine_invalid_registry_binary(const char *path, const char *rea
     return false;
 }
 #include "../outershelld/RegistryStore.inc"
+#include "../outershelld/AllowlistRecords.inc"
 #include "../outershelld/ContainerRegistration.inc"
 
 static bool request_text(const unsigned char *request, size_t length, size_t ref, char **value) {

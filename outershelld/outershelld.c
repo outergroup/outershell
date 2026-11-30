@@ -377,6 +377,96 @@ static bool text_contains_exact_line(const char *text, const char *line) {
 }
 
 
+/* Removing an entry replaces the file, so a lock on the old file doesn't count. */
+static int open_locked_allowlist(const char *path, int flags) {
+    for (;;) {
+        int fd = open(path, flags | O_CLOEXEC, 0644);
+        if (fd < 0) return -1;
+        (void)flock(fd, LOCK_EX);
+        struct stat opened, current;
+        if (fstat(fd, &opened) == 0 && stat(path, &current) == 0 &&
+            opened.st_dev == current.st_dev && opened.st_ino == current.st_ino) return fd;
+        close(fd);
+        if (access(path, F_OK) != 0 && !(flags & O_CREAT)) return -1;
+    }
+}
+
+
+static char *read_allowlist(int fd, size_t *length) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return NULL;
+    char *contents = malloc((size_t)st.st_size + 1);
+    size_t offset = 0;
+    while (contents && offset < (size_t)st.st_size) {
+        ssize_t got = pread(fd, contents + offset, (size_t)st.st_size - offset, (off_t)offset);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) {
+            free(contents);
+            return NULL;
+        }
+        if (got == 0) break;
+        offset += (size_t)got;
+    }
+    if (contents) contents[offset] = '\0';
+    *length = offset;
+    return contents;
+}
+
+
+static bool outerssh_http_unix_allowlist_contains(bool system_scope, const char *entry) {
+    char path[PATH_MAX];
+    outerssh_http_unix_allowlist_path(system_scope, path, sizeof(path));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t length = 0;
+    char *contents = read_allowlist(fd, &length);
+    close(fd);
+    bool found = contents && text_contains_exact_line(contents, entry);
+    free(contents);
+    return found;
+}
+
+
+static bool remove_outerssh_http_unix_allowlist_entry(bool system_scope, const char *entry) {
+    char path[PATH_MAX], temporary[PATH_MAX];
+    outerssh_http_unix_allowlist_path(system_scope, path, sizeof(path));
+    struct stat st;
+    if (lstat(path, &st) != 0) return errno == ENOENT;
+    if (!S_ISREG(st.st_mode) || st.st_uid != (system_scope ? 0 : geteuid())) return false;
+    if (snprintf(temporary, sizeof(temporary), "%s.XXXXXX", path) >= (int)sizeof(temporary)) return false;
+    int fd = open_locked_allowlist(path, O_RDWR);
+    if (fd < 0) return errno == ENOENT;
+    size_t length = 0;
+    char *contents = read_allowlist(fd, &length);
+    bool ok = contents != NULL;
+    if (ok && text_contains_exact_line(contents, entry)) {
+        int out = mkstemp(temporary);
+        ok = out >= 0;
+        for (size_t start = 0; ok && start < length;) {
+            size_t end = start;
+            while (end < length && contents[end] != '\n') end++;
+            size_t trimmed = end;
+            while (trimmed > start && contents[trimmed - 1] == '\r') trimmed--;
+            size_t next = end < length ? end + 1 : end;
+            if (trimmed - start != strlen(entry) || memcmp(contents + start, entry, trimmed - start) != 0) {
+                ok = queue_all(out, contents + start, next - start);
+            }
+            start = next;
+        }
+        if (out >= 0) {
+            ok = ok && fchmod(out, st.st_mode & 0777) == 0 && fsync(out) == 0;
+            ok = close(out) == 0 && ok;
+            ok = ok && rename(temporary, path) == 0;
+            if (!ok) unlink(temporary);
+        }
+    }
+    free(contents);
+    (void)flock(fd, LOCK_UN);
+    close(fd);
+    return ok;
+}
+
+
 static bool append_outerssh_http_unix_allowlist_entry(const char *socket_path,
                                                        bool system_scope,
                                                        char *error,
@@ -405,13 +495,12 @@ static bool append_outerssh_http_unix_allowlist_entry(const char *socket_path,
         snprintf(error, error_size, "%s is not a regular file", allowlist_path);
         return false;
     }
-    int fd = open(allowlist_path, O_RDWR | O_CREAT, 0644);
+    int fd = open_locked_allowlist(allowlist_path, O_RDWR | O_CREAT);
     if (fd < 0) {
         snprintf(error, error_size, "failed to open %s: %s", allowlist_path, strerror(errno));
         return false;
     }
     bool ok = true;
-    (void)flock(fd, LOCK_EX);
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         snprintf(error, error_size, "%s is not a regular file", allowlist_path);
         ok = false;
@@ -467,16 +556,23 @@ static bool append_outerssh_http_unix_allowlist_entry(const char *socket_path,
 }
 
 
-static bool append_outerssh_http_unix_allowlist_entry_for_current_scope(const char *socket_path,
-                                                                         char *error,
-                                                                         size_t error_size) {
+static bool outerssh_http_unix_allowlist_current_scope(const char *socket_path) {
     bool system_scope = geteuid() == 0;
     if (system_scope) {
         char runtime_dir[PATH_MAX];
         current_user_runtime_directory(runtime_dir, sizeof(runtime_dir));
         if (path_has_directory_prefix(socket_path, runtime_dir)) system_scope = false;
     }
-    return append_outerssh_http_unix_allowlist_entry(socket_path, system_scope, error, error_size);
+    return system_scope;
+}
+
+
+static bool append_outerssh_http_unix_allowlist_entry_for_current_scope(const char *socket_path,
+                                                                         char *error,
+                                                                         size_t error_size) {
+    return append_outerssh_http_unix_allowlist_entry(socket_path,
+                                                     outerssh_http_unix_allowlist_current_scope(socket_path),
+                                                     error, error_size);
 }
 
 
@@ -2489,6 +2585,29 @@ static bool quarantine_invalid_registry_binary(const char *registry_path, const 
 }
 
 #include "RegistryStore.inc"
+#include "AllowlistRecords.inc"
+
+/* Records the entry as Outer Shell's to remove, unless it is already there. */
+static bool registry_store_track_allowlist_entry(RegistryStore *store, const char *socket_path, bool system_scope) {
+    char entry[PATH_MAX + 16];
+    outerssh_http_unix_allowlist_entry(socket_path, system_scope, entry, sizeof(entry));
+    if (!entry[0] || strchr(entry, '\n') || outerssh_http_unix_allowlist_contains(system_scope, entry)) return true;
+    return allowlist_record_add(store, system_scope ? 's' : 'u', socket_path, entry);
+}
+
+static bool revoke_allowlist_record(const AllowlistRecord *record, void *context) {
+    (void)context;
+    bool ok = remove_outerssh_http_unix_allowlist_entry(record->scope == 's', record->entry);
+    if (!ok) log_event("Failed to remove %s from the Unix socket allowlist.", record->entry);
+    return ok;
+}
+
+static bool registry_store_close_revoking(RegistryStore *store, bool commit, char *error, size_t error_size) {
+    bool changed = false;
+    bool ok = !commit || allowlist_records_prune(store, revoke_allowlist_record, NULL, &changed);
+    if (!ok) snprintf(error, error_size, "Out of memory.");
+    return registry_store_close(store, commit && ok, error, error_size) && ok;
+}
 #include "ContainerRegistration.inc"
 #include "../Backend/OffsetArchive.inc"
 #include "../Backend/OuterShellAppOrigin.h"
@@ -7805,7 +7924,11 @@ static bool register_created_backend(const char *service_id,
                                             false);
         if (!ok) snprintf(error, error_size, "Out of memory.");
     }
-    ok = registry_store_close(&database, ok, error, error_size) && ok;
+    if (ok && frontend_socket_path && frontend_socket_path[0]) {
+        ok = registry_store_track_allowlist_entry(&database, frontend_socket_path, direct_root_session_uses_system_scope());
+        if (!ok) snprintf(error, error_size, "Out of memory.");
+    }
+    ok = registry_store_close_revoking(&database, ok, error, error_size) && ok;
     if (ok && frontend_socket_path && frontend_socket_path[0]) {
         ok = append_outerssh_http_unix_allowlist_entry(frontend_socket_path,
                                                         direct_root_session_uses_system_scope(),
@@ -9024,7 +9147,12 @@ static int outershelld_handle_outerctl(int argc, char **argv, StringBuilder *std
         ok = false;
     }
 
-    bool close_ok = registry_store_close(&database, ok, error, sizeof(error));
+    if (ok && allowlist_socket_path[0]) {
+        ok = registry_store_track_allowlist_entry(&database, allowlist_socket_path,
+                                                  outerssh_http_unix_allowlist_current_scope(allowlist_socket_path));
+        if (!ok) snprintf(error, sizeof(error), "Out of memory.");
+    }
+    bool close_ok = registry_store_close_revoking(&database, ok, error, sizeof(error));
     ok = ok && close_ok;
     if (!ok) {
         if (installed_outerservice) {
@@ -9108,7 +9236,11 @@ static bool upsert_outerservice_backend_registry(const char *service_id,
     if (ok && app) {
         ok = registry_store_upsert_bundled_app_openers(&database, app, socket_path, error, error_size);
     }
-    ok = registry_store_close(&database, ok, error, error_size) && ok;
+    if (ok && socket_path && socket_path[0]) {
+        ok = registry_store_track_allowlist_entry(&database, socket_path, scope && strcmp(scope, "system") == 0);
+        if (!ok) snprintf(error, error_size, "Out of memory.");
+    }
+    ok = registry_store_close_revoking(&database, ok, error, error_size) && ok;
     if (ok && socket_path && socket_path[0]) {
         ok = append_outerssh_http_unix_allowlist_entry(socket_path,
                                                         scope && strcmp(scope, "system") == 0,
@@ -9149,7 +9281,11 @@ static bool upsert_systemd_backend_registry(const char *service_id,
     if (ok && app) {
         ok = registry_store_upsert_bundled_app_openers(&database, app, socket_path, error, error_size);
     }
-    ok = registry_store_close(&database, ok, error, error_size) && ok;
+    if (ok && socket_path && socket_path[0]) {
+        ok = registry_store_track_allowlist_entry(&database, socket_path, scope && strcmp(scope, "system") == 0);
+        if (!ok) snprintf(error, error_size, "Out of memory.");
+    }
+    ok = registry_store_close_revoking(&database, ok, error, error_size) && ok;
     if (ok && socket_path && socket_path[0]) {
         ok = append_outerssh_http_unix_allowlist_entry(socket_path,
                                                         scope && strcmp(scope, "system") == 0,
@@ -9192,7 +9328,11 @@ static bool upsert_launchd_backend_registry_at(const char *database_path,
     if (ok && app) {
         ok = registry_store_upsert_bundled_app_openers(&database, app, socket_path, error, error_size);
     }
-    ok = registry_store_close(&database, ok, error, error_size) && ok;
+    if (ok && socket_path && socket_path[0]) {
+        ok = registry_store_track_allowlist_entry(&database, socket_path, database_path && strcmp(database_path, g_system_registry_database_path) == 0);
+        if (!ok) snprintf(error, error_size, "Out of memory.");
+    }
+    ok = registry_store_close_revoking(&database, ok, error, error_size) && ok;
     if (ok && socket_path && socket_path[0]) {
         bool system_scope = database_path && strcmp(database_path, g_system_registry_database_path) == 0;
         ok = append_outerssh_http_unix_allowlist_entry(socket_path, system_scope, error, error_size);
@@ -9299,6 +9439,11 @@ static void repair_user_bundled_app_registry_records(void) {
         ok = registry_store_upsert_bundled_app_openers(&database, app, socket_path, registry_error, sizeof(registry_error));
         if (!ok) break;
 
+        ok = registry_store_track_allowlist_entry(&database, socket_path, false);
+        if (!ok) {
+            snprintf(registry_error, sizeof(registry_error), "Out of memory.");
+            break;
+        }
         char allowlist_error[512] = "";
         if (socket_path[0] &&
             !append_outerssh_http_unix_allowlist_entry(socket_path, false, allowlist_error, sizeof(allowlist_error))) {
@@ -9310,7 +9455,7 @@ static void repair_user_bundled_app_registry_records(void) {
         log_event("Repaired registry entry for installed bundled app %s.", app->service_id);
     }
 
-    bool close_ok = registry_store_close(&database, ok && changed, registry_error, sizeof(registry_error));
+    bool close_ok = registry_store_close_revoking(&database, ok && changed, registry_error, sizeof(registry_error));
     if (!ok || !close_ok) {
         log_event("Failed to repair bundled app registry records: %s",
                   registry_error[0] ? registry_error : "unknown error");
@@ -9322,7 +9467,7 @@ static bool unregister_backend_records(const char *service_id, char *error, size
     RegistryStore database;
     if (!registry_store_open_user_readwrite(&database, error, error_size)) return false;
     (void)registry_store_remove_backend_and_owned_records(&database, service_id);
-    return registry_store_close(&database, true, error, error_size);
+    return registry_store_close_revoking(&database, true, error, error_size);
 }
 
 static bool unregister_external_backend(const char *service_id, char *message, size_t message_size) {
@@ -9345,7 +9490,7 @@ static bool unregister_external_backend(const char *service_id, char *message, s
     char title[1024];
     registry_store_backend_title(&database, service_id, title, sizeof(title));
     (void)registry_store_remove_backend_and_owned_records(&database, service_id);
-    if (!registry_store_close(&database, true, error, sizeof(error))) {
+    if (!registry_store_close_revoking(&database, true, error, sizeof(error))) {
         snprintf(message, message_size, "%s", error);
         return false;
     }

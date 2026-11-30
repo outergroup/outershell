@@ -80,18 +80,34 @@ static bool store_close(ShellHost *s, RegistryStore *store, bool commit) {
     return saved;
 }
 
+static bool revoke_pipe(const AllowlistRecord *record, void *context) {
+    (void)context;
+    return win_disallow_pipe(record->path);
+}
+/* The unelevated host can't write the administrator registry, so entries for
+ * administrator pipes aren't tracked here. */
 static bool update_allowlist(ShellHost *s) {
     RegistryStore store;
-    if (!store_open(s, &store, false))
+    bool track = !s->administrator;
+    if (!store_open(s, &store, track))
         return false;
     const char **paths = win_alloc(store.frontend_count * sizeof(*paths));
     size_t count = 0;
-    for (size_t i = 0; i < store.frontend_count; i++)
-        if (store.frontends[i].endpoint_kind == 3)
-            paths[count++] = store.frontends[i].socket_path;
-    bool ok = win_allow_pipes(paths, count);
+    bool changed = false;
+    bool ok = !track || allowlist_records_prune(&store, revoke_pipe, NULL, &changed);
+    for (size_t i = 0; i < store.frontend_count; i++) {
+        const char *path = store.frontends[i].socket_path;
+        if (store.frontends[i].endpoint_kind != 3)
+            continue;
+        paths[count++] = path;
+        if (track && ok && !win_pipe_is_allowed(path)) {
+            ok = allowlist_record_add(&store, 'u', path, path);
+            changed = true;
+        }
+    }
+    ok = ok && win_allow_pipes(paths, count);
     free(paths);
-    return store_close(s, &store, false) && ok;
+    return store_close(s, &store, changed && ok) && ok;
 }
 #include "Commands.inc"
 #include "Updates.inc"
@@ -411,6 +427,8 @@ static StringBuilder control(ShellHost *s, HttpRequest *r) {
                 snprintf(updated, sizeof(updated), "Updated %s.", app->name);
             message = updated;
         }
+        if (!update_allowlist(s))
+            log_error(s, "Could not update the HTTP pipe allowlist.");
         changed(s);
     }
     free(id);
