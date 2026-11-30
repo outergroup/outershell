@@ -112,7 +112,7 @@ private let containerOperations = [
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
 ]
 
 private struct SafeSpaceRecord: Codable {
@@ -658,7 +658,8 @@ final class SafeSpaceManager: @unchecked Sendable {
             if operationChangesMenuBarState(operation) {
                 notifyOuterShellSafeSpacesChanged()
             }
-            if operation == "appLogs", request["includeWorkspaceSnapshot"] as? Bool == false {
+            if operation == "supportImage" ||
+                (operation == "appLogs" && request["includeWorkspaceSnapshot"] as? Bool == false) {
                 return (200, containerResponseMessage(result: extra))
             }
             return (200, containerResponseMessage(result: extra, snapshot: [
@@ -975,6 +976,8 @@ final class SafeSpaceManager: @unchecked Sendable {
         case "rebuild":
             try requireManagedContainer(try record(from: request))
             return try beginRebuild(request)
+        case "supportImage":
+            return ["built": try prepareSupportImage(request)]
         case "publishSocket":
             let record = try record(from: request)
             guard let socketPath = request["socketPath"] as? String else {
@@ -4544,7 +4547,26 @@ final class SafeSpaceManager: @unchecked Sendable {
         return ["arm64": "aarch64", "amd64": "x86_64"][architecture] ?? architecture
     }
 
-    private func ensureSupportImage(for provider: SafeSpaceRuntimeProviderID) throws {
+    private func prepareSupportImage(_ request: [String: Any]) throws -> Bool {
+        guard let identifier = request["runtimeProviderID"] as? String,
+              let provider = SafeSpaceRuntimeProviderID(rawValue: identifier) else {
+            throw SafeSpaceManagerError.unsupportedProvider
+        }
+        let readiness = runtimeReadiness(refresh: true)[identifier]
+        guard readiness?.isAvailable == true ||
+              (provider == .appleContainer && readiness?.status == "stopped") else {
+            throw SafeSpaceManagerError.commandFailed(readiness?.detail ?? "Runtime check failed.")
+        }
+        containerBaseImageLock.lock()
+        defer {
+            containerBaseImageLock.unlock()
+            if provider == .appleContainer { scheduleAppleImageCleanup() }
+        }
+        return try ensureSupportImage(for: provider)
+    }
+
+    @discardableResult
+    private func ensureSupportImage(for provider: SafeSpaceRuntimeProviderID) throws -> Bool {
         guard let resources = containerBootstrapPayloadURL() else {
             throw SafeSpaceManagerError.commandFailed(
                 "Outer Shell's container support resources are missing."
@@ -4581,7 +4603,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             .appendingPathComponent("support-image-\(provider.rawValue).sha256")
         if (try? String(contentsOf: marker, encoding: .utf8)) == fingerprint,
            !(try containerImageReferences(provider: provider)).isDisjoint(with: containerSupportImageReferences) {
-            return
+            return false
         }
         let dockerfile = directory.appendingPathComponent("Dockerfile")
         try (try String(contentsOf: dockerfile, encoding: .utf8) +
@@ -4600,6 +4622,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         }
         try requireSuccess(result, action: "prepare Outer Shell's container support image")
         try fingerprint.write(to: marker, atomically: true, encoding: .utf8)
+        return true
     }
 
     private func writeContainerProjectGuide(to directory: URL) throws {

@@ -101,8 +101,16 @@ need `outerctl`, and Outer Shell starts every managed container with its init
 script as the entrypoint. Any Linux image works, because the tools are static
 binaries that need only `/bin/sh` and standard file utilities.
 
-A plain `docker build` elsewhere needs an `outershell/support` image on that
-machine too.
+Outer Shell builds that image when it builds a container. To build one yourself,
+make the support image current first:
+
+```sh
+outerctl container support-image --provider docker
+docker build -t science ~/projects/science
+```
+
+The provider is `docker`, `apple.container`, or `wsl.container`. The command does
+nothing if the image is already current.
 
 Dockerfiles from before this change, which start `FROM outershell/container-base:<N>`
 or install `.outershell/bootstrap`, are rewritten to this form on their next

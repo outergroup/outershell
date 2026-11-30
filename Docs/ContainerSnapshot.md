@@ -69,7 +69,9 @@ Operation codes, in order from 0: `list`, `checkRuntimes`, `containerStorage`,
 `changeRuntime`, `rename`, `start`, `stop`, `restart`, `delete`, `mountFolder`,
 `unmountFolder`, `chooseFolder`, `updateDockerfile`, `updateContainerConfiguration`,
 `updateResources`, `rebuild`, `startApp`, `stopApp`, `restartApp`, `appLogs`,
-`publishSocket`, `prepareShare`, `beginImport`, `cancelImport`, `finishImport`.
+`publishSocket`, `prepareShare`, `beginImport`, `cancelImport`, `finishImport`,
+`supportImage`. `supportImage` takes `runtimeProviderID` and returns the Boolean
+`built` and no snapshot. It answers when the image is ready.
 A provider answers an operation it does not support with an error. Arguments use
 the same names on every provider (for example `updateDockerfile` takes
 `dockerfile`). Clients merge the result and snapshot dictionaries when they

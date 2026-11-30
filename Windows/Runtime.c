@@ -997,6 +997,10 @@ bool http_header(Connection *c, int status, const char *type, uint64_t length, c
 }
 void http_send(Connection *c, const HttpRequest *r, int status, const char *type, const void *body,
                size_t length) {
+    if (c->capture) {
+        sb_append_n(c->capture, body, length);
+        return;
+    }
     if (http_header(c, status, type, length, NULL) && (!r->method || strcmp(r->method, "HEAD")))
         connection_write(c, body, length);
 }

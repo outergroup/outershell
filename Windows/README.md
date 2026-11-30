@@ -521,7 +521,7 @@ For a release payload, build static Linux `outershelld`, `outerctl`, and
 then pass that directory as `-ContainerBootstrapDirectory` to `build.ps1`.
 The installer copies this payload, which `Container/Support` describes: the
 `outershell/support` image is built from it locally on first use and rebuilt
-when the payload changes. These Linux tools run inside containers; the Windows
+when the payload changes. `outerctl container support-image` builds it on request. These Linux tools run inside containers; the Windows
 SSH helper continues to be synced by Outer Loop and is not installed.
 
 Docker Desktop's Linux engine is also supported, alongside WSL containers. The

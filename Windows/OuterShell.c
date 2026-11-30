@@ -672,7 +672,19 @@ static void serve_registry(Connection *c, void *context) {
         return;
     unsigned char *request = win_alloc(length), *response = NULL;
     uint32_t response_length = 0;
-    if (connection_read(c, request, length)) {
+    bool received = connection_read(c, request, length);
+    if (received && read_uint16_le(request) == OUTERSHELLD_API_CONTAINER_REQUEST) {
+        StringBuilder reply = {0};
+        if (wsl_container_message(s->wsl, request, length, &reply)) {
+            write_uint32_le(prefix, (uint32_t)reply.length);
+            if (connection_write(c, prefix, 4))
+                connection_write(c, reply.data, reply.length);
+        }
+        free(reply.data);
+        EnterCriticalSection(&s->gate);
+        changed(s);
+        LeaveCriticalSection(&s->gate);
+    } else if (received) {
         EnterCriticalSection(&s->gate);
         bool ok;
         if (length == 2 && read_uint16_le(request) == 34) {

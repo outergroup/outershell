@@ -611,10 +611,10 @@ static char *container_upgraded_dockerfile(const char *dockerfile) {
     return text.data ? text.data : win_strdup("");
 }
 
-// Builds the support image from the installed container bootstrap when a Dockerfile
-// uses it and the runtime does not have the current build of it yet.
-static bool container_prepare_support(Wsl *w, ContainerRuntime runtime, const char *dockerfile) {
-    if (!strstr(dockerfile, container_support_image)) return true;
+// Builds the support image from the installed container bootstrap unless the
+// runtime already has the current build of it.
+static bool container_ensure_support(Wsl *w, ContainerRuntime runtime, bool *built, StringBuilder *log) {
+    *built = false;
     static const char *const files[] = {"Dockerfile", "outershell-container-init", "bin\\outershelld",
                                         "bin\\outerctl", "bin\\outershell-socket-bridge",
                                         "share\\OUTERCTL.md", "share\\skills\\outer-shell\\SKILL.md"};
@@ -647,10 +647,31 @@ static bool container_prepare_support(Wsl *w, ContainerRuntime runtime, const ch
         free(output.data); output = (StringBuilder){0};
         const char *build[] = {"build", "--progress", "plain", "--tag", container_support_image, context, NULL};
         ok = capture_runtime(w, build, &output, runtime) && win_atomic_write(marker, fingerprint, 64);
+        *built = ok;
+        if (!ok) bytes(log, output.data ? output.data : "", output.length);
     }
     free(directory); free(context); free(local); free(home); free(marker);
     free(hashes.data); free(previous.data); free(output.data);
     return ok;
+}
+
+static char *container_support_operation(Wsl *w, const OrwvValue *arguments, OrwvValue *result) {
+    char *provider = container_string(arguments, "runtimeProviderID");
+    bool docker = provider && !strcmp(provider, "docker"), wslc = provider && !strcmp(provider, "wsl.container");
+    free(provider);
+    if (!docker && !wslc) return win_strdup("Choose the docker or wsl.container provider.");
+    StringBuilder log = {0};
+    bool built = false;
+    bool ok = container_ensure_support(w, docker ? RUNTIME_DOCKER : RUNTIME_WSLC, &built, &log);
+    char *error = NULL;
+    if (ok) orwv_dictionary_set(result, "built", orwv_bool(built));
+    else {
+        append(&log, log.length ? "\n" : "");
+        append(&log, "Could not build the Outer Shell support image. Check that the container runtime is running.");
+        error = win_strdup(log.data);
+    }
+    free(log.data);
+    return error;
 }
 
 // Builds a container's image from its build context. Docker builds also copy the
@@ -661,7 +682,8 @@ static bool container_build(Wsl *w, ContainerRuntime runtime, const char *id, co
     char *helpers = directory && runtime == RUNTIME_DOCKER ? win_join(directory, "Helpers") : NULL;
     char *derived = directory ? win_join(directory, "Dockerfile.outershell") : NULL;
     StringBuilder text = {0}, source = {0};
-    if (!container_prepare_support(w, runtime, dockerfile)) {
+    bool support_built;
+    if (strstr(dockerfile, container_support_image) && !container_ensure_support(w, runtime, &support_built, output)) {
         append(output, "Could not prepare the Outer Shell support image from the installed container bootstrap.\n");
         free(directory); free(helpers); free(derived);
         return false;

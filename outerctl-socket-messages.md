@@ -798,6 +798,18 @@ only unregisters it; it never deletes a runtime container or a folder.
 bytes 2..9: StringRef32 container identifier
 ```
 
+### `outerctl container support-image`
+
+```bash
+outerctl container support-image --provider docker
+```
+
+Builds the provider's `outershell/support` image unless it is already current,
+and waits for it. Run it on the host before building an image whose Dockerfile
+copies from `outershell/support`. Outer Shell does this itself when it rebuilds a
+container. It uses the `supportImage` operation of `containerRequest`
+(`messageType = 35`), which `Docs/ContainerSnapshot.md` describes.
+
 ### `outerctl container list`
 
 ```bash

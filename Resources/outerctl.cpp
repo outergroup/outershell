@@ -809,6 +809,7 @@ bool stderrIsTerminal() {
 #endif
 }
 
+#ifdef _WIN32
 bool isServiceManagerOption(const char *arg) {
     const char *const options[] = {"--plist", "--launchd-plist", "--unit", "--systemd-unit",
                                    "--service-file", "--outerservice", "--windows-task"};
@@ -817,6 +818,7 @@ bool isServiceManagerOption(const char *arg) {
     }
     return false;
 }
+#endif
 
 bool isEndpointResource(const char *resource) {
     return strcmp(resource, "endpoint") == 0 || strcmp(resource, "app") == 0;
@@ -2836,12 +2838,13 @@ const char *const kContainerOperations[] = {
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
 };
 
 bool isContainerAction(const char *action) {
     return strcmp(action, "rebuild") == 0 || strcmp(action, "start") == 0 || strcmp(action, "stop") == 0 ||
-        strcmp(action, "restart") == 0 || strcmp(action, "delete") == 0 || strcmp(action, "describe") == 0;
+        strcmp(action, "restart") == 0 || strcmp(action, "delete") == 0 || strcmp(action, "describe") == 0 ||
+        strcmp(action, "support-image") == 0;
 }
 
 bool exchangeOuterctlApi(const Buffer &message, Buffer &response, Buffer &errorMessage) {
@@ -2887,20 +2890,29 @@ void printContainerField(const OrwvValue *value, const char *key, const char *la
     free(text);
 }
 
-int containerRequest(const char *operation, const char *identifier, OrwvValue **snapshot, Buffer &errorMessage) {
+int containerRequest(const char *operation, const char *identifier, const OrwvValue *arguments, OrwvValue **result,
+                     OrwvValue **snapshot, Buffer &errorMessage) {
     size_t code = 0;
     while (code < sizeof(kContainerOperations) / sizeof(kContainerOperations[0]) &&
            strcmp(kContainerOperations[code], operation) != 0) code += 1;
     Buffer message;
     const size_t identifierLength = strlen(identifier);
+    unsigned char *encoded = nullptr;
+    size_t encodedLength = 0;
+    if (arguments && !orwv_encode(arguments, &encoded, &encodedLength)) {
+        assignCString(errorMessage, "Could not encode the container request.");
+        return -1;
+    }
     bool ok = appendLittleEndianUInt16(message, 35) &&
         appendLittleEndianUInt16(message, static_cast<uint16_t>(code)) &&
         appendLittleEndianUInt32(message, 0) &&
         appendLittleEndianUInt32(message, 24) &&
         appendLittleEndianUInt32(message, static_cast<uint32_t>(identifierLength)) &&
         appendLittleEndianUInt32(message, static_cast<uint32_t>(24 + identifierLength)) &&
-        appendLittleEndianUInt32(message, 0) &&
-        appendBuffer(message, identifier, identifierLength);
+        appendLittleEndianUInt32(message, static_cast<uint32_t>(encodedLength)) &&
+        appendBuffer(message, identifier, identifierLength) &&
+        appendBuffer(message, reinterpret_cast<const char *>(encoded), encodedLength);
+    free(encoded);
     Buffer response;
     ok = ok && exchangeOuterctlApi(message, response, errorMessage);
     freeBuffer(message);
@@ -2923,6 +2935,11 @@ int containerRequest(const char *operation, const char *identifier, OrwvValue **
         freeBuffer(response);
         return 1;
     }
+    const uint32_t resultOffset = readLittleEndianUInt32(bytes + 14);
+    const uint32_t resultLength = readLittleEndianUInt32(bytes + 18);
+    if (result && resultLength && resultOffset <= response.size && resultLength <= response.size - resultOffset) {
+        *result = orwv_decode(bytes + resultOffset, resultLength);
+    }
     const uint32_t snapshotOffset = readLittleEndianUInt32(bytes + 22);
     const uint32_t snapshotLength = readLittleEndianUInt32(bytes + 26);
     if (snapshot && snapshotLength && snapshotOffset <= response.size && snapshotLength <= response.size - snapshotOffset) {
@@ -2932,7 +2949,39 @@ int containerRequest(const char *operation, const char *identifier, OrwvValue **
     return 0;
 }
 
+int handleContainerSupportImage(int argc, char *argv[]) {
+    const char *provider = "";
+    for (int index = 3; index < argc; index += 1) {
+        if (strcmp(argv[index], "--provider") == 0 && index + 1 < argc) provider = argv[++index];
+        else {
+            fprintf(stderr, "Unknown argument: %s\n", argv[index]);
+            return 1;
+        }
+    }
+    if (!provider[0]) {
+        fputs("Usage: outerctl container support-image --provider docker|apple.container|wsl.container\n", stderr);
+        return 1;
+    }
+    OrwvValue *arguments = orwv_dictionary();
+    OrwvValue *result = nullptr;
+    Buffer errorMessage;
+    orwv_dictionary_set(arguments, "runtimeProviderID", orwv_string(provider));
+    const int status = containerRequest("supportImage", "", arguments, &result, nullptr, errorMessage);
+    bool built = false;
+    if (status == 0) {
+        orwv_get_bool(orwv_dictionary_get(result, "built"), &built);
+        puts(built ? "Built outershell/support." : "outershell/support is up to date.");
+    } else {
+        fprintf(stderr, "%s\n", errorMessage.data ? errorMessage.data : "The container operation failed.");
+    }
+    orwv_free(arguments);
+    orwv_free(result);
+    freeBuffer(errorMessage);
+    return status == 0 ? 0 : 1;
+}
+
 int handleContainerAction(int argc, char *argv[]) {
+    if (strcmp(argv[2], "support-image") == 0) return handleContainerSupportImage(argc, argv);
     const char *action = argv[2];
     const char *identifier = "";
     bool wait = false;
@@ -2950,7 +2999,7 @@ int handleContainerAction(int argc, char *argv[]) {
     }
     Buffer errorMessage;
     OrwvValue *snapshot = nullptr;
-    int status = containerRequest(strcmp(action, "describe") == 0 ? "list" : action, identifier, &snapshot, errorMessage);
+    int status = containerRequest(strcmp(action, "describe") == 0 ? "list" : action, identifier, nullptr, nullptr, &snapshot, errorMessage);
     if (status == 0 && wait) {
         for (;;) {
             const OrwvValue *workspace = snapshot ? containerWorkspace(snapshot, identifier) : nullptr;
@@ -2966,7 +3015,7 @@ int handleContainerAction(int argc, char *argv[]) {
 #endif
             orwv_free(snapshot);
             snapshot = nullptr;
-            status = containerRequest("list", identifier, &snapshot, errorMessage);
+            status = containerRequest("list", identifier, nullptr, nullptr, &snapshot, errorMessage);
             if (status != 0) break;
         }
     }
@@ -3056,11 +3105,9 @@ int main(int argc, char *argv[]) {
     if (argc >= 2 && strcmp(argv[1], "relay") == 0) {
         return handleRelay(argc, argv);
     }
-#ifndef _WIN32
     if (argc >= 3 && strcmp(argv[1], "container") == 0 && isContainerAction(argv[2])) {
         return handleContainerAction(argc, argv);
     }
-#endif
     int apiExitStatus = 1;
     Buffer apiError;
     CommandRequest request;

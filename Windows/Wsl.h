@@ -10,5 +10,6 @@ Wsl *wsl_start(HANDLE stop, WslRegistryRequest registry, void *registry_context)
 void wsl_refresh(Wsl *wsl);
 void wsl_stop(Wsl *wsl);
 uint64_t wsl_version(Wsl *wsl);
+bool wsl_container_message(Wsl *wsl, const unsigned char *message, uint32_t length, StringBuilder *reply);
 void wsl_serve(Wsl *wsl, Connection *connection, HttpRequest *request);
 #endif

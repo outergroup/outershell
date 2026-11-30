@@ -1189,7 +1189,7 @@ static const char *const container_operations[] = {
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
 };
 static bool container_message_reference(const HttpRequest *r, size_t at, const unsigned char **data, uint32_t *length) {
     const unsigned char *body = (const unsigned char *)r->body.data;
@@ -1378,6 +1378,13 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         container_send_reply(w, c, r, ok ? NULL : "Storage inventory changed or cleanup failed. Refresh storage and check the runtime log before retrying.", ok ? result : NULL, ok);
         orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
     }
+    if (!strcmp(operation, "supportImage")) {
+        OrwvValue *result = orwv_dictionary();
+        char *failure = container_support_operation(w, arguments, result);
+        container_send_reply(w, c, r, failure, failure ? NULL : result, false);
+        free(failure);
+        orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
+    }
     if (!strcmp(operation, "beginImport") || !strcmp(operation, "cancelImport") || !strcmp(operation, "finishImport")) {
         container_transfer_operation(w, c, r, arguments, operation);
         LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
@@ -1522,6 +1529,16 @@ done:
     } else {
         container_send_reply(w, c, r, error, NULL, false);
     }
+}
+
+bool wsl_container_message(Wsl *w, const unsigned char *message, uint32_t length, StringBuilder *reply) {
+    if (!w) return false;
+    Connection capture = {.capture = reply};
+    HttpRequest request = {.method = "POST", .path = "/api/containers"};
+    bytes(&request.body, message, length);
+    wsl_serve(w, &capture, &request);
+    free(request.body.data);
+    return reply->length >= 30 && read_uint16_le((const unsigned char *)reply->data) == 109;
 }
 
 int wsl_inspect(void) {

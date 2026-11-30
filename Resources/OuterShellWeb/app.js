@@ -1389,7 +1389,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
   ];
 
   function encodeContainerRequest(operation, values) {

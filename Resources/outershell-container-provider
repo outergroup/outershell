@@ -84,7 +84,7 @@ CONTAINER_OPERATIONS = (
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
 )
 CONTAINER_LIST_ROW_SIZE = 64
 CONTAINER_OWNS_RUNTIME = 0x01
@@ -1012,10 +1012,11 @@ def ensure_support_image(log_path):
         inspect = docker(["image", "inspect", "--format",
                           '{{index .Config.Labels "' + SUPPORT_CONTEXT_LABEL + '"}}', SUPPORT_IMAGE])
         if inspect.returncode == 0 and inspect.stdout.strip() == fingerprint:
-            return
+            return False
         with (context / "Dockerfile").open("a") as dockerfile:
             dockerfile.write(f"LABEL {SUPPORT_CONTEXT_LABEL}={fingerprint}\n")
         build_image(context, SUPPORT_IMAGE, log_path)
+        return True
 
 
 def set_build_progress(container_id, phase, detail, log="", instruction=None,
@@ -1393,6 +1394,16 @@ def operation_storage(request):
                         "engine": {"name": "Docker for this server user", "endpoint": docker_host(),
                                    "scope": "Only this engine is included. Other users’ Docker engines and the host-root Docker daemon are outside this view."},
                         "buildCache": docker_build_cache_usage(), "buildCacheCleanup": cleanup}}
+
+
+@storage_operation
+def operation_support_image(request):
+    if request.get("runtimeProviderID") != PROVIDER_ID:
+        raise ValueError("Only Docker is available on this server.")
+    status, detail = docker_readiness()
+    if status != "ready":
+        raise RuntimeError(detail)
+    return {"built": ensure_support_image(provider_root() / "support-image.log")}
 
 
 @storage_operation
@@ -3013,7 +3024,7 @@ def handle_container_message(message):
 def handle_request(request):
     operation = request.get("operation")
     request_id = request.get("requestID") or str(uuid.uuid4())
-    include_state = operation not in ("publishSocket", "appLogs")
+    include_state = operation not in ("publishSocket", "appLogs", "supportImage")
     try:
         if "workspaceID" in request:
             request["workspaceID"] = canonical_container_id(request["workspaceID"])
@@ -3058,6 +3069,8 @@ def handle_request(request):
             extra = operation_begin_import(request)
         elif operation == "cancelImport":
             operation_cancel_import(request)
+        elif operation == "supportImage":
+            extra = operation_support_image(request)
         elif operation == "finishImport":
             extra = operation_finish_import(request)
         else:

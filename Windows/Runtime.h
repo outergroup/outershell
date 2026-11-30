@@ -15,6 +15,7 @@ typedef struct {
     size_t offset, length;
     bool responded;
     bool unlimited_io_wait;
+    StringBuilder *capture;
 } Connection;
 typedef void (*PipeHandler)(Connection *, void *);
 typedef struct {
