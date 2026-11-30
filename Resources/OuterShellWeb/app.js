@@ -573,42 +573,43 @@
   }
 
 
+  function layoutKey(fields) {
+    return fields.map(field => `${new TextEncoder().encode(field).length}:${field}`).join("");
+  }
+
   function hostBookmarkKey(item) {
     if (item.custom) return item.identity;
     if (item.workspace) return containerBookmarkKey(item.workspace, item.app);
-    return JSON.stringify(["host", item.backend.serviceScope, item.backend.serviceID, item.frontend.id || navigationURL(item.frontend)]);
+    return layoutKey(["host", item.backend.serviceScope, item.backend.serviceID, item.frontend.id || navigationURL(item.frontend)]);
   }
 
   function containerFrontendKey(app) {
-    return JSON.stringify([app.frontendID || "", app.socketPath || "", app.url || "", app.port || 0]);
+    return layoutKey([app.frontendID || "", app.socketPath || "", app.url || ""]);
   }
 
   function findSafeSpaceApp(workspace, serviceID, frontendKey = "") {
     const apps = workspace?.apps?.filter(app => app.serviceID === serviceID) || [];
     if (!frontendKey) return apps[0];
-    let identity;
-    try { identity = JSON.parse(frontendKey); } catch (_) {}
-    if (Array.isArray(identity) && typeof identity[0] === "string" && identity[0]) {
-      return apps.find(app => app.frontendID === identity[0]);
-    }
-    return apps.find(app => containerFrontendKey(app) === frontendKey);
+    return apps.find(app => app.frontendID
+      ? frontendKey.startsWith(layoutKey([app.frontendID]))
+      : containerFrontendKey(app) === frontendKey);
   }
 
   function containerBookmarkKey(workspace, app) {
-    return JSON.stringify(["container", workspace.id, app.serviceID, containerFrontendKey(app)]);
+    return layoutKey(["container", workspace.id, app.serviceID]) + containerFrontendKey(app);
   }
 
   function validateLayout(value) {
     const object = value => value && typeof value === "object" && !Array.isArray(value);
     const strings = value => Array.isArray(value) && value.every(item => typeof item === "string");
-    if (!object(value) || (value.version !== undefined && value.version !== 1)) throw new Error("Unsupported server layout.");
-    const result = { version: 1, pins: value.pins ?? {}, order: value.order ?? {}, groups: value.groups ?? [], names: value.names ?? {} };
-    if (![result.pins, result.order].every(map => object(map) && Object.values(map).every(strings)) || !strings(result.groups) || !object(result.names) || !Object.values(result.names).every(name => typeof name === "string")) throw new Error("Invalid server layout.");
+    if (!object(value)) throw new Error("Invalid layout.");
+    const result = { pins: value.pins ?? {}, order: value.order ?? {}, groups: value.groups ?? [], names: value.names ?? {} };
+    if (![result.pins, result.order].every(map => object(map) && Object.values(map).every(strings)) || !strings(result.groups) || !object(result.names) || !Object.values(result.names).every(name => typeof name === "string")) throw new Error("Invalid layout.");
     return result;
   }
 
   function currentLayout() {
-    return { version: 1, pins: state.groupPins, order: state.endpointOrder, groups: state.groupOrder, names: state.endpointNames };
+    return { pins: state.groupPins, order: state.endpointOrder, groups: state.groupOrder, names: state.endpointNames };
   }
 
   function applyLayout(layout) {
@@ -619,18 +620,70 @@
   }
 
   function encodeLayout(layout, revision) {
-    const json = new TextEncoder().encode(JSON.stringify(validateLayout(layout)));
-    const bytes = new Uint8Array(16 + json.length);
-    bytes.set(new TextEncoder().encode("OSLAY001"));
+    const { pins, order, groups, names } = validateLayout(layout);
+    const parts = [];
+    let size = 16;
+    const number = value => {
+      const part = new Uint8Array(4);
+      new DataView(part.buffer).setUint32(0, value, true);
+      parts.push(part);
+      size += 4;
+    };
+    const string = value => {
+      const part = new TextEncoder().encode(value);
+      number(part.length);
+      parts.push(part);
+      size += part.length;
+    };
+    const list = values => { number(values.length); values.forEach(string); };
+    const map = (values, write) => {
+      const entries = Object.entries(values);
+      number(entries.length);
+      entries.forEach(([key, value]) => { string(key); write(value); });
+    };
+    map(pins, list);
+    map(order, list);
+    list(groups);
+    map(names, string);
+    const bytes = new Uint8Array(size);
+    bytes.set(new TextEncoder().encode("OSLAY002"));
     new DataView(bytes.buffer).setBigUint64(8, revision, true);
-    bytes.set(json, 16);
+    let offset = 16;
+    for (const part of parts) { bytes.set(part, offset); offset += part.length; }
     return bytes;
   }
 
   function decodeLayout(buffer) {
     const bytes = new Uint8Array(buffer);
-    if (bytes.length < 18 || decoder.decode(bytes.slice(0, 8)) !== "OSLAY001") throw new Error("Invalid layout response.");
-    return { revision: new DataView(buffer).getBigUint64(8, true), layout: validateLayout(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.slice(16)))) };
+    const view = new DataView(buffer);
+    const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    const fail = () => { throw new Error("Invalid layout response."); };
+    if (bytes.length < 32 || decoder.decode(bytes.slice(0, 8)) !== "OSLAY002") fail();
+    let offset = 16;
+    const number = () => {
+      if (bytes.length - offset < 4) fail();
+      offset += 4;
+      return view.getUint32(offset - 4, true);
+    };
+    const string = () => {
+      const length = number();
+      if (bytes.length - offset < length) fail();
+      offset += length;
+      return utf8.decode(bytes.subarray(offset - length, offset));
+    };
+    const list = () => {
+      const values = [];
+      for (let remaining = number(); remaining > 0; remaining--) values.push(string());
+      return values;
+    };
+    const map = read => {
+      const entries = [];
+      for (let remaining = number(); remaining > 0; remaining--) entries.push([string(), read()]);
+      return Object.fromEntries(entries);
+    };
+    const layout = { pins: map(list), order: map(list), groups: list(), names: map(string) };
+    if (offset !== bytes.length) fail();
+    return { revision: view.getBigUint64(8, true), layout };
   }
 
   async function fetchLayout(signal) {
@@ -1944,8 +1997,9 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     if (tab === "bash" && windowsAdministrator) {
       const content = dialog.querySelector(".add-content");
       content.innerHTML = '<p>Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose the gear on Administrator → Add Apps… → Run commands, and approve the Windows UAC prompt.</p>';
-      fetch("/api/admin-commands", { cache: "no-store" }).then(response => response.json()).then(capabilities => {
-        if (!dialog.isConnected || !capabilities.localSetup) return;
+      fetch("/api/admin-commands", { cache: "no-store" }).then(response => response.ok ? response.arrayBuffer() : new ArrayBuffer(0)).then(buffer => {
+        const localSetup = Boolean((new Uint8Array(buffer)[0] ?? 0) & 1);
+        if (!dialog.isConnected || !localSetup) return;
         content.innerHTML = bash;
         wireBashForm(dialog);
       }).catch(() => {});

@@ -38,7 +38,7 @@ catch { if ($_.Exception.HResult -eq -2147024891 -or $_.Exception.Message -match
 result=subprocess.run(['powershell.exe','-NoProfile','-Command',ps],capture_output=True)
 assert result.returncode==0,(result.stdout,result.stderr)
 print('PASS unelevated task-definition changes denied',flush=True)
-status,data=request('/api/admin-commands');assert status==200 and json.loads(data)['localSetup']
+status,data=request('/api/admin-commands');assert status==200 and data==b'\x01'
 assert request('/api/admin-commands','POST',b'')[0]==400
 print('PASS local capability and rejection of empty setup requests',flush=True)
 status,data=request('/api/backends');assert status==200

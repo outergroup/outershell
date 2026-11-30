@@ -35,8 +35,46 @@ def request(path, route, body=b''):
     return status, reply[offset:offset + length]
 
 
-def document(revision, value):
+def layout_string(text):
+    data = text.encode()
+    return struct.pack('<I', len(data)) + data
+
+
+def layout_list(values):
+    return struct.pack('<I', len(values)) + b''.join(map(layout_string, values))
+
+
+def layout_map(values, encode):
+    return struct.pack('<I', len(values)) + b''.join(layout_string(key) + encode(value) for key, value in values.items())
+
+
+def layout_key(*fields):
+    return ''.join(f'{len(field.encode())}:{field}' for field in fields)
+
+
+def layout_document(revision, pins={}, order={}, groups=[], names={}):
+    return (b'OSLAY002' + struct.pack('<Q', revision) + layout_map(pins, layout_list) + layout_map(order, layout_list) +
+            layout_list(groups) + layout_map(names, layout_string))
+
+
+def legacy_document(revision, value):
     return b'OSLAY001' + struct.pack('<Q', revision) + json.dumps(value).encode()
+
+
+LEGACY_NAMES = {
+    json.dumps(['host', 'user', 'com.example', 'com.example:main']): 'Notebook \U0001f33f',
+    json.dumps(['container', 'abc', 'svc', json.dumps(['svc:main', '/run/a "b".sock', '/lab?x=\u00e9', 0])]): 'Lab',
+    'unrecognized': 'Kept',
+}
+LEGACY_HOST = next(iter(LEGACY_NAMES))
+LEGACY = {'version': 1, 'extra': [1, {'a': None}], 'pins': {'user': [LEGACY_HOST], 'root': []},
+          'order': {}, 'groups': ['container:c', 'user', 'root'], 'names': LEGACY_NAMES}
+HOST_KEY = layout_key('host', 'user', 'com.example', 'com.example:main')
+CONVERTED = dict(pins={'user': [HOST_KEY], 'root': []}, order={}, groups=LEGACY['groups'], names={
+    HOST_KEY: 'Notebook \U0001f33f',
+    layout_key('container', 'abc', 'svc', 'svc:main', '/run/a "b".sock', '/lab?x=\u00e9'): 'Lab',
+    'unrecognized': 'Kept',
+})
 
 
 def main():
@@ -64,18 +102,21 @@ def main():
         web_process = None
         try:
             status, empty = request(api, 11)
-            assert status == 200 and empty == b'OSLAY001' + bytes(8) + b'{}'
-            value = {'version': 1, 'pins': {'user': ['one']}, 'order': {'user': ['two']}, 'groups': ['container:c', 'user', 'root'], 'names': {'one': 'Notebook 🌿'}}
-            status, saved = request(api, 12, document(0, value))
+            assert status == 200 and empty == layout_document(0)
+            value = {'pins': {'user': ['one']}, 'order': {'user': ['two']}, 'groups': ['container:c', 'user', 'root'], 'names': {'one': 'Notebook 🌿'}}
+            status, saved = request(api, 12, layout_document(0, **value))
             assert status == 200 and struct.unpack_from('<Q', saved, 8)[0] == 1
-            assert json.loads(saved[16:]) == value
-            assert request(api, 12, document(0, {}))[0] == 409
-            for bad in [b'', b'OSLAY001' + bytes(8) + b'{bad}', document(1, []) , b'OSLAY001' + bytes(8) + b'{"x":1,}', b'OSLAY001' + bytes(8) + b'{"x":"\\q"}', b'OSLAY001' + bytes(8) + b'{"x":' + b'[' * 40 + b'0' + b']' * 40 + b'}']:
+            assert saved == layout_document(1, **value)
+            assert request(api, 12, layout_document(0))[0] == 409
+            good = layout_document(1, names={'a': 'b'})
+            for bad in [b'', good[:-1], good + b'\0', good[:31], good.replace(b'OSLAY002', b'OSLAY001'),
+                        legacy_document(1, {}), good[:-1] + b'\xff', good[:-1] + b'\0',
+                        good[:16] + b'\xff\xff\xff\xff' + good[20:]]:
                 assert request(api, 12, bad)[0] == 400
-            assert request(api, 12, document(1, {'large': 'x' * (256 * 1024)}))[0] == 400
+            assert request(api, 12, layout_document(1, names={'large': 'x' * (256 * 1024)}))[0] == 400
             assert request(api, 11)[1] == saved
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                statuses = list(pool.map(lambda name: request(api, 12, document(1, dict(value, names={'one': name})))[0], ['A', 'B']))
+                statuses = list(pool.map(lambda name: request(api, 12, layout_document(1, **dict(value, names={'one': name})))[0], ['A', 'B']))
             assert sorted(statuses) == [200, 409]
             latest = request(api, 11)[1]
             if len(sys.argv) > 2:
@@ -97,9 +138,9 @@ def main():
                     connection.close()
                     return result
                 assert http_request('GET') == (200, latest)
-                status, updated = http_request('POST', document(2, value))
+                status, updated = http_request('POST', layout_document(2, **value))
                 assert status == 200 and struct.unpack_from('<Q', updated, 8)[0] == 3
-                assert http_request('POST', document(2, value))[0] == 409
+                assert http_request('POST', layout_document(2, **value))[0] == 409
                 latest = updated
             process.terminate(); process.wait(timeout=10)
             process = start()
@@ -108,9 +149,23 @@ def main():
             assert layout.stat().st_mode & 0o777 == 0o600
             layout.write_bytes(b'corrupted')
             assert request(api, 11)[0] == 500
-            assert request(api, 12, document(0, {}))[0] == 500
+            assert request(api, 12, layout_document(0))[0] == 500
             assert layout.read_bytes() == b'corrupted'
-            print('PASS: read/write, revision conflicts, concurrent clients, validation, restart persistence, permissions, corruption protection')
+            for revision, record, expected in [(7, LEGACY, CONVERTED), (3, {}, {})]:
+                process.terminate(); process.wait(timeout=10)
+                layout.write_bytes(legacy_document(revision, record))
+                process = start()
+                assert request(api, 11) == (200, layout_document(revision, **expected))
+                assert layout.read_bytes() == layout_document(revision, **expected)
+                assert layout.stat().st_mode & 0o777 == 0o600
+            for record in [b'OSLAY001' + bytes(8) + b'{bad}', legacy_document(1, []), legacy_document(1, {'names': {'a': 1}}),
+                           legacy_document(1, {}) + b'x', b'OSLAY001']:
+                process.terminate(); process.wait(timeout=10)
+                layout.write_bytes(record)
+                process = start()
+                assert request(api, 11)[0] == 500
+                assert layout.read_bytes() == record
+            print('PASS: legacy conversion, read/write, revision conflicts, concurrent clients, validation, restart persistence, permissions, corruption protection')
         finally:
             if web_process:
                 web_process.terminate(); web_process.wait(timeout=10)

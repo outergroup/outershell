@@ -37,8 +37,8 @@ static void watch_document(Connection *c, HttpRequest *r) {
     }
     const char *header =
         "HTTP/1.1 200 OK\r\nContent-Type: "
-        "application/x-ndjson\r\nCache-Control: "
-        "no-store\r\nConnection: close\r\n\r\n{\"ready\":true}\n";
+        "application/x-file-notifications\r\nCache-Control: "
+        "no-store\r\nConnection: close\r\n\r\nR";
     c->responded = true;
     bool ok = connection_write(c, header, strlen(header));
     while (ok && WaitForSingleObject(app_stop, 1000) == WAIT_TIMEOUT) {
@@ -51,8 +51,7 @@ static void watch_document(Connection *c, HttpRequest *r) {
         free(previous);
         previous = next;
         length = next_length;
-        const char *event = changed ? "{\"changed\":true}\n" : "{}\n";
-        ok = connection_write(c, event, strlen(event));
+        ok = connection_write(c, changed ? "C" : "\n", 1);
     }
     free(previous);
 }
@@ -72,7 +71,7 @@ static void serve_app(Connection *c, void *context) {
     bool resource = app_resources(c, &r, app_directory, APP_BUNDLE, "{\"windowsHost\":true}");
 #else
     bool resource =
-        app_resources(c, &r, app_directory, APP_BUNDLE, APP_INITIAL);
+        app_resources(c, &r, app_directory, APP_BUNDLE, "");
 #endif
     if (resource) {
         http_free(&r);

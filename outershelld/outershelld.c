@@ -12287,18 +12287,18 @@ static bool run_safe_space_provider(const char *body,
     return ok;
 }
 
-#include "../Backend/OuterShellLayout.h"
+#include "../Backend/OuterShellLayoutLegacy.h"
 
 static bool layout_storage_paths(char *path, size_t path_size, char *lock_path, size_t lock_path_size) {
     return snprintf(path, path_size, "%s.layout", g_registry_database_path) < (int)path_size &&
            snprintf(lock_path, lock_path_size, "%s.lock", path) < (int)lock_path_size;
 }
 
-static bool load_layout_file(const char *path, StringBuilder *data) {
+static bool read_layout_file(const char *path, StringBuilder *data) {
     int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT && sb_append_n(data, "OSLAY001\0\0\0\0\0\0\0\0{}", 18);
+    if (fd < 0) return errno == ENOENT && layout_append_empty(data);
     struct stat st;
-    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 18 && st.st_size <= LAYOUT_MAX_BYTES;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 8 && st.st_size <= LAYOUT_MAX_BYTES;
     if (ok) ok = sb_reserve(data, (size_t)st.st_size);
     while (ok && data->length < (size_t)st.st_size) {
         ssize_t count = read(fd, data->data + data->length, (size_t)st.st_size - data->length);
@@ -12307,7 +12307,52 @@ static bool load_layout_file(const char *path, StringBuilder *data) {
         data->length += (size_t)count;
     }
     close(fd);
-    return ok && layout_document_valid(data->data, data->length);
+    return ok;
+}
+
+static bool load_layout_file(const char *path, StringBuilder *data) {
+    return read_layout_file(path, data) && layout_document_valid(data->data, data->length);
+}
+
+static bool save_layout_file(const char *path, const StringBuilder *data) {
+    char temp_path[PATH_MAX];
+    if (snprintf(temp_path, sizeof(temp_path), "%s.tmp.XXXXXX", path) >= (int)sizeof(temp_path)) return false;
+    int fd = mkstemp(temp_path);
+    if (fd < 0) return false;
+    bool ok = fchmod(fd, 0600) == 0 && queue_all(fd, data->data, data->length) && fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok || rename(temp_path, path) != 0) {
+        unlink(temp_path);
+        return false;
+    }
+    char directory[PATH_MAX];
+    snprintf(directory, sizeof(directory), "%s", path);
+    char *slash = strrchr(directory, '/');
+    if (!slash) return true;
+    *slash = '\0';
+    int directory_fd = open(directory[0] ? directory : "/", O_RDONLY | O_CLOEXEC);
+    if (directory_fd < 0) return false;
+    ok = fsync(directory_fd) == 0;
+    close(directory_fd);
+    return ok;
+}
+
+static void convert_legacy_layout_file(void) {
+    char path[PATH_MAX], lock_path[PATH_MAX];
+    if (!layout_storage_paths(path, sizeof(path), lock_path, sizeof(lock_path)) || access(path, F_OK) != 0) return;
+    int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock_fd < 0) {
+        fprintf(stderr, "Could not lock %s: %s\n", path, strerror(errno));
+        return;
+    }
+    StringBuilder data = {0}, converted = {0};
+    if (flock(lock_fd, LOCK_EX) == 0 && read_layout_file(path, &data) && layout_is_legacy(data.data, data.length) &&
+        (!layout_convert_legacy(data.data, data.length, &converted) || !save_layout_file(path, &converted)))
+        fprintf(stderr, "Could not convert the layout record in %s.\n", path);
+    free(data.data);
+    free(converted.data);
+    flock(lock_fd, LOCK_UN);
+    close(lock_fd);
 }
 
 static bool read_layout_document(StringBuilder *data) {
@@ -12326,7 +12371,7 @@ static void send_layout_response(bool write_layout, const char *body, size_t bod
         send_text_response(-1, 400, "Invalid layout document or size.\n");
         return;
     }
-    char path[PATH_MAX], lock_path[PATH_MAX], temp_path[PATH_MAX] = "";
+    char path[PATH_MAX], lock_path[PATH_MAX];
     if (!layout_storage_paths(path, sizeof(path), lock_path, sizeof(lock_path))) {
         send_text_response(-1, 500, "Layout path is too long.\n");
         return;
@@ -12354,28 +12399,10 @@ static void send_layout_response(bool write_layout, const char *body, size_t bod
         if (!sb_append_n(&data, body, body_length)) goto done;
         write_uint64_le((unsigned char *)data.data + 8, revision + 1);
         error = "Could not save layout storage.\n";
-        if (snprintf(temp_path, sizeof(temp_path), "%s.tmp.XXXXXX", path) >= (int)sizeof(temp_path)) goto done;
-        int fd = mkstemp(temp_path);
-        if (fd < 0) goto done;
-        bool ok = fchmod(fd, 0600) == 0 && queue_all(fd, data.data, data.length) && fsync(fd) == 0;
-        if (close(fd) != 0) ok = false;
-        if (!ok || rename(temp_path, path) != 0) goto done;
-        temp_path[0] = '\0';
-        char directory[PATH_MAX];
-        snprintf(directory, sizeof(directory), "%s", path);
-        char *slash = strrchr(directory, '/');
-        if (slash) {
-            *slash = '\0';
-            int directory_fd = open(directory[0] ? directory : "/", O_RDONLY | O_CLOEXEC);
-            if (directory_fd < 0) goto done;
-            ok = fsync(directory_fd) == 0;
-            close(directory_fd);
-            if (!ok) goto done;
-        }
+        if (!save_layout_file(path, &data)) goto done;
     }
     status = 200;
 done:
-    if (temp_path[0]) unlink(temp_path);
     if (status == 200) send_binary_response(-1, 200, &data);
     else send_text_response(-1, status, error);
     free(data.data);
@@ -14777,6 +14804,7 @@ static void run_api_reactor(int api_listener) {
     }
     size_t client_count = 0;
     g_snapshot_requested_ms = monotonic_milliseconds();
+    convert_legacy_layout_file();
     publish_endpoint_names();
     set_fd_nonblocking(api_listener, true);
     while (!g_shutdown_requested && !outer_service_manager_exit_requested(g_outer_service_manager)) {

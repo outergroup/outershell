@@ -255,7 +255,7 @@ The Windows host only supplies distribution discovery and transport to the
 Linux sockets; it does not supply a separate WSL app catalog. Linger makes the
 user manager available when WSL starts without an interactive Linux login.
 Refresh the Windows homepage after installation. `OuterShell.exe --wsl-list`
-prints a diagnostic snapshot.
+prints each discovered environment's ID, name, runtime, state, and app count.
 
 The adapter exposes Unix-socket apps registered with the distribution's default
 user, including system-scoped apps. System-scoped endpoints launch the trusted
@@ -344,7 +344,8 @@ allowlist by the unelevated Outer Shell when it lists them, and they have no
 activation mapping, because Outer Loop activates only non-elevated tasks.
 Start them from the Administrator card.
 
-`GET /api/admin-commands` reports `localSetup`. POST accepts a bounded form only
+`GET /api/admin-commands` returns one byte of flags; bit 0 is set when setup is
+allowed from this client. POST accepts a bounded form only
 when Windows reports that the named-pipe client belongs to the same nonzero
 desktop session as Outer Shell. Windows OpenSSH clients are in session zero and
 receive HTTP 403, even if their SSH token is elevated. `/api/create` continues to

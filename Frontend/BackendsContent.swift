@@ -870,8 +870,12 @@ private struct ContainerAppLogResponse: Decodable {
     let error: String?
 }
 
-private struct OuterShellHostConfiguration: Decodable {
-    let hostPlatform: String?
+private struct OuterShellHostConfiguration {
+    let isWindowsHost: Bool
+
+    init(data: Data?) {
+        isWindowsHost = (data?.first ?? 0) & 1 != 0
+    }
 }
 
 private struct LocalWorkspaceHostResponse: Decodable {
@@ -1416,41 +1420,6 @@ private struct PendingFilePicker {
     var entries: [FilePickerEntryRecord]
     var isLoading: Bool
     var error: String
-}
-
-private struct OverviewLayout: Codable {
-    var version = 1
-    var pins: [String: [String]] = [:]
-    var order: [String: [String]] = [:]
-    var groups: [String] = []
-    var names: [String: String] = [:]
-
-    init() {}
-
-    init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        version = try values.decodeIfPresent(Int.self, forKey: .version) ?? 1
-        pins = try values.decodeIfPresent([String: [String]].self, forKey: .pins) ?? [:]
-        order = try values.decodeIfPresent([String: [String]].self, forKey: .order) ?? [:]
-        groups = try values.decodeIfPresent([String].self, forKey: .groups) ?? []
-        names = try values.decodeIfPresent([String: String].self, forKey: .names) ?? [:]
-    }
-
-    static func decode(_ data: Data) throws -> (OverviewLayout, UInt64) {
-        guard data.count >= 18, data.prefix(8) == Data("OSLAY001".utf8) else { throw URLError(.cannotParseResponse) }
-        let revision = data[8..<16].enumerated().reduce(UInt64(0)) { $0 | UInt64($1.element) << ($1.offset * 8) }
-        let layout = try JSONDecoder().decode(OverviewLayout.self, from: data.dropFirst(16))
-        guard layout.version == 1 else { throw URLError(.cannotParseResponse) }
-        return (layout, revision)
-    }
-
-    func encode(revision: UInt64) throws -> Data {
-        var data = Data("OSLAY001".utf8)
-        var littleEndianRevision = revision.littleEndian
-        withUnsafeBytes(of: &littleEndianRevision) { data.append(contentsOf: $0) }
-        data.append(try JSONEncoder().encode(self))
-        return data
-    }
 }
 
 private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLineTextInputControllerDelegate, ScrollbarControllerDelegate {
@@ -2049,10 +2018,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
         switch message {
         case .initializeContent(let arguments):
-            if let data = arguments.data,
-               let configuration = try? JSONDecoder().decode(OuterShellHostConfiguration.self, from: data) {
-                isWindowsHost = configuration.hostPlatform == "windows"
-            }
+            isWindowsHost = OuterShellHostConfiguration(data: arguments.data).isWindowsHost
             let initialURL = arguments.url ?? ""
             outerframeHost.configure(url: initialURL,
                                      bundleUrl: arguments.bundleUrl ?? "",
@@ -3941,18 +3907,13 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     }
 
     private func overviewKey(for item: AppLauncherItem) -> String {
-        func json(_ values: [Any]) -> String {
-            guard let data = try? JSONSerialization.data(withJSONObject: values, options: [.fragmentsAllowed, .withoutEscapingSlashes]),
-                  let value = String(data: data, encoding: .utf8) else { return "" }
-            return value
-        }
         if let context = item.containerContext {
             let app = context.app
-            return json(["container", context.container.id.uuidString.lowercased(), app.serviceID,
-                         json([app.frontendID, app.socketPath, app.url, 0])])
+            return OverviewLayout.key(["container", context.container.id.uuidString.lowercased(), app.serviceID,
+                                       app.frontendID, app.socketPath, app.url])
         }
-        return json(["host", item.backend.serviceScope, item.backend.serviceID,
-                     item.frontend.id.isEmpty ? (frontendNavigationURL(item.frontend)?.absoluteString ?? item.frontend.url) : item.frontend.id])
+        return OverviewLayout.key(["host", item.backend.serviceScope, item.backend.serviceID,
+                                   item.frontend.id.isEmpty ? (frontendNavigationURL(item.frontend)?.absoluteString ?? item.frontend.url) : item.frontend.id])
     }
 
     private func overviewOrderedItems(_ items: [AppLauncherItem], group: String, pinned: Bool) -> [AppLauncherItem] {
@@ -4021,12 +3982,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-        do { request.httpBody = try layout.encode(revision: overviewLayoutRevision) }
-        catch {
-            backendError = "Could not save the layout: \(error.localizedDescription)"
-            updateLayout()
-            return
-        }
+        request.httpBody = layout.encode(revision: overviewLayoutRevision)
         let previous = overviewLayout
         overviewLayout = layout
         overviewLayoutSaving = true

@@ -23,19 +23,17 @@ static bool storage_owned_reference(const char *reference) {
            strspn(reference + length, "0123456789") == strlen(reference + length);
 }
 
-static bool storage_next_object(const unsigned char **cursor, const unsigned char *end, StringBuilder *object) {
-    layout_json_space(cursor, end);
-    if (*cursor < end && (**cursor == '[' || **cursor == ',')) { (*cursor)++; layout_json_space(cursor, end); }
-    if (*cursor == end || **cursor == ']') return false;
-    const unsigned char *start = *cursor;
-    if (**cursor != '{' || !layout_json_value(cursor, end, 0)) return false;
-    bytes(object, start, (size_t)(*cursor - start));
-    return true;
+static OrwvValue *storage_next_object(const unsigned char **cursor, const unsigned char *end) {
+    json_space(cursor, end);
+    if (*cursor < end && (**cursor == '[' || **cursor == ',')) { (*cursor)++; json_space(cursor, end); }
+    if (*cursor == end || **cursor != '{') return NULL;
+    bool absent = false;
+    return container_runtime_value(cursor, end, 0, &absent);
 }
 
 static bool storage_json_finished(const unsigned char *cursor, const unsigned char *end) {
-    layout_json_space(&cursor, end);
-    if (cursor < end && *cursor == ']') { cursor++; layout_json_space(&cursor, end); }
+    json_space(&cursor, end);
+    if (cursor < end && *cursor == ']') { cursor++; json_space(&cursor, end); }
     return cursor == end;
 }
 
@@ -83,12 +81,12 @@ static bool storage_inventory(Wsl *w, ContainerRuntime runtime, const char *excl
     bool ok = capture_runtime(w, list, &listing, runtime) && storage_saved_definitions(&definitions, excluding);
     const unsigned char *p = (const unsigned char *)(listing.data ? listing.data : ""), *end = p + listing.length;
     while (ok) {
-        StringBuilder object = {0};
-        if (!storage_next_object(&p, end, &object)) { ok = storage_json_finished(p, end); break; }
-        char *repository = container_string(object.data, object.length, "Repository");
-        char *tag = container_string(object.data, object.length, "Tag");
-        char *digest = container_string(object.data, object.length, "ID");
-        if (!digest) digest = container_string(object.data, object.length, "Id");
+        OrwvValue *object = storage_next_object(&p, end);
+        if (!object) { ok = storage_json_finished(p, end); break; }
+        char *repository = container_string(object, "Repository");
+        char *tag = container_string(object, "Tag");
+        char *digest = container_string(object, "ID");
+        if (!digest) digest = container_string(object, "Id");
         ok = repository && tag && digest && *digest;
         if (ok && strcmp(repository, "<none>") && strcmp(tag, "<none>")) {
             StringBuilder reference = {0}; append(&reference, repository); append(&reference, ":"); append(&reference, tag);
@@ -98,30 +96,30 @@ static bool storage_inventory(Wsl *w, ContainerRuntime runtime, const char *excl
                 (definitions.data && (strstr(definitions.data, image->reference) || strstr(definitions.data, image->digest) || strchr(definitions.data, '$') || strstr(definitions.data, "@sha256:")));
             image->next = *images; *images = image;
         }
-        free(repository); free(tag); free(digest); free(object.data);
+        free(repository); free(tag); free(digest); orwv_free(object);
     }
     const char *list_containers[] = {runtime == RUNTIME_DOCKER ? "ps" : "list", "--all", "--no-trunc", "--format", runtime == RUNTIME_DOCKER ? "{{json .}}" : "json", NULL};
     ok = ok && capture_runtime(w, list_containers, &containers, runtime);
     p = (const unsigned char *)(containers.data ? containers.data : ""); end = p + containers.length;
     while (ok) {
-        StringBuilder object = {0}, inspection = {0};
-        if (!storage_next_object(&p, end, &object)) { ok = storage_json_finished(p, end); break; }
-        char *id = container_string(object.data, object.length, "ID");
+        StringBuilder inspection = {0};
+        OrwvValue *object = storage_next_object(&p, end);
+        if (!object) { ok = storage_json_finished(p, end); break; }
+        char *id = container_string(object, "ID");
         const char *inspect[] = {"inspect", id, NULL};
         ok = id && *id && capture_runtime(w, inspect, &inspection, runtime);
         if (ok) {
             const unsigned char *q = (const unsigned char *)(inspection.data ? inspection.data : ""), *limit = q + inspection.length;
-            StringBuilder config = {0};
-            ok = storage_next_object(&q, limit, &config);
-            char *image = ok ? container_string(config.data, config.length, "Image") : NULL;
+            OrwvValue *config = storage_next_object(&q, limit);
+            char *image = container_string(config, "Image");
             ok = image && *image;
             for (StorageImage *item = *images; ok && item; item = item->next) {
                 if (!strcmp(item->digest, image) || !strcmp(item->reference, image) ||
                     (!strncmp(image, "sha256:", 7) && !strcmp(item->digest, image + 7))) item->protected = true;
             }
-            free(image); free(config.data);
+            free(image); orwv_free(config);
         }
-        free(id); free(object.data); free(inspection.data);
+        free(id); orwv_free(object); free(inspection.data);
     }
     for (StorageImage *item = *images; item; item = item->next)
         for (StorageImage *other = *images; other; other = other->next)
@@ -151,36 +149,27 @@ static bool storage_remove_container_image(Distribution *d) {
     free(output.data); return ok;
 }
 
-static bool storage_request(Wsl *w, HttpRequest *request, const char *operation, StringBuilder *extra) {
-    char *provider = request_string(request, "runtimeProviderID");
+static bool storage_request(Wsl *w, const OrwvValue *request, const char *operation, OrwvValue *result) {
+    char *provider = container_string(request, "runtimeProviderID");
     ContainerRuntime runtime = provider && !strcmp(provider, "docker") ? RUNTIME_DOCKER : RUNTIME_WSLC;
     bool ok = provider && (!strcmp(provider, "docker") || !strcmp(provider, "wsl.container"));
     free(provider);
     StorageImage *images = NULL;
     if (!ok || !storage_inventory(w, runtime, NULL, &images)) return false;
-    StringBuilder deleted = {0}, failures = {0};
+    OrwvValue *deleted = orwv_array(), *failures = orwv_array();
     if (!strcmp(operation, "cleanContainerBuildCache")) {
         const char *prune[] = {"builder", "prune", "--force", "--filter", "until=168h", "--keep-storage", "10GB", NULL};
         StringBuilder output = {0};
         ok = runtime == RUNTIME_DOCKER && capture_runtime(w, prune, &output, runtime);
         free(output.data);
     } else if (!strcmp(operation, "cleanContainerStorage")) {
-        char *selected = container_json_field(request->body.data, "images");
+        const OrwvValue *selected = orwv_dictionary_get(request, "images");
         ContainerArguments references = {0};
-        const unsigned char *p = (const unsigned char *)(selected ? selected : ""), *end = p + strlen((const char *)p);
-        layout_json_space(&p, end); ok = p < end && *p++ == '[';
-        while (ok) {
-            layout_json_space(&p, end);
-            if (p == end) { ok = false; break; }
-            if (*p == ']') { p++; layout_json_space(&p, end); ok = p == end; break; }
-            const unsigned char *start = p;
-            if (*p != '"' || !layout_json_value(&p, end, 0)) { ok = false; break; }
-            StringBuilder wrapped = {0}; append(&wrapped, "{\"v\":"); bytes(&wrapped, start, (size_t)(p - start)); append(&wrapped, "}");
-            char *reference = container_string(wrapped.data, wrapped.length, "v"); free(wrapped.data);
+        ok = selected && selected->type == ORWV_ARRAY;
+        for (size_t i = 0; ok && i < orwv_count(selected); i++) {
+            char *reference = orwv_copy_string(orwv_array_at(selected, i));
             ok = reference && storage_candidate(images, reference) && container_argument(&references, reference);
             free(reference);
-            layout_json_space(&p, end);
-            if (p < end && *p == ',') p++;
         }
         for (size_t i = 0; ok && i < references.count; i++) {
             const char *reference = references.values[i];
@@ -192,28 +181,31 @@ static bool storage_request(Wsl *w, HttpRequest *request, const char *operation,
             const char *remove[] = {"image", runtime == RUNTIME_DOCKER ? "rm" : "delete", reference, NULL};
             StringBuilder output = {0};
             removed = removed && capture_runtime(w, remove, &output, runtime);
-            StringBuilder *destination = removed ? &deleted : &failures;
-            if (destination->length) append(destination, ",");
-            if (removed) json_string(destination, reference);
+            if (removed) orwv_array_append(deleted, container_text_n(reference, strlen(reference)));
             else {
                 StringBuilder message = {0}; append(&message, reference); append(&message, ": image is now in use or deletion failed. Refresh storage and retry.");
-                json_string(destination, message.data); free(message.data);
+                orwv_array_append(failures, container_text_n(message.data, message.length)); free(message.data);
             }
             free(output.data);
         }
-        free(selected); container_arguments_free(&references);
+        container_arguments_free(&references);
     }
     storage_images_free(images); images = NULL;
     ok = ok && storage_inventory(w, runtime, NULL, &images);
     if (ok) {
-        append(extra, "\"storage\":{\"images\":["); size_t count = 0;
+        OrwvValue *storage = orwv_dictionary(), *candidates = orwv_array();
         for (StorageImage *image = images; image; image = image->next) if (storage_candidate(images, image->reference)) {
-            if (count++) append(extra, ",");
-            append(extra, "{"); field(extra, "reference", image->reference); append(extra, "}");
+            OrwvValue *candidate = orwv_dictionary();
+            container_set_text(candidate, "reference", image->reference);
+            orwv_array_append(candidates, candidate);
         }
-        append(extra, "],\"deleted\":["); if (deleted.data) append(extra, deleted.data);
-        append(extra, "],\"failures\":["); if (failures.data) append(extra, failures.data);
-        append(extra, "],\"supportsBuildCacheCleanup\":"); append(extra, runtime == RUNTIME_DOCKER ? "true}" : "false}");
+        container_set(storage, "images", candidates);
+        container_set(storage, "deleted", deleted);
+        container_set(storage, "failures", failures);
+        container_set_flag(storage, "supportsBuildCacheCleanup", runtime == RUNTIME_DOCKER);
+        container_set(result, "storage", storage);
+    } else {
+        orwv_free(deleted); orwv_free(failures);
     }
-    storage_images_free(images); free(deleted.data); free(failures.data); return ok;
+    storage_images_free(images); return ok;
 }

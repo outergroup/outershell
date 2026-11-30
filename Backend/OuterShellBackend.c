@@ -490,14 +490,12 @@ static void send_outer_descriptor(int fd,
                                   const char *request,
                                   size_t header_length,
                                   bool send_body) {
-    const char *plugin_json = "{\"backendsAPIPath\":\"/api/backends\",\"logsAPIPath\":\"/api/logs\",\"controlAPIPath\":\"/api/control\",\"createAPIPath\":\"/api/create\",\"filePickerAPIPath\":\"/api/file-picker\"}";
     char bundle_path[PATH_MAX];
     bundle_url_path(bundle_path, sizeof(bundle_path));
     size_t path_len = strlen(bundle_path);
-    size_t plugin_len = strlen(plugin_json);
     size_t header_len = 40;
     size_t data_offset = header_len + path_len;
-    size_t total_len = data_offset + plugin_len;
+    size_t total_len = data_offset;
     unsigned char *payload = malloc(total_len);
     if (!payload) {
         send_text_response(fd, 500, "out of memory\n");
@@ -512,9 +510,8 @@ static void send_outer_descriptor(int fd,
     write_uint64_le(payload + 8, (uint64_t)header_len);
     write_uint64_le(payload + 16, (uint64_t)path_len);
     write_uint64_le(payload + 24, (uint64_t)data_offset);
-    write_uint64_le(payload + 32, (uint64_t)plugin_len);
+    write_uint64_le(payload + 32, 0);
     memcpy(payload + header_len, bundle_path, path_len);
-    memcpy(payload + data_offset, plugin_json, plugin_len);
 
     // The descriptor is generated in memory; a backend restart is a conservative
     // Last-Modified boundary, while its ETag tracks the exact payload.

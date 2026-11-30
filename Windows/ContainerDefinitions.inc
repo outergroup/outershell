@@ -108,13 +108,6 @@ static char *container_file(const char *id, const char *name) {
 }
 
 static bool container_write(const char *id, const char *name, const void *data, size_t size) {
-    if (!strncmp(name, "configuration", 13)) {
-        StringBuilder encoded = {0};
-        bool ok = container_value_encode((const char *)data, &encoded) &&
-                  container_resource_set(id, name, encoded.data, encoded.length);
-        free(encoded.data);
-        return ok;
-    }
     char *path = container_file(id, name);
     bool ok = path && win_atomic_write(path, data, size);
     free(path);
@@ -123,14 +116,6 @@ static bool container_write(const char *id, const char *name, const void *data, 
 
 static char *container_read(const char *id, const char *name, const char *fallback) {
     StringBuilder data = {0};
-    if (!strncmp(name, "configuration", 13)) {
-        StringBuilder decoded = {0};
-        bool valid = container_resource_get(id, name, &data) && container_value_decode(&data, &decoded);
-        free(data.data);
-        if (valid) return decoded.data;
-        free(decoded.data);
-        return win_strdup(fallback);
-    }
     char *path = container_file(id, name);
     bool ok = path && (!strcmp(name, "Dockerfile") ? win_read_regular_file(path, WSL_LIMIT, &data)
                                                    : win_read_file(path, WSL_LIMIT, &data));
@@ -140,25 +125,32 @@ static char *container_read(const char *id, const char *name, const char *fallba
     return win_strdup(fallback);
 }
 
-static char *container_json_field(const char *json, const char *key) {
-    const unsigned char *p = (const unsigned char *)json, *end = p + strlen(json);
-    layout_json_space(&p, end);
-    if (p == end || *p++ != '{') return NULL;
-    while (p < end) {
-        layout_json_space(&p, end);
-        const unsigned char *start = p;
-        if (!layout_json_string(&p, end)) return NULL;
-        bool match = (size_t)(p - start) == strlen(key) + 2 && !memcmp(start + 1, key, strlen(key));
-        layout_json_space(&p, end);
-        if (p == end || *p++ != ':') return NULL;
-        layout_json_space(&p, end);
-        start = p;
-        if (!layout_json_value(&p, end, 0)) return NULL;
-        if (match) { StringBuilder result = {0}; bytes(&result, start, (size_t)(p - start)); return result.data; }
-        layout_json_space(&p, end);
-        if (p == end || *p++ != ',') return NULL;
-    }
-    return NULL;
+static OrwvValue *container_empty_configuration(void) {
+    OrwvValue *value = orwv_dictionary();
+    container_set(value, "mounts", orwv_array());
+    container_set(value, "environment", orwv_array());
+    container_set(value, "publishedPorts", orwv_array());
+    return value;
+}
+
+static bool container_write_configuration(const char *id, const char *name, const OrwvValue *configuration) {
+    StringBuilder encoded = {0};
+    bool ok = container_value_encode(configuration, &encoded) && encoded.length <= WSL_LIMIT &&
+              container_resource_set(id, name, encoded.data, encoded.length);
+    free(encoded.data);
+    return ok;
+}
+
+static OrwvValue *container_read_configuration(const char *id, const char *name) {
+    StringBuilder data = {0};
+    OrwvValue *value = container_resource_get(id, name, &data) ? container_dictionary_decode(&data) : NULL;
+    free(data.data);
+    return value;
+}
+
+static OrwvValue *container_current_configuration(const char *id) {
+    OrwvValue *value = container_read_configuration(id, "configuration");
+    return value ? value : container_empty_configuration();
 }
 
 typedef struct { char **values; size_t count; } ContainerArguments;
@@ -176,40 +168,33 @@ static void container_arguments_free(ContainerArguments *args) {
     free(args->values);
 }
 
-static bool container_configuration_array(const char *array, const char *kind, ContainerArguments *args) {
-    const unsigned char *p = (const unsigned char *)array, *end = p + strlen(array);
-    layout_json_space(&p, end);
-    if (p == end || *p++ != '[') return false;
-    size_t count = 0;
-    while (p < end) {
-        layout_json_space(&p, end);
-        if (*p == ']') { p++; layout_json_space(&p, end); return p == end; }
-        const unsigned char *start = p;
-        if (++count > 128 || !layout_json_value(&p, end, 0) || *start != '{') return false;
-        StringBuilder object = {0}, option = {0};
-        bytes(&object, start, (size_t)(p - start));
-        HttpRequest request = {0}; request.body = object;
+static bool container_configuration_array(const OrwvValue *array, const char *kind, ContainerArguments *args) {
+    if (!array || array->type != ORWV_ARRAY || orwv_count(array) > 128) return false;
+    for (size_t i = 0; i < orwv_count(array); i++) {
+        const OrwvValue *item = orwv_array_at(array, i);
+        if (item->type != ORWV_DICTIONARY) return false;
+        StringBuilder option = {0};
         bool ok = false;
         if (!strcmp(kind, "mounts")) {
-            char *host = request_string(&request, "hostPath"), *guest = request_string(&request, "guestPath");
-            char *id = request_string(&request, "id"), *name = request_string(&request, "name");
-            char *read_only = container_json_field(object.data, "isReadOnly");
+            char *host = container_string(item, "hostPath"), *guest = container_string(item, "guestPath");
+            char *id = container_string(item, "id"), *name = container_string(item, "name");
+            bool read_only = false;
             wchar_t *wide = host ? win_wide(host) : NULL;
             DWORD attr = wide ? GetFileAttributesW(wide) : INVALID_FILE_ATTRIBUTES;
             ok = container_uuid(id) && name && host && strlen(host) > 3 && isalpha((unsigned char)host[0]) &&
                  host[1] == ':' && (host[2] == '\\' || host[2] == '/') && !strpbrk(host, ",\r\n\"") &&
                  guest && guest[0] == '/' && guest[1] && !strpbrk(guest, ",\r\n\"") &&
                  attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) &&
-                 read_only && (!strcmp(read_only, "true") || !strcmp(read_only, "false"));
+                 orwv_get_bool(orwv_dictionary_get(item, "isReadOnly"), &read_only);
             if (ok) {
                 append(&option, "type=bind,source="); append(&option, host);
                 append(&option, ",target="); append(&option, guest);
-                if (!strcmp(read_only, "true")) append(&option, ",readonly");
+                if (read_only) append(&option, ",readonly");
                 ok = container_argument(args, "--mount") && container_argument(args, option.data);
             }
-            free(host); free(guest); free(id); free(name); free(wide); free(read_only);
+            free(host); free(guest); free(id); free(name); free(wide);
         } else if (!strcmp(kind, "environment")) {
-            char *name = request_string(&request, "name"), *value = request_string(&request, "value");
+            char *name = container_string(item, "name"), *value = container_string(item, "value");
             ok = name && *name && !strpbrk(name, "=\r\n") && value;
             if (ok) {
                 append(&option, name); append(&option, "="); append(&option, value);
@@ -217,33 +202,23 @@ static bool container_configuration_array(const char *array, const char *kind, C
             }
             free(name); free(value);
         } else {
-            unsigned host = container_number(&request, "hostPort", 0), guest = container_number(&request, "containerPort", 0);
+            unsigned host = container_number(item, "hostPort", 0), guest = container_number(item, "containerPort", 0);
             ok = host && host <= 65535 && guest && guest <= 65535;
             if (ok) {
                 char port[64]; snprintf(port, sizeof(port), "127.0.0.1:%u:%u", host, guest);
                 ok = container_argument(args, "--publish") && container_argument(args, port);
             }
         }
-        free(object.data); free(option.data);
+        free(option.data);
         if (!ok) return false;
-        layout_json_space(&p, end);
-        if (p == end) return false;
-        if (*p == ']') continue;
-        if (*p++ != ',') return false;
-        layout_json_space(&p, end);
-        if (p == end || *p == ']') return false;
     }
-    return false;
+    return true;
 }
 
-static bool container_configuration(const char *json, ContainerArguments *args) {
+static bool container_configuration(const OrwvValue *configuration, ContainerArguments *args) {
     const char *keys[] = {"mounts", "environment", "publishedPorts"};
-    for (size_t i = 0; i < 3; i++) {
-        char *array = container_json_field(json, keys[i]);
-        bool ok = array && container_configuration_array(array, keys[i], args);
-        free(array);
-        if (!ok) return false;
-    }
+    for (size_t i = 0; i < 3; i++)
+        if (!container_configuration_array(orwv_dictionary_get(configuration, keys[i]), keys[i], args)) return false;
     return true;
 }
 
@@ -316,14 +291,11 @@ static bool container_volume_prepare(Wsl *w, ContainerRuntime runtime, const cha
     free(name); free(directory); free(archives); free(filename.data); free(archive); free(output.data); return ok;
 }
 
-static bool container_volumes_remove(Wsl *w, ContainerRuntime runtime, const char *id, const char *config) {
-    char *items = container_json_field(config, "persistentData");
-    const unsigned char *p = (const unsigned char *)(items ? items : "[]") + 1, *end = p + strlen((const char *)p);
+static bool container_volumes_remove(Wsl *w, ContainerRuntime runtime, const char *id, const OrwvValue *config) {
+    const OrwvValue *items = orwv_dictionary_get(config, "persistentData");
     bool ok = true;
-    while (ok && p < end) {
-        layout_json_space(&p, end); if (*p == ']') break;
-        const unsigned char *start = p; ok = layout_json_value(&p, end, 0);
-        char *item = ok ? container_string((const char *)start, (size_t)(p - start), "id") : NULL;
+    for (size_t i = 0; ok && i < orwv_count(items); i++) {
+        char *item = container_string(orwv_array_at(items, i), "id");
         char *name = container_volume_name(id, item);
         StringBuilder output = {0};
         const char *inspect[] = {"volume", "inspect", name, NULL};
@@ -334,24 +306,18 @@ static bool container_volumes_remove(Wsl *w, ContainerRuntime runtime, const cha
             ok = capture_runtime(w, remove, &output, runtime);
         }
         free(item); free(name); free(output.data);
-        layout_json_space(&p, end); if (p < end && *p == ',') p++;
     }
-    free(items); return ok;
+    return ok;
 }
 
 static bool container_persistent_arguments(Wsl *w, ContainerRuntime runtime, const char *id,
-                                            const char *config, ContainerArguments *args) {
-    char *array = container_json_field(config, "persistentData");
-    if (!array) return true;
-    bool ok = array[0] == '[';
-    const unsigned char *p = (const unsigned char *)array + 1, *end = (const unsigned char *)array + strlen(array);
-    size_t count = 0;
-    while (ok && p < end) {
-        layout_json_space(&p, end); if (*p == ']') break;
-        const unsigned char *start = p; ok = ++count <= 128 && layout_json_value(&p, end, 0);
-        if (!ok) break;
-        char *item = container_string((const char *)start, (size_t)(p - start), "id");
-        char *guest = container_string((const char *)start, (size_t)(p - start), "guestPath");
+                                            const OrwvValue *config, ContainerArguments *args) {
+    const OrwvValue *items = orwv_dictionary_get(config, "persistentData");
+    if (!items) return true;
+    bool ok = items->type == ORWV_ARRAY && orwv_count(items) <= 128;
+    for (size_t i = 0; ok && i < orwv_count(items); i++) {
+        char *item = container_string(orwv_array_at(items, i), "id");
+        char *guest = container_string(orwv_array_at(items, i), "guestPath");
         if (item) CharLowerBuffA(item, (DWORD)strlen(item));
         ok = container_uuid(item) && guest && guest[0] == '/' && guest[1] && !strpbrk(guest, ",\r\n\"");
         StringBuilder mount = {0};
@@ -364,86 +330,59 @@ static bool container_persistent_arguments(Wsl *w, ContainerRuntime runtime, con
             free(source);
         }
         free(item); free(guest); free(mount.data);
-        layout_json_space(&p, end); if (p < end && *p == ',') p++;
     }
-    free(array); return ok;
+    return ok;
 }
 
-static const char *container_empty_configuration = "{\"mounts\":[],\"environment\":[],\"publishedPorts\":[]}";
-
-static bool container_has_guest_path(const char *array, const char *guest) {
-    if (!array || array[0] != '[') return false;
-    const unsigned char *p = (const unsigned char *)array + 1, *end = p + strlen(array) - 1;
-    while (p < end) {
-        layout_json_space(&p, end); if (p == end || *p == ']') break;
-        const unsigned char *start = p;
-        if (!layout_json_value(&p, end, 0)) return false;
-        char *path = container_string((const char *)start, (size_t)(p - start), "guestPath");
-        bool match = path && !strcmp(path, guest); free(path);
-        if (match) return true;
-        layout_json_space(&p, end); if (p < end && *p == ',') p++;
+static const OrwvValue *container_item_with_guest_path(const OrwvValue *array, const char *guest) {
+    for (size_t i = 0; array && array->type == ORWV_ARRAY && i < orwv_count(array); i++) {
+        char *path = container_string(orwv_array_at(array, i), "guestPath");
+        bool match = path && !strcmp(path, guest);
+        free(path);
+        if (match) return orwv_array_at(array, i);
     }
-    return false;
+    return NULL;
 }
 
 static bool container_image_volumes(Wsl *w, ContainerRuntime runtime, const char *id, const char *image) {
     const char *inspect[] = {"image", "inspect", image, NULL};
-    StringBuilder output = {0}, items = {0}, updated = {0};
+    StringBuilder output = {0};
     bool ok = capture_runtime(w, inspect, &output, runtime);
-    char *object = output.data ? strchr(output.data, '{') : NULL;
-    char *image_config = object ? container_json_field(object, "Config") : NULL;
-    char *volumes = image_config ? container_json_field(image_config, "Volumes") : NULL;
-    char *config = container_read(id, "configuration", container_empty_configuration);
-    char *previous = container_json_field(config, "persistentData");
-    char *mounts = container_json_field(config, "mounts");
-    append(&items, "[");
-    ok = ok && image_config != NULL;
-    if (ok && volumes && volumes[0] == '{') {
-        const unsigned char *p = (const unsigned char *)volumes + 1, *end = p + strlen(volumes) - 1;
-        while (ok && p < end) {
-            layout_json_space(&p, end); if (p == end || *p == '}') break;
-            const unsigned char *start = p;
-            ok = layout_json_string(&p, end);
-            if (!ok) break;
-            StringBuilder wrapper = {0}; append(&wrapper, "{\"path\":"); bytes(&wrapper, start, (size_t)(p - start)); append(&wrapper, "}");
-            char *guest = container_string(wrapper.data, wrapper.length, "path"); free(wrapper.data);
-            ok = guest && guest[0] == '/' && guest[1] && !strpbrk(guest, ",\r\n\"");
-            if (ok && !container_has_guest_path(mounts, guest)) {
-                char item_id[37];
-                ok = container_identity(runtime, guest, item_id);
-                if (ok && previous) {
-                    const unsigned char *q = (const unsigned char *)previous + 1, *limit = q + strlen(previous) - 1;
-                    while (q < limit) {
-                        layout_json_space(&q, limit); if (q == limit || *q == ']') break;
-                        const unsigned char *entry = q;
-                        if (!layout_json_value(&q, limit, 0)) { ok = false; break; }
-                        char *path = container_string((const char *)entry, (size_t)(q - entry), "guestPath");
-                        char *old_id = container_string((const char *)entry, (size_t)(q - entry), "id");
-                        if (path && !strcmp(path, guest) && container_uuid(old_id)) strcpy_s(item_id, sizeof(item_id), old_id);
-                        free(path); free(old_id);
-                        layout_json_space(&q, limit); if (q < limit && *q == ',') q++;
-                    }
-                }
-                if (ok) {
-                    if (items.length > 1) append(&items, ",");
-                    append(&items, "{"); field(&items, "id", item_id); append(&items, ","); field(&items, "guestPath", guest); append(&items, "}");
-                }
+    char *text = output.data ? strchr(output.data, '{') : NULL;
+    OrwvValue *object = text ? container_runtime_object(text, strlen(text)) : NULL;
+    const OrwvValue *volumes = orwv_dictionary_get(orwv_dictionary_get(object, "Config"), "Volumes");
+    OrwvValue *config = container_current_configuration(id);
+    const OrwvValue *previous = orwv_dictionary_get(config, "persistentData");
+    const OrwvValue *mounts = orwv_dictionary_get(config, "mounts");
+    OrwvValue *items = orwv_array(), *updated = orwv_dictionary();
+    ok = ok && orwv_dictionary_get(object, "Config") != NULL;
+    for (size_t i = 0; ok && volumes && volumes->type == ORWV_DICTIONARY && i < orwv_count(volumes); i++) {
+        const OrwvEntry *volume = &volumes->as.collection.entries[i];
+        StringBuilder guest = {0};
+        bytes(&guest, volume->key, volume->key_length);
+        ok = guest.length > 1 && guest.data[0] == '/' && !strpbrk(guest.data, ",\r\n\"");
+        if (ok && !container_item_with_guest_path(mounts, guest.data)) {
+            char item_id[37];
+            ok = container_identity(runtime, guest.data, item_id);
+            char *old_id = container_string(container_item_with_guest_path(previous, guest.data), "id");
+            if (container_uuid(old_id)) strcpy_s(item_id, sizeof(item_id), old_id);
+            free(old_id);
+            if (ok) {
+                OrwvValue *item = orwv_dictionary();
+                container_set_text(item, "id", item_id);
+                container_set_text(item, "guestPath", guest.data);
+                orwv_array_append(items, item);
             }
-            free(guest);
-            layout_json_space(&p, end);
-            ok = ok && p < end && *p++ == ':' && layout_json_value(&p, end, 0);
-            layout_json_space(&p, end); if (p < end && *p == ',') p++;
         }
+        free(guest.data);
     }
-    append(&items, "]"); append(&updated, "{");
-    const char *fields[] = {"mounts", "environment", "publishedPorts"};
-    for (size_t i = 0; i < sizeof(fields) / sizeof(*fields); i++) {
-        char *value = container_json_field(config, fields[i]);
-        if (i) append(&updated, ","); json_string(&updated, fields[i]); append(&updated, ":"); append(&updated, value ? value : "[]"); free(value);
-    }
-    append(&updated, ",\"persistentData\":"); append(&updated, items.data); append(&updated, "}");
-    ok = ok && container_write(id, "configuration", updated.data, updated.length);
-    free(output.data); free(items.data); free(updated.data); free(image_config); free(volumes); free(config); free(previous); free(mounts);
+    const char *keys[] = {"mounts", "environment", "publishedPorts"};
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++)
+        container_set(updated, keys[i], container_copy_array(config, keys[i]));
+    container_set(updated, "persistentData", items);
+    ok = ok && container_write_configuration(id, "configuration", updated);
+    free(output.data);
+    orwv_free(object); orwv_free(config); orwv_free(updated);
     return ok;
 }
 
@@ -464,36 +403,34 @@ static char *container_default_dockerfile(const char *image) {
 static bool container_definition_create(const char *id, const char *image) {
     StringBuilder dockerfile = {0}; dockerfile.data = container_default_dockerfile(image);
     dockerfile.length = dockerfile.data ? strlen(dockerfile.data) : 0;
+    OrwvValue *configuration = container_empty_configuration();
     bool ok = container_write(id, "Dockerfile", dockerfile.data, dockerfile.length) &&
               container_write(id, "Dockerfile.realized", dockerfile.data, dockerfile.length) &&
-              container_write(id, "configuration", container_empty_configuration, strlen(container_empty_configuration)) &&
-              container_write(id, "configuration.realized", container_empty_configuration, strlen(container_empty_configuration));
+              container_write_configuration(id, "configuration", configuration) &&
+              container_write_configuration(id, "configuration.realized", configuration);
+    orwv_free(configuration);
     free(dockerfile.data);
     return ok;
 }
 
-static bool container_definition_update(Distribution *d, HttpRequest *request, bool configuration) {
+static bool container_definition_update(Distribution *d, const OrwvValue *request, bool configuration) {
     if (!d->managed) return false;
     if (!configuration) {
-        char *contents = request_string(request, "dockerfile");
+        char *contents = container_string(request, "dockerfile");
         bool ok = contents && *contents && container_write(d->id, "Dockerfile", contents, strlen(contents));
         free(contents); return ok;
     }
-    StringBuilder value = {0}; append(&value, "{");
+    OrwvValue *value = orwv_dictionary();
     const char *keys[] = {"mounts", "environment", "publishedPorts"};
-    for (size_t i = 0; i < 3; i++) {
-        char *array = container_json_field(request->body.data, keys[i]);
-        if (i) append(&value, ",");
-        json_string(&value, keys[i]); append(&value, ":"); append(&value, array ? array : "[]"); free(array);
-    }
-    char *previous = container_read(d->id, "configuration", container_empty_configuration);
-    char *persistent = container_json_field(previous, "persistentData");
-    if (persistent) { append(&value, ",\"persistentData\":"); append(&value, persistent); }
-    free(previous); free(persistent);
-    append(&value, "}");
+    for (size_t i = 0; i < 3; i++) container_set(value, keys[i], container_copy_array(request, keys[i]));
+    OrwvValue *previous = container_current_configuration(d->id);
+    const OrwvValue *persistent = orwv_dictionary_get(previous, "persistentData");
+    if (persistent) container_set(value, "persistentData", container_copy(persistent));
     ContainerArguments args = {0};
-    bool ok = container_configuration(value.data, &args) && container_write(d->id, "configuration", value.data, value.length);
-    container_arguments_free(&args); free(value.data); return ok;
+    bool ok = container_configuration(value, &args) && container_write_configuration(d->id, "configuration", value);
+    container_arguments_free(&args);
+    orwv_free(previous); orwv_free(value);
+    return ok;
 }
 
 static char *container_base_image(const char *dockerfile) {
@@ -511,47 +448,55 @@ static char *container_base_image(const char *dockerfile) {
     free(copy); return result ? result : win_strdup("");
 }
 
-static void container_definition_snapshot(Distribution *d, StringBuilder *json) {
+static bool container_configurations_equal(const OrwvValue *left, const OrwvValue *right) {
+    StringBuilder a = {0}, b = {0};
+    bool equal = left && right && container_value_encode(left, &a) && container_value_encode(right, &b) &&
+                 a.length == b.length && !memcmp(a.data, b.data, a.length);
+    free(a.data); free(b.data);
+    return equal;
+}
+
+static void container_definition_snapshot(Distribution *d, OrwvValue *snapshot) {
     char *dockerfile = container_read(d->id, "Dockerfile", "");
     char *realized = container_read(d->id, "Dockerfile.realized", "");
-    char *config = container_read(d->id, "configuration", container_empty_configuration);
-    char *prior = container_read(d->id, "configuration.realized", "");
+    OrwvValue *config = container_current_configuration(d->id);
+    OrwvValue *prior = container_read_configuration(d->id, "configuration.realized");
     char *path = container_file(d->id, "Dockerfile"), *directory = container_build_context_directory(d->id);
-    char *mounts = container_json_field(config, "mounts"), *env = container_json_field(config, "environment"), *ports = container_json_field(config, "publishedPorts");
-    append(json, ",\"mounts\":"); append(json, mounts ? mounts : "[]");
-    append(json, ",\"persistentData\":[");
-    char *persistent = container_json_field(config, "persistentData");
-    if (persistent && persistent[0] == '[') {
-        const unsigned char *p = (const unsigned char *)persistent + 1, *end = (const unsigned char *)persistent + strlen(persistent);
-        size_t count = 0;
-        while (p < end) {
-            layout_json_space(&p, end); if (*p == ']') break;
-            const unsigned char *start = p; if (!layout_json_value(&p, end, 0)) break;
-            char *item = container_string((const char *)start, (size_t)(p - start), "id");
-            char *guest = container_string((const char *)start, (size_t)(p - start), "guestPath");
-            char *root = container_directory(d->id), *data = root ? win_join(root, "Persistent Data") : NULL;
-            char *host = data && container_uuid(item) ? win_join(data, item) : NULL;
-            if (host && !container_path_exists(host)) { free(host); host = container_volume_name(d->id, item); }
-            if (host && guest) {
-                if (count++) append(json, ","); append(json, "{"); field(json, "id", item);
-                append(json, ","); field(json, "hostPath", host); append(json, ","); field(json, "guestPath", guest); append(json, "}");
-            }
-            free(item); free(guest); free(root); free(data); free(host);
-            layout_json_space(&p, end); if (p < end && *p == ',') p++;
+    container_set(snapshot, "mounts", container_copy_array(config, "mounts"));
+    OrwvValue *persistent_data = orwv_array();
+    const OrwvValue *persistent = orwv_dictionary_get(config, "persistentData");
+    for (size_t i = 0; persistent && persistent->type == ORWV_ARRAY && i < orwv_count(persistent); i++) {
+        char *item = container_string(orwv_array_at(persistent, i), "id");
+        char *guest = container_string(orwv_array_at(persistent, i), "guestPath");
+        char *root = container_directory(d->id), *data = root ? win_join(root, "Persistent Data") : NULL;
+        char *host = data && container_uuid(item) ? win_join(data, item) : NULL;
+        if (host && !container_path_exists(host)) { free(host); host = container_volume_name(d->id, item); }
+        if (host && guest) {
+            OrwvValue *value = orwv_dictionary();
+            container_set_text(value, "id", item);
+            container_set_text(value, "hostPath", host);
+            container_set_text(value, "guestPath", guest);
+            orwv_array_append(persistent_data, value);
         }
+        free(item); free(guest); free(root); free(data); free(host);
     }
-    free(persistent);
-    append(json, "],\"definition\":{");
+    container_set(snapshot, "persistentData", persistent_data);
+    OrwvValue *definition = orwv_dictionary();
     char *base_image = container_base_image(dockerfile);
-    field(json, "baseImage", base_image); free(base_image); append(json, ","); field(json, "containerfile", dockerfile);
-    append(json, ","); field(json, "dockerfileHostPath", path ? path : "");
-    append(json, ","); field(json, "definitionDirectory", directory ? directory : "");
-    append(json, ",\"dockerfileGuestPath\":\"/var/lib/outershell/project/Dockerfile\","
-                 "\"buildEngineAvailable\":true,\"transferItems\":[],\"hasUntrackedChanges\":false,\"needsRebuild\":");
-    append(json, strcmp(dockerfile, realized) || strcmp(config, prior) ? "true" : "false");
-    append(json, ",\"environment\":"); append(json, env ? env : "[]");
-    append(json, ",\"publishedPorts\":"); append(json, ports ? ports : "[]"); append(json, "}");
-    free(dockerfile); free(realized); free(config); free(prior); free(path); free(directory); free(mounts); free(env); free(ports);
+    container_set_text(definition, "baseImage", base_image); free(base_image);
+    container_set_text(definition, "containerfile", dockerfile);
+    container_set_text(definition, "dockerfileHostPath", path ? path : "");
+    container_set_text(definition, "definitionDirectory", directory ? directory : "");
+    container_set_text(definition, "dockerfileGuestPath", "/var/lib/outershell/project/Dockerfile");
+    container_set_flag(definition, "buildEngineAvailable", true);
+    container_set(definition, "transferItems", orwv_array());
+    container_set_flag(definition, "hasUntrackedChanges", false);
+    container_set_flag(definition, "needsRebuild", strcmp(dockerfile, realized) || !container_configurations_equal(config, prior));
+    container_set(definition, "environment", container_copy_array(config, "environment"));
+    container_set(definition, "publishedPorts", container_copy_array(config, "publishedPorts"));
+    container_set(snapshot, "definition", definition);
+    free(dockerfile); free(realized); free(path); free(directory);
+    orwv_free(config); orwv_free(prior);
 }
 
 #ifndef OUTERSHELL_ARCHITECTURE
@@ -752,7 +697,7 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
         free(legacy_directory); legacy_directory = NULL;
     }
     char *dockerfile = container_read(d->id, "Dockerfile", "");
-    char *config = container_read(d->id, "configuration", container_empty_configuration);
+    OrwvValue *config = container_current_configuration(d->id);
     ContainerArguments args = {0};
     StringBuilder output = {0};
     char image[100], name[100], cpus[16], memory[16];
@@ -777,7 +722,7 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
     if (ok) {
         error = "Could not prepare persistent image volumes.";
         ok = container_image_volumes(w, d->container, d->id, image);
-        free(config); config = container_read(d->id, "configuration", container_empty_configuration);
+        orwv_free(config); config = container_current_configuration(d->id);
     }
     bool created = false, stopped = false;
     char candidate[65] = {0};
@@ -814,6 +759,10 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
         error = "The replacement container could not start. The previous container was retained.";
     }
     if (ok) {
+        ok = container_registry_upsert(d->id, "", d->container, name, 0, 0, 0, CONTAINER_SET_RUNTIME);
+        error = "The replacement container could not be registered. The previous container was retained.";
+    }
+    if (ok) {
         const char *remove[] = {d->container == RUNTIME_DOCKER ? "rm" : "remove", "--force", d->runtime_id, NULL};
         free(output.data); output = (StringBuilder){0};
         bool removed = !*d->runtime_id || capture_runtime(w, remove, &output, d->container);
@@ -822,7 +771,7 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
         free(d->runtime_id); d->runtime_id = win_strdup(candidate); d->running = true;
         LeaveCriticalSection(&w->gate);
         ok = container_write(d->id, "Dockerfile.realized", dockerfile, strlen(dockerfile)) &&
-             container_write(d->id, "configuration.realized", config, strlen(config));
+             container_write_configuration(d->id, "configuration.realized", config);
         error = "The rebuilt container is running, but its saved build state could not be updated.";
     } else {
         wchar_t *from = legacy_directory && directory ? win_wide(directory) : NULL;
@@ -842,7 +791,7 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
                 error = "The replacement failed, and the previous container could not restart. Its data was retained.";
         }
     }
-    container_arguments_free(&args); free(directory); free(legacy_directory); free(dockerfile); free(config); free(output.data);
+    container_arguments_free(&args); free(directory); free(legacy_directory); free(dockerfile); orwv_free(config); free(output.data);
     EnterCriticalSection(&w->gate);
     free(d->build_error); d->build_error = ok ? NULL : win_strdup(error); d->building = false;
     LeaveCriticalSection(&w->gate);

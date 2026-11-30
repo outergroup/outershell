@@ -107,11 +107,10 @@ def expect(client, path, body=b'', method='GET'):
 def check_outerframe(client, shell=True):
     status, descriptor = client.request('/', native=True)
     assert status == 200 and descriptor[:4] == b'OUTR'
-    version, url_offset, url_length, json_offset, json_length = struct.unpack_from('<IQQQQ', descriptor, 4)
-    assert version == 1 and url_offset == 40 and json_offset == url_offset + url_length
-    assert len(descriptor) == json_offset + json_length
-    if shell: assert json.loads(descriptor[json_offset:])['backendsAPIPath'] == '/api/backends'
-    url = descriptor[url_offset:json_offset].decode()
+    version, url_offset, url_length, data_offset, data_length = struct.unpack_from('<IQQQQ', descriptor, 4)
+    assert version == 1 and url_offset == 40 and data_offset == url_offset + url_length
+    assert len(descriptor) == data_offset + data_length
+    url = descriptor[url_offset:data_offset].decode()
     assert client.request('/', method='HEAD', native=True) == (200, b'')
     assert expect(client, url) == b'macos-arm\nmacos-x86\n'
     for platform in ('macos-arm', 'macos-x86'):

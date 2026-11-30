@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 sys.dont_write_bytecode = True
-from test_layout_storage import exact, request, document
+from test_layout_storage import exact, request, layout_document
 
 def events(path, versions=(0, 0, 0)):
     query = f'sinceBackends={versions[0]}&sinceLog={versions[1]}&sinceOverview={versions[2]}'.encode()
@@ -53,16 +53,16 @@ print(json.dumps({'workspaces':[{'id':(Path(os.environ['TEST_ROOT'])/'version').
                 except (OSError, RuntimeError): time.sleep(.02)
             flags, versions, layout = events(api)
             assert flags & 8
-            assert layout.startswith(b'OSLAY001') and struct.unpack_from('<Q', layout, 8)[0] == 0
+            assert layout.startswith(b'OSLAY002') and struct.unpack_from('<Q', layout, 8)[0] == 0
             with concurrent.futures.ThreadPoolExecutor() as pool:
                 pending = pool.submit(events, api, versions)
                 time.sleep(3)
                 assert not pending.done(), 'Unchanged snapshot generated a notification'
-                assert request(api, 12, document(0, {'version': 1}))[0] == 200
+                assert request(api, 12, layout_document(0))[0] == 200
                 flags, versions, layout = pending.result()
                 assert flags & 8
                 assert struct.unpack_from('<Q', layout, 8)[0] == 1
-                assert json.loads(layout[16:]) == {'version': 1}
+                assert layout == layout_document(1)
                 pending = pool.submit(events, api, versions)
                 (root / 'version').write_text('2')
                 flags, versions, layout = pending.result()

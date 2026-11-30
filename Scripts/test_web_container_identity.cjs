@@ -3,9 +3,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const source = fs.readFileSync(path.join(__dirname, '../Resources/OuterShellWeb/app.js'), 'utf8');
-const context = {};
+const context = {TextEncoder};
 vm.createContext(context);
-vm.runInContext(source.slice(source.indexOf('  function containerFrontendKey('), source.indexOf('  function containerBookmarkKey(')), context);
+vm.runInContext(source.slice(source.indexOf('  function layoutKey('), source.indexOf('  function containerBookmarkKey(')), context);
 const old = { serviceID: 'jupyter', frontendID: 'jupyter:main', socketPath: '/old/socket', url: '/lab' };
 const key = context.containerFrontendKey(old);
 const ready = { ...old, socketPath: '/new/socket', url: 'http+unix://%2Fnew%2Fsocket/lab', isRunning: true };
@@ -15,4 +15,6 @@ assert.equal(context.findSafeSpaceApp({ apps: [other, ready] }, 'jupyter', key),
 assert.equal(context.findSafeSpaceApp({ apps: [other] }, 'jupyter', key), undefined);
 assert.equal(context.findSafeSpaceApp({ apps: [{ ...ready, serviceID: 'different' }] }, 'jupyter', key), undefined);
 assert.equal(context.findSafeSpaceApp({ apps: [ready] }, 'jupyter', 'invalid'), undefined);
+assert.equal(context.containerFrontendKey({ frontendID: 'é', socketPath: '/a:b', url: '' }), '2:é4:/a:b0:');
+assert.notEqual(context.containerFrontendKey({ frontendID: 'a', socketPath: 'b' }), context.containerFrontendKey({ frontendID: 'ab' }));
 console.log('PASS: startup follows frontend ID across address changes without selecting a sibling frontend');

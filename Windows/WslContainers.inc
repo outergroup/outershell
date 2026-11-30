@@ -1,11 +1,3 @@
-static char *request_string(const HttpRequest *request, const char *name);
-
-static char *container_string(const char *json, size_t length, const char *key) {
-    HttpRequest request = {0};
-    request.body = (StringBuilder){(char *)json, length, 0};
-    return request_string(&request, key);
-}
-
 static const char *container_provider_id(ContainerRuntime runtime) {
     return runtime == RUNTIME_DOCKER ? "docker" : "wsl.container";
 }
@@ -52,44 +44,13 @@ static bool valid_container_name(const char *name) {
 
 #include "ContainerRegistry.inc"
 
-static unsigned container_number(const HttpRequest *request, const char *key, unsigned fallback) {
-    const unsigned char *p = (const unsigned char *)request->body.data;
-    const unsigned char *end = p + request->body.length;
-    layout_json_space(&p, end);
-    if (p == end || *p++ != '{') return fallback;
-    while (p < end) {
-        layout_json_space(&p, end);
-        const unsigned char *start = p;
-        if (!layout_json_string(&p, end)) break;
-        bool match = (size_t)(p - start) == strlen(key) + 2 && !memcmp(start + 1, key, strlen(key));
-        layout_json_space(&p, end);
-        if (p == end || *p++ != ':') break;
-        layout_json_space(&p, end);
-        start = p;
-        if (!layout_json_value(&p, end, 0)) break;
-        if (match) {
-            unsigned value = 0;
-            if (p == start || p - start > 5) return 0;
-            for (; start < p; start++) {
-                if (*start < '0' || *start > '9') return 0;
-                value = value * 10 + (*start - '0');
-            }
-            return value;
-        }
-        layout_json_space(&p, end);
-        if (p == end || *p++ != ',') break;
-    }
-    return fallback;
-}
-
-#include "ContainerValue.inc"
 #include "ContainerDefinitions.inc"
 
-static bool create_container(Wsl *w, HttpRequest *request, const char **error) {
-    char *name = request_string(request, "name");
-    char *provider = request_string(request, "runtimeProviderID");
-    char *image = request_string(request, "baseImage");
-    char *dockerfile = request_string(request, "dockerfile");
+static bool create_container(Wsl *w, const OrwvValue *request, const char **error) {
+    char *name = container_string(request, "name");
+    char *provider = container_string(request, "runtimeProviderID");
+    char *image = container_string(request, "baseImage");
+    char *dockerfile = container_string(request, "dockerfile");
     ContainerRuntime runtime = provider && !strcmp(provider, "docker") ? RUNTIME_DOCKER : RUNTIME_WSLC;
     unsigned cpus = container_number(request, "cpus", 4);
     unsigned memory = container_number(request, "memoryInMB", 8192);
@@ -135,14 +96,14 @@ static bool create_container(Wsl *w, HttpRequest *request, const char **error) {
     const char *prefix[] = {"run", "--detach", "--name", runtime_name, "--cpus", cpu_text,
                            "--memory", memory_text, "--mount", mount.data};
     ok = context && container_image_volumes(w, runtime, id, run_image);
-    char *config = container_read(id, "configuration", container_empty_configuration);
+    OrwvValue *config = container_current_configuration(id);
     for (size_t i = 0; ok && i < sizeof(prefix) / sizeof(*prefix); i++) ok = container_argument(&args, prefix[i]);
     for (size_t i = 0; ok && i < sizeof(container_runtime_arguments) / sizeof(*container_runtime_arguments); i++)
         ok = container_argument(&args, container_runtime_arguments[i]);
     ok = ok && container_persistent_arguments(w, runtime, id, config, &args) && container_argument(&args, run_image);
     *error = "The container runtime could not create the container. Check the image name and the Outer Shell log.";
     ok = ok && capture_runtime(w, (const char *const *)args.values, &output, runtime);
-    container_arguments_free(&args); free(config);
+    container_arguments_free(&args); orwv_free(config);
     free(context); free(mount.data);
 
 done:
@@ -243,6 +204,38 @@ static bool container_migrate_legacy(ContainerRuntime runtime, const char *runti
     return ok;
 }
 
+static bool container_runtime_listed(const char *listing, const char *name) {
+    for (const char *line = listing; line && *line;) {
+        const char *end = strchr(line, '\n');
+        OrwvValue *object = container_runtime_object(line, end ? (size_t)(end - line) : strlen(line));
+        char *listed = container_string(object, "Names");
+        bool match = listed && !strcmp(listed, name);
+        free(listed);
+        orwv_free(object);
+        if (match) return true;
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+// Rebuilds used to leave the registry naming the container that they replaced.
+// Finds such a row for a rebuilt container and records the container's name.
+static ContainerRow *container_reconnect_rebuilt(ContainerRuntime runtime, const char *name, const char *state,
+                                                 const char *listing, ContainerRow *rows, size_t count) {
+    if (strncmp(name, "outershell-", 11) || strlen(name) <= 48 || name[47] != '-' ||
+        strspn(name + 48, "0123456789") != strlen(name + 48) || !strcmp(state, "created")) return NULL;
+    for (size_t i = 0; i < count; i++) {
+        if (!(rows[i].flags & CONTAINER_OWNS_RUNTIME) || strcmp(rows[i].provider, container_provider_id(runtime)) ||
+            strlen(rows[i].id) != 36 || _strnicmp(rows[i].id, name + 11, 36) ||
+            container_runtime_listed(listing, rows[i].runtime_name)) continue;
+        if (!container_registry_upsert(rows[i].id, "", runtime, name, 0, 0, 0, CONTAINER_SET_RUNTIME)) return NULL;
+        free(rows[i].runtime_name);
+        rows[i].runtime_name = win_strdup(name);
+        return &rows[i];
+    }
+    return NULL;
+}
+
 static void discover_containers(Wsl *w, ContainerRuntime runtime) {
     const char *args[] = {runtime == RUNTIME_DOCKER ? "ps" : "list", "--all", "--no-trunc", "--format", runtime == RUNTIME_DOCKER ? "{{json .}}" : "json", NULL};
     StringBuilder output = {0};
@@ -279,10 +272,11 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
     for (char *line = output.data; line && *line && count < 64;) {
         char *end = strchr(line, '\n');
         size_t length = end ? (size_t)(end - line) : strlen(line);
-        char *runtime_id = container_string(line, length, "ID");
-        char *name = container_string(line, length, "Names");
-        char *state = container_string(line, length, "State");
-        char *labels = runtime == RUNTIME_DOCKER ? container_string(line, length, "Labels") : NULL;
+        OrwvValue *object = container_runtime_object(line, length);
+        char *runtime_id = container_string(object, "ID");
+        char *name = container_string(object, "Names");
+        char *state = container_string(object, "State");
+        char *labels = runtime == RUNTIME_DOCKER ? container_string(object, "Labels") : NULL;
         bool internal = false;
         for (const char *label = labels; label && *label;) {
             if (!strncmp(label, "org.outershell.tracing-worker=", sizeof("org.outershell.tracing-worker=") - 1)) internal = true;
@@ -297,6 +291,7 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
             for (size_t i = 0; i < row_count && !row; i++)
                 if (!strcmp(rows[i].provider, container_provider_id(runtime)) && !strcmp(rows[i].runtime_name, name))
                     row = &rows[i];
+            if (!row) row = container_reconnect_rebuilt(runtime, name, state, output.data, rows, row_count);
             if (!row && container_migrate_legacy(runtime, name)) {
                 container_rows_free(rows, row_count);
                 if (!container_registry_rows(NULL, &rows, &row_count)) { rows = NULL; row_count = 0; }
@@ -318,7 +313,7 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
             if (d->managed) {
                 char *definition = container_read(d->id, "Dockerfile", "");
                 if (!*definition) {
-                    char *image = container_string(line, length, "Image");
+                    char *image = container_string(object, "Image");
                     if (image && *image && !strpbrk(image, "\r\n")) container_definition_create(d->id, image);
                     free(image);
                 }
@@ -328,15 +323,17 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
             d->running = !strcmp(state, "running");
             LeaveCriticalSection(&w->gate);
             if (d->running) {
-                StringBuilder apps = {0};
-                if (app_list(d, &apps)) {
-                    free(d->apps.data);
+                OrwvValue *apps = app_list(d);
+                if (apps) {
+                    EnterCriticalSection(&w->gate);
+                    orwv_free(d->apps);
                     d->apps = apps;
-                } else
-                    free(apps.data);
+                    LeaveCriticalSection(&w->gate);
+                }
             }
             count++;
         }
+        orwv_free(object);
         free(runtime_id);
         free(name);
         free(state);
@@ -368,98 +365,112 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
     container_rows_free(rows, row_count);
 }
 
-static void container_provider(Wsl *w, StringBuilder *json, ContainerRuntime runtime) {
-    append(json, "{");
-    field(json, "id", container_provider_id(runtime));
-    append(json, ",");
-    field(json, "name", container_provider_name(runtime));
-    append(json, ",\"isAvailable\":");
-    append(json, w->containers_available[runtime] ? "true" : "false");
-    append(json, ",\"isolationName\":\"Linux containers\",\"capabilities\":{"
-                 "\"supportsApps\":true,\"supportsShell\":true,\"supportsDefinitions\":true,"
-                 "\"supportsMounts\":true,\"supportsLiveMounts\":false,\"supportsStorageCleanup\":true},\"status\":");
-    json_string(json, w->containers_available[runtime] ? "ready" : "unavailable");
-    append(json, ",\"detail\":");
-    json_string(json, w->containers_available[runtime] ? "Ready." : runtime == RUNTIME_DOCKER ?
-                "Install and start Docker Desktop with its Linux containers backend, then check again." :
-                "Install or update WSL, then check again. WSL containers requires WSL 2.9.3 or later.");
-    append(json, ",\"setupURL\":");
-    json_string(json, runtime == RUNTIME_DOCKER ? "https://docs.docker.com/desktop/setup/install/windows-install/" :
-                "https://learn.microsoft.com/windows/wsl/wsl-container");
-    append(json, ",\"defaultBaseImage\":\"debian:bookworm\"}");
+static OrwvValue *container_provider(Wsl *w, ContainerRuntime runtime) {
+    bool available = w->containers_available[runtime];
+    OrwvValue *provider = orwv_dictionary(), *capabilities = orwv_dictionary();
+    container_set_text(provider, "id", container_provider_id(runtime));
+    container_set_text(provider, "name", container_provider_name(runtime));
+    container_set_flag(provider, "isAvailable", available);
+    container_set_text(provider, "isolationName", "Linux containers");
+    container_set_flag(capabilities, "supportsApps", true);
+    container_set_flag(capabilities, "supportsShell", true);
+    container_set_flag(capabilities, "supportsDefinitions", true);
+    container_set_flag(capabilities, "supportsMounts", true);
+    container_set_flag(capabilities, "supportsLiveMounts", false);
+    container_set_flag(capabilities, "supportsStorageCleanup", true);
+    container_set(provider, "capabilities", capabilities);
+    container_set_text(provider, "status", available ? "ready" : "unavailable");
+    container_set_text(provider, "detail", available ? "Ready." : runtime == RUNTIME_DOCKER ?
+                       "Install and start Docker Desktop with its Linux containers backend, then check again." :
+                       "Install or update WSL, then check again. WSL containers requires WSL 2.9.3 or later.");
+    container_set_text(provider, "setupURL", runtime == RUNTIME_DOCKER ?
+                       "https://docs.docker.com/desktop/setup/install/windows-install/" :
+                       "https://learn.microsoft.com/windows/wsl/wsl-container");
+    container_set_text(provider, "defaultBaseImage", "debian:bookworm");
+    return provider;
 }
 
-static void container_snapshot(Distribution *d, StringBuilder *json) {
-    append(json, "{");
-    field(json, "id", d->id);
-    append(json, ",");
-    field(json, "name", d->name);
-    append(json, ",");
-    field(json, "state", d->building ? "creating" : !d->owner->containers_available[d->container] ? "unavailable" : d->running ? "running" : "stopped");
+static OrwvValue *container_runtime_description(const char *provider_id, const char *provider_name, const char *isolation_kind) {
+    OrwvValue *runtime = orwv_dictionary();
+    container_set_text(runtime, "providerID", provider_id);
+    container_set_text(runtime, "providerName", provider_name);
+    container_set_text(runtime, "operatingSystemName", "Linux");
+    container_set_text(runtime, "operatingSystemVersion", "");
+    container_set_text(runtime, "architecture", "");
+    container_set_text(runtime, "isolationKind", isolation_kind);
+    container_set_text(runtime, "isolationName", "");
+    return runtime;
+}
+
+static OrwvValue *container_capabilities(bool shell, bool managed) {
+    OrwvValue *capabilities = orwv_dictionary();
+    container_set_flag(capabilities, "supportsApps", true);
+    container_set_flag(capabilities, "supportsShell", shell);
+    container_set_flag(capabilities, "supportsDefinitions", managed);
+    container_set_flag(capabilities, "supportsMounts", managed);
+    container_set_flag(capabilities, "supportsLiveMounts", false);
+    return capabilities;
+}
+
+static OrwvValue *container_support(const char *status, const char *detail) {
+    OrwvValue *support = orwv_dictionary();
+    container_set_text(support, "status", status);
+    container_set_text(support, "detail", detail);
+    return support;
+}
+
+static OrwvValue *container_snapshot(Distribution *d) {
+    OrwvValue *snapshot = orwv_dictionary();
+    container_set_text(snapshot, "id", d->id);
+    container_set_text(snapshot, "name", d->name);
+    container_set_text(snapshot, "state", d->building ? "creating" : !d->owner->containers_available[d->container] ? "unavailable" : d->running ? "running" : "stopped");
     if (d->building || d->build_error) {
-        append(json, ",\"buildProgress\":{");
-        field(json, "phase", d->building ? "building" : "failed");
-        append(json, ","); field(json, "detail", d->building ? "Building the container…" : d->build_error);
-        append(json, ","); char *log = container_read(d->id, "build.log", d->build_error ? d->build_error : "");
-        field(json, "log", log); free(log); append(json, "}");
+        OrwvValue *progress = orwv_dictionary();
+        container_set_text(progress, "phase", d->building ? "building" : "failed");
+        container_set_text(progress, "detail", d->building ? "Building the container…" : d->build_error);
+        char *log = container_read(d->id, "build.log", d->build_error ? d->build_error : "");
+        container_set_text(progress, "log", log); free(log);
+        container_set(snapshot, "buildProgress", progress);
     }
-    append(json, ",\"runtimeKind\":");
-    json_string(json, d->container == RUNTIME_DOCKER ? "docker" : "wslContainer");
-    append(json, ",\"managementKind\":");
-    json_string(json, d->managed ? "managed" : "attached");
-    append(json, ",\"ownsContainer\":");
-    append(json, d->managed ? "true" : "false");
-    append(json, ",\"ownsBuildContext\":");
-    append(json, d->managed && d->owns_build_context ? "true" : "false");
-    append(json, ",\"selfModifying\":");
-    append(json, d->managed && d->self_modifying ? "true" : "false");
+    const char *kind = d->container == RUNTIME_DOCKER ? "docker" : "wslContainer";
+    container_set_text(snapshot, "runtimeKind", kind);
+    container_set_text(snapshot, "managementKind", d->managed ? "managed" : "attached");
+    container_set_flag(snapshot, "ownsContainer", d->managed);
+    container_set_flag(snapshot, "ownsBuildContext", d->managed && d->owns_build_context);
+    container_set_flag(snapshot, "selfModifying", d->managed && d->self_modifying);
     if (d->managed) {
         char *context = d->build_context && *d->build_context ? win_strdup(d->build_context) : container_build_context_directory(d->id);
-        append(json, ",");
-        field(json, "buildContextPath", context ? context : "");
+        container_set_text(snapshot, "buildContextPath", context ? context : "");
         free(context);
     }
-    char limits[100];
-    snprintf(limits, sizeof(limits), ",\"userName\":\"root\",\"cpus\":%u,\"memoryInMB\":%u,", d->cpus, d->memory_mb);
-    append(json, limits);
-    append(json, "\"runtime\":{");
-    field(json, "providerID", container_provider_id(d->container));
-    append(json, ",");
-    field(json, "providerName", container_provider_name(d->container));
-    append(json, ","
-                 "\"operatingSystemName\":\"Linux\",\"operatingSystemVersion\":\"\","
-                 "\"architecture\":\"\",\"isolationKind\":");
-    json_string(json, d->container == RUNTIME_DOCKER ? "container" : "wslContainer");
-    append(json, ",\"isolationName\":\"\"},\"capabilities\":{\"supportsApps\":true,\"supportsShell\":true,\"supportsDefinitions\":");
-    append(json, d->managed ? "true" : "false");
-    append(json, ",\"supportsMounts\":"); append(json, d->managed ? "true" : "false");
-    append(json, ",\"supportsLiveMounts\":false},\"shellCommand\":");
+    container_set_text(snapshot, "userName", "root");
+    container_set_number(snapshot, "cpus", d->cpus);
+    container_set_number(snapshot, "memoryInMB", d->memory_mb);
+    container_set(snapshot, "runtime", container_runtime_description(
+        container_provider_id(d->container), container_provider_name(d->container),
+        d->container == RUNTIME_DOCKER ? "container" : kind));
+    container_set(snapshot, "capabilities", container_capabilities(true, d->managed));
     StringBuilder command = {0};
     append(&command, d->container == RUNTIME_DOCKER ? "docker exec -it " : "wslc exec -it ");
     append(&command, d->runtime_id);
     append(&command, " /bin/sh");
-    json_string(json, command.data);
+    container_set_text(snapshot, "shellCommand", command.data);
     free(command.data);
-    append(json, ",\"outerShellSupport\":{");
-    field(json, "status", d->apps.data ? "available" : d->running ? "missing" : "unknown");
-    append(json, ",");
-    field(json, "detail", d->apps.data ? "" : d->running ?
-          "This image does not have a running Outer Shell service manager." :
-          "Start this container to discover its apps.");
-    append(json, "},\"apps\":");
-    const char *apps = d->apps.data ? d->apps.data : "[]";
-    const char *running_flag = "\"isRunning\":true";
-    const char *flag;
-    while (!d->running && (flag = strstr(apps, running_flag)) != NULL) {
-        bytes(json, apps, (size_t)(flag - apps));
-        append(json, "\"isRunning\":false");
-        apps = flag + strlen(running_flag);
+    container_set(snapshot, "outerShellSupport", container_support(
+        d->apps ? "available" : d->running ? "missing" : "unknown",
+        d->apps ? "" : d->running ? "This image does not have a running Outer Shell service manager." :
+                                    "Start this container to discover its apps."));
+    OrwvValue *apps = d->apps ? container_copy(d->apps) : orwv_array();
+    for (size_t i = 0; !d->running && i < orwv_count(apps); i++)
+        container_set_flag(apps->as.collection.items[i], "isRunning", false);
+    container_set(snapshot, "apps", apps);
+    container_set(snapshot, "commands", orwv_array());
+    if (d->managed) container_definition_snapshot(d, snapshot);
+    else {
+        container_set(snapshot, "mounts", orwv_array());
+        container_set(snapshot, "persistentData", orwv_array());
     }
-    append(json, apps);
-    append(json, ",\"commands\":[]");
-    if (d->managed) container_definition_snapshot(d, json);
-    else append(json, ",\"mounts\":[],\"persistentData\":[]");
-    append(json, "}");
+    return snapshot;
 }
 
 static bool container_service_id(const char *service) {
@@ -467,33 +478,31 @@ static bool container_service_id(const char *service) {
            strspn(service, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") == strlen(service);
 }
 
-static void container_logs(Distribution *d, Connection *client, HttpRequest *request) {
-    char *service = request_string(request, "serviceID");
+static void container_logs(Distribution *d, Connection *client, HttpRequest *request, const OrwvValue *arguments) {
+    char *service = container_string(arguments, "serviceID");
     if (!container_service_id(service)) {
         free(service);
         container_send_reply(d->owner, client, request, "Invalid app identifier.", NULL, false);
         return;
     }
-    StringBuilder path = {0}, output = {0}, json = {0};
+    StringBuilder path = {0}, output = {0};
     append(&path, "/var/lib/outershell/apps/");
     append(&path, service);
     append(&path, "/backend.log");
     const char *args[] = {"exec", "--user", "0", d->runtime_id,
                           "/usr/bin/tail", "-c", "1048576", path.data, NULL};
     bool ok = capture_runtime(d->owner, args, &output, d->container);
-    append(&json, "\"appLog\":{");
-    field(&json, "path", path.data);
-    append(&json, ",");
-    field(&json, "contents", output.data ? output.data : "");
-    append(&json, ",");
-    field(&json, "error", ok ? "" : "The app log is not available yet.");
-    char numbers[120];
-    snprintf(numbers, sizeof(numbers), ",\"isTruncated\":%s,\"fileSize\":%zu,\"modified\":0}",
-             output.length >= 1048576 ? "true" : "false", output.length);
-    append(&json, numbers);
-    container_send_reply(d->owner, client, request, NULL, json.data, true);
+    OrwvValue *result = orwv_dictionary(), *log = orwv_dictionary();
+    container_set_text(log, "path", path.data);
+    container_set(log, "contents", container_text_n(output.data ? output.data : "", output.length));
+    container_set_text(log, "error", ok ? "" : "The app log is not available yet.");
+    container_set_flag(log, "isTruncated", output.length >= 1048576);
+    container_set_number(log, "fileSize", (int64_t)output.length);
+    container_set_number(log, "modified", 0);
+    container_set(result, "appLog", log);
+    container_send_reply(d->owner, client, request, NULL, result, true);
+    orwv_free(result);
     free(service);
     free(path.data);
     free(output.data);
-    free(json.data);
 }

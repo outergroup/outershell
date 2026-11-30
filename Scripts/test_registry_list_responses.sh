@@ -113,7 +113,6 @@ PYUPGRADE
 
 python3 - "$build_dir/home" "$api_socket" <<'PYRENAME'
 from pathlib import Path
-import json
 import socket
 import struct
 import sys
@@ -145,15 +144,31 @@ def records():
     assert lines[0] == "outerssh-endpoints-v2"
     return [lines[i:i+3] for i in range(1, len(lines), 3)]
 
+def layout_string(text):
+    data = text.encode()
+    return struct.pack('<I', len(data)) + data
+
+def layout_list(values):
+    return struct.pack('<I', len(values)) + b''.join(map(layout_string, values))
+
+def layout_map(values, encode):
+    return struct.pack('<I', len(values)) + b''.join(layout_string(key) + encode(value) for key, value in values.items())
+
+def layout_key(*fields):
+    return ''.join(f'{len(field.encode())}:{field}' for field in fields)
+
+def layout_document(revision, pins={}, order={}, groups=[], names={}):
+    return (b'OSLAY002' + struct.pack('<Q', revision) + layout_map(pins, layout_list) + layout_map(order, layout_list) +
+            layout_list(groups) + layout_map(names, layout_string))
+
 def save_names(names):
     status, current = request(11)
     assert status == 200, status
-    body = current[:16] + json.dumps({"version": 1, "names": names}, ensure_ascii=False).encode()
-    status, _ = request(12, body)
+    status, _ = request(12, layout_document(struct.unpack_from('<Q', current, 8)[0], names=names))
     assert status == 200, status
 
-key = json.dumps(["host", "user", "legacy.backend", "legacy.app"], separators=(",", ":"))
-save_names({key: "Renamed · app", json.dumps(["host", "user", "other", "other:main"]): "Unrelated"})
+key = layout_key("host", "user", "legacy.backend", "legacy.app")
+save_names({key: "Renamed · app", layout_key("host", "user", "other", "other:main"): "Unrelated"})
 renamed = records()
 for host in ("localhost", "127.0.0.1", "::1"):
     assert [f"tcp {host} 8123", "", "Renamed · app"] in renamed, renamed

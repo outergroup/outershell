@@ -1,15 +1,3 @@
-static size_t container_array_count(const char *array) {
-    if (!array || *array != '[') return 0;
-    const unsigned char *p = (const unsigned char *)array + 1, *end = (const unsigned char *)array + strlen(array);
-    size_t count = 0;
-    while (p < end) {
-        layout_json_space(&p, end); if (*p == ']') break;
-        if (!layout_json_value(&p, end, 0)) return 0;
-        count++; layout_json_space(&p, end); if (p < end && *p == ',') p++;
-    }
-    return count;
-}
-
 static char *container_new_id(void) {
     GUID guid; wchar_t text[40];
     if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, text, 40)) return NULL;
@@ -90,67 +78,52 @@ static bool container_extract(Wsl *w, const char *archive, const char *destinati
     free(names.data); free(types.data); free(output.data); return ok;
 }
 
-static void container_extra_response(Wsl *w, Connection *client, HttpRequest *request, const char *extra) {
-    container_send_reply(w, client, request, NULL, extra, true);
+static bool container_write_value_file(const char *directory, const char *name, const OrwvValue *value) {
+    StringBuilder encoded = {0}; char *path = win_join(directory, name);
+    bool ok = path && container_value_encode(value, &encoded) && win_atomic_write(path, encoded.data, encoded.length);
+    free(path); free(encoded.data); return ok;
+}
+static OrwvValue *container_read_value_file(const char *directory, const char *name) {
+    StringBuilder data = {0}; char *path = win_join(directory, name);
+    OrwvValue *value = path && win_read_file(path, WSL_LIMIT, &data) ? container_dictionary_decode(&data) : NULL;
+    free(path); free(data.data);
+    return value;
 }
 
-static bool container_write_value_file(const char *directory, const char *name, const char *json) {
-    StringBuilder value = {0}; char *path = win_join(directory, name);
-    bool ok = path && container_value_encode(json, &value) && win_atomic_write(path, value.data, value.length);
-    free(path); free(value.data); return ok;
-}
-static char *container_read_value_file(const char *directory, const char *name) {
-    StringBuilder value = {0}, json = {0}; char *path = win_join(directory, name);
-    bool ok = path && win_read_file(path, WSL_LIMIT, &value) && container_value_decode(&value, &json);
-    free(path); free(value.data);
-    if (!ok) { free(json.data); return NULL; }
-    return json.data;
-}
-
-static bool container_share(Distribution *d, HttpRequest *request, StringBuilder *extra) {
+static bool container_share(Distribution *d, const OrwvValue *request, OrwvValue *result) {
     if (!d->managed || d->building) return false;
     char *id = container_new_id(), *root = id ? container_transfer_directory(id, true) : NULL;
     char *context = container_build_context_directory(d->id), *build_context = root ? win_join(root, "BuildContext") : NULL;
-    char *config = container_read(d->id, "configuration", container_empty_configuration);
-    char *mounts = container_json_field(config, "mounts");
-    char *include = container_json_field(request->body.data, "includeMountedFolders");
-    bool included = include && !strcmp(include, "true");
-    char *include_data = container_json_field(request->body.data, "includePersistentData");
-    bool persistent_included = include_data && !strcmp(include_data, "true");
-    free(include_data);
+    OrwvValue *config = container_current_configuration(d->id);
+    const OrwvValue *mounts = orwv_dictionary_get(config, "mounts");
+    bool included = container_flag(request, "includeMountedFolders");
+    bool persistent_included = container_flag(request, "includePersistentData");
     char *dockerfile = container_read(d->id, "Dockerfile", ""), *base_image = container_base_image(dockerfile);
-    StringBuilder shared_configuration = {0}; append(&shared_configuration, "{\"version\":1,");
-    field(&shared_configuration, "baseImage", base_image); append(&shared_configuration, ","); append(&shared_configuration, config + 1);
+    OrwvValue *shared_configuration = container_copy(config);
+    container_set_number(shared_configuration, "version", 1);
+    container_set_text(shared_configuration, "baseImage", base_image);
     bool ok = root && context && build_context && container_tree(context, build_context, 0) &&
-              container_write_value_file(build_context, "configuration.orwv", shared_configuration.data);
-    free(dockerfile); free(base_image); free(shared_configuration.data);
+              container_write_value_file(build_context, "configuration.orwv", shared_configuration);
+    free(dockerfile); free(base_image); orwv_free(shared_configuration);
     size_t count = 0;
     if (ok && included && mounts) {
         char *mount_root = win_join(root, "Mounted Folders"); ok = win_secure_directory(mount_root);
-        const unsigned char *p = (const unsigned char *)mounts + 1, *end = (const unsigned char *)mounts + strlen(mounts);
-        while (ok && p < end) {
-            layout_json_space(&p, end); if (*p == ']') break;
-            const unsigned char *start = p; ok = layout_json_value(&p, end, 0);
-            char *host = ok ? container_string((const char *)start, (size_t)(p - start), "hostPath") : NULL;
-            char *mount_id = ok ? container_string((const char *)start, (size_t)(p - start), "id") : NULL;
+        for (size_t i = 0; ok && i < orwv_count(mounts); i++) {
+            char *host = container_string(orwv_array_at(mounts, i), "hostPath");
+            char *mount_id = container_string(orwv_array_at(mounts, i), "id");
             if (mount_id) CharLowerBuffA(mount_id, (DWORD)strlen(mount_id));
             char *target = container_uuid(mount_id) ? win_join(mount_root, mount_id) : NULL;
             ok = host && target && container_tree(host, target, 0); count += ok;
             free(host); free(mount_id); free(target);
-            layout_json_space(&p, end); if (p < end && *p == ',') p++;
         }
         free(mount_root);
     }
     if (ok && persistent_included) {
         char *archives = win_join(root, "Volume Archives");
-        char *items = container_json_field(config, "persistentData");
+        const OrwvValue *items = orwv_dictionary_get(config, "persistentData");
         ok = win_secure_directory(archives);
-        const unsigned char *p = (const unsigned char *)(items ? items : "[]") + 1;
-        const unsigned char *end = p + strlen((const char *)p);
-        while (ok && p < end) {
-            layout_json_space(&p, end); if (*p == ']') break;
-            const unsigned char *start = p; ok = layout_json_value(&p, end, 0);
-            char *item = ok ? container_string((const char *)start, (size_t)(p - start), "id") : NULL;
+        for (size_t i = 0; ok && i < orwv_count(items); i++) {
+            char *item = container_string(orwv_array_at(items, i), "id");
             if (item) CharLowerBuffA(item, (DWORD)strlen(item));
             ok = container_uuid(item);
             if (ok) {
@@ -162,19 +135,23 @@ static bool container_share(Distribution *d, HttpRequest *request, StringBuilder
                 else ok = container_volume_transfer(d->owner, d->container, d->id, item, archives, false);
                 free(directory); free(pending_root); free(filename.data); free(pending); free(target);
             }
-            free(item); layout_json_space(&p, end); if (p < end && *p == ',') p++;
+            free(item);
         }
-        free(archives); free(items);
+        free(archives);
     }
-    StringBuilder manifest = {0}; append(&manifest, "{\"version\":3,"); field(&manifest, "name", d->name);
-    char limits[100]; snprintf(limits, sizeof(limits), ",\"cpus\":%u,\"memoryInMB\":%u,", d->cpus, d->memory_mb); append(&manifest, limits);
-    field(&manifest, "sourceRuntimeProviderID", container_provider_id(d->container));
-    append(&manifest, ",\"includesPersistentData\":"); append(&manifest, persistent_included ? "true" : "false"); append(&manifest, ",\"includedMounts\":"); append(&manifest, included && mounts ? mounts : "[]");
-    append(&manifest, ",\"omittedMounts\":"); append(&manifest, !included && mounts ? mounts : "[]"); append(&manifest, "}");
+    OrwvValue *manifest = orwv_dictionary();
+    container_set_number(manifest, "version", 3);
+    container_set_text(manifest, "name", d->name);
+    container_set_number(manifest, "cpus", d->cpus);
+    container_set_number(manifest, "memoryInMB", d->memory_mb);
+    container_set_text(manifest, "sourceRuntimeProviderID", container_provider_id(d->container));
+    container_set_flag(manifest, "includesPersistentData", persistent_included);
+    container_set(manifest, "includedMounts", included ? container_copy_array(config, "mounts") : orwv_array());
+    container_set(manifest, "omittedMounts", included ? orwv_array() : container_copy_array(config, "mounts"));
     char *archive = root ? win_join(root, "container.outershell-container") : NULL;
     StringBuilder output = {0};
     if (ok) {
-        ok = container_write_value_file(root, "manifest.orwv", manifest.data);
+        ok = container_write_value_file(root, "manifest.orwv", manifest);
         const char *args[10] = {"-czf", archive, "-C", root, "manifest.orwv", "BuildContext", NULL};
         size_t argc = 6;
         if (included) args[argc++] = "Mounted Folders";
@@ -185,13 +162,16 @@ static bool container_share(Distribution *d, HttpRequest *request, StringBuilder
         wchar_t *wide = win_wide(archive); WIN32_FILE_ATTRIBUTE_DATA info;
         ok = wide && GetFileAttributesExW(wide, GetFileExInfoStandard, &info); free(wide);
         if (ok) {
-            field(extra, "transferID", id); append(extra, ",\"fileName\":\"Container.outershell-container\"");
-            char size[160]; snprintf(size, sizeof(size), ",\"byteCount\":%llu,\"includedMountCount\":%zu,\"omittedMountCount\":%zu",
-                                    ((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow, count, included ? 0 : container_array_count(mounts)); append(extra, size);
+            container_set_text(result, "transferID", id);
+            container_set_text(result, "fileName", "Container.outershell-container");
+            container_set_number(result, "byteCount", (int64_t)(((unsigned long long)info.nFileSizeHigh << 32) | info.nFileSizeLow));
+            container_set_number(result, "includedMountCount", (int64_t)count);
+            container_set_number(result, "omittedMountCount", included ? 0 : (int64_t)orwv_count(mounts));
         }
     }
     if (!ok && root) container_tree(root, NULL, 0);
-    free(id); free(root); free(context); free(build_context); free(config); free(mounts); free(include); free(manifest.data); free(archive); free(output.data);
+    free(id); free(root); free(context); free(build_context); free(archive); free(output.data);
+    orwv_free(config); orwv_free(manifest);
     return ok;
 }
 
@@ -255,15 +235,16 @@ static bool container_import_destination(const char *path) {
     free(wide); return ok;
 }
 
-static bool container_import(Wsl *w, HttpRequest *request, StringBuilder *extra, const char **error) {
-    char *transfer_id = request_string(request, "transferID"), *provider = request_string(request, "runtimeProviderID");
-    char *destination = request_string(request, "mountDestinationRoot");
+static bool container_import(Wsl *w, const OrwvValue *request, OrwvValue *result, const char **error) {
+    char *transfer_id = container_string(request, "transferID"), *provider = container_string(request, "runtimeProviderID");
+    char *destination = container_string(request, "mountDestinationRoot");
     char *root = container_transfer_directory(transfer_id, false);
     char *archive = root ? win_join(root, "upload.outershell-container") : NULL;
     char *extracted = root ? win_join(root, "Extracted") : NULL;
     char *build_context = extracted ? win_join(extracted, "BuildContext") : NULL;
-    char *manifest = NULL, *config = NULL, *name = NULL, *id = NULL, *target = NULL;
-    char *mounts = NULL, *environment = NULL, *ports = NULL;
+    OrwvValue *manifest = NULL, *config = NULL, *imported = NULL;
+    char *name = NULL, *id = NULL, *target = NULL;
+    const OrwvValue *mounts = NULL;
     bool ok = provider && (!strcmp(provider, "docker") || !strcmp(provider, "wsl.container")) && root;
     wchar_t *wide = extracted ? win_wide(extracted) : NULL;
     if (ok && (!wide || GetFileAttributesW(wide) == INVALID_FILE_ATTRIBUTES)) {
@@ -276,70 +257,65 @@ static bool container_import(Wsl *w, HttpRequest *request, StringBuilder *extra,
         config = container_read_value_file(build_context, "configuration.orwv");
         ok = manifest && config;
     }
-    HttpRequest record = {0};
     if (ok) {
-        record.body = (StringBuilder){manifest, strlen(manifest), 0};
-        ok = container_number(&record, "version", 0) == 3;
+        ok = container_number(manifest, "version", 0) == 3;
         if (!ok) *error = "This archive uses an unsupported format. Export it again using the latest Outer Shell.";
-        name = request_string(&record, "name"); mounts = container_json_field(manifest, "includedMounts");
-        environment = container_json_field(config, "environment"); ports = container_json_field(config, "publishedPorts");
-        ok = ok && valid_container_name(name) && mounts && mounts[0] == '[';
+        name = container_string(manifest, "name"); mounts = orwv_dictionary_get(manifest, "includedMounts");
+        ok = ok && valid_container_name(name) && mounts && mounts->type == ORWV_ARRAY;
     }
-    StringBuilder imported = {0}; append(&imported, "[");
-    if (ok && strcmp(mounts, "[]") && (!destination || !*destination)) {
-        append(extra, "\"needsMountDestination\":true,"); field(extra, "importName", name);
+    if (ok && orwv_count(mounts) && (!destination || !*destination)) {
         char *home = win_folder(CSIDL_PROFILE), *suggested = home ? win_join(home, "Outer Shell Containers") : NULL;
-        append(extra, ","); field(extra, "suggestedMountRoot", suggested ? suggested : ""); append(extra, ",\"importMounts\":[");
-        const unsigned char *p = (const unsigned char *)mounts + 1, *end = p + strlen(mounts) - 1;
-        size_t count = 0;
-        while (p < end) {
-            layout_json_space(&p, end); if (p == end || *p == ']') break;
-            const unsigned char *start = p; if (!layout_json_value(&p, end, 0)) { ok = false; break; }
-            char *mount_id = container_string((const char *)start, (size_t)(p - start), "id");
-            char *mount_name = container_string((const char *)start, (size_t)(p - start), "name");
-            char *host = container_string((const char *)start, (size_t)(p - start), "hostPath");
-            char *guest = container_string((const char *)start, (size_t)(p - start), "guestPath");
-            StringBuilder mount_json = {0}; bytes(&mount_json, start, (size_t)(p - start));
-            char *read_only = container_json_field(mount_json.data, "isReadOnly");
-            if (!container_uuid(mount_id) || !mount_name || !host || !guest) ok = false;
+        container_set_flag(result, "needsMountDestination", true);
+        container_set_text(result, "importName", name);
+        container_set_text(result, "suggestedMountRoot", suggested ? suggested : "");
+        OrwvValue *import_mounts = orwv_array();
+        for (size_t i = 0; ok && i < orwv_count(mounts); i++) {
+            const OrwvValue *item = orwv_array_at(mounts, i);
+            char *mount_id = container_string(item, "id"), *mount_name = container_string(item, "name");
+            char *host = container_string(item, "hostPath"), *guest = container_string(item, "guestPath");
+            ok = container_uuid(mount_id) && mount_name && host && guest;
             if (ok) {
-                if (count++) append(extra, ","); append(extra, "{"); field(extra, "id", mount_id);
-                append(extra, ","); field(extra, "name", mount_name); append(extra, ","); field(extra, "sourceHostPath", host);
-                append(extra, ","); field(extra, "guestPath", guest); append(extra, ","); field(extra, "directoryName", mount_id);
-                append(extra, ",\"isReadOnly\":"); append(extra, read_only && !strcmp(read_only, "true") ? "true" : "false"); append(extra, "}");
+                OrwvValue *mount = orwv_dictionary();
+                container_set_text(mount, "id", mount_id);
+                container_set_text(mount, "name", mount_name);
+                container_set_text(mount, "sourceHostPath", host);
+                container_set_text(mount, "guestPath", guest);
+                container_set_text(mount, "directoryName", mount_id);
+                container_set_flag(mount, "isReadOnly", container_flag(item, "isReadOnly"));
+                orwv_array_append(import_mounts, mount);
             }
-            free(mount_id); free(mount_name); free(host); free(guest); free(read_only); free(mount_json.data);
-            if (!ok) break;
-            layout_json_space(&p, end); if (p < end && *p == ',') p++;
+            free(mount_id); free(mount_name); free(host); free(guest);
         }
-        append(extra, "]"); free(home); free(suggested); goto done;
+        container_set(result, "importMounts", import_mounts);
+        free(home); free(suggested); goto done;
     }
-    if (ok && strcmp(mounts, "[]")) {
+    imported = orwv_array();
+    if (ok && orwv_count(mounts)) {
         ok = destination && strlen(destination) > 3 && isalpha((unsigned char)destination[0]) && destination[1] == ':' &&
              (destination[2] == '\\' || destination[2] == '/') && container_import_destination(destination);
-        const unsigned char *p = (const unsigned char *)mounts + 1, *end = p + strlen(mounts) - 1;
-        size_t count = 0;
-        while (ok && p < end) {
-            layout_json_space(&p, end); if (p == end || *p == ']') break;
-            const unsigned char *start = p; ok = layout_json_value(&p, end, 0); if (!ok) break;
-            StringBuilder item = {0}; bytes(&item, start, (size_t)(p - start));
-            char *mount_id = container_string(item.data, item.length, "id"), *mount_name = container_string(item.data, item.length, "name");
-            char *guest = container_string(item.data, item.length, "guestPath"), *read_only = container_json_field(item.data, "isReadOnly");
+        for (size_t i = 0; ok && i < orwv_count(mounts); i++) {
+            const OrwvValue *item = orwv_array_at(mounts, i);
+            char *mount_id = container_string(item, "id"), *mount_name = container_string(item, "name");
+            char *guest = container_string(item, "guestPath");
+            bool read_only = false;
             char *from_root = win_join(extracted, "Mounted Folders");
             char *from = container_uuid(mount_id) ? win_join(from_root, mount_id) : NULL;
             char *to = from ? win_join(destination, mount_id) : NULL;
             wchar_t *existing = to ? win_wide(to) : NULL;
-            ok = from && to && mount_name && guest && read_only && existing && GetFileAttributesW(existing) == INVALID_FILE_ATTRIBUTES && container_tree(from, to, 0);
+            ok = from && to && mount_name && guest && orwv_get_bool(orwv_dictionary_get(item, "isReadOnly"), &read_only) &&
+                 existing && GetFileAttributesW(existing) == INVALID_FILE_ATTRIBUTES && container_tree(from, to, 0);
             if (ok) {
-                if (count++) append(&imported, ","); append(&imported, "{"); field(&imported, "id", mount_id);
-                append(&imported, ","); field(&imported, "name", mount_name); append(&imported, ","); field(&imported, "hostPath", to);
-                append(&imported, ","); field(&imported, "guestPath", guest); append(&imported, ",\"isReadOnly\":"); append(&imported, read_only); append(&imported, "}");
+                OrwvValue *mount = orwv_dictionary();
+                container_set_text(mount, "id", mount_id);
+                container_set_text(mount, "name", mount_name);
+                container_set_text(mount, "hostPath", to);
+                container_set_text(mount, "guestPath", guest);
+                container_set_flag(mount, "isReadOnly", read_only);
+                orwv_array_append(imported, mount);
             }
-            free(item.data); free(mount_id); free(mount_name); free(guest); free(read_only); free(from_root); free(from); free(to); free(existing);
-            layout_json_space(&p, end); if (p < end && *p == ',') p++;
+            free(mount_id); free(mount_name); free(guest); free(from_root); free(from); free(to); free(existing);
         }
     }
-    append(&imported, "]");
     if (ok) {
         id = container_new_id(); target = id ? container_build_context_directory(id) : NULL;
         ok = target && container_tree(build_context, target, 0);
@@ -351,16 +327,16 @@ static bool container_import(Wsl *w, HttpRequest *request, StringBuilder *extra,
         }
     }
     if (ok) {
-        StringBuilder value = {0}; append(&value, "{\"mounts\":"); append(&value, imported.data);
-        append(&value, ",\"environment\":"); append(&value, environment ? environment : "[]");
-        append(&value, ",\"publishedPorts\":"); append(&value, ports ? ports : "[]");
-        char *persistent = container_json_field(config, "persistentData");
-        if (persistent) { append(&value, ",\"persistentData\":"); append(&value, persistent); }
-        free(persistent); append(&value, "}");
+        OrwvValue *value = orwv_dictionary(), *unrealized = orwv_dictionary();
+        container_set(value, "mounts", imported); imported = NULL;
+        container_set(value, "environment", container_copy_array(config, "environment"));
+        container_set(value, "publishedPorts", container_copy_array(config, "publishedPorts"));
+        const OrwvValue *persistent = orwv_dictionary_get(config, "persistentData");
+        if (persistent) container_set(value, "persistentData", container_copy(persistent));
         ContainerArguments args = {0};
-        ok = container_configuration(value.data, &args) && container_write(id, "configuration", value.data, value.length) &&
-             container_write(id, "configuration.realized", "{}", 2) && container_write(id, "Dockerfile.realized", "", 0);
-        free(value.data); container_arguments_free(&args);
+        ok = container_configuration(value, &args) && container_write_configuration(id, "configuration", value) &&
+             container_write_configuration(id, "configuration.realized", unrealized) && container_write(id, "Dockerfile.realized", "", 0);
+        orwv_free(value); orwv_free(unrealized); container_arguments_free(&args);
     }
     if (ok) {
         char *directory = container_directory(id), *from = win_join(extracted, "Volume Archives");
@@ -370,7 +346,7 @@ static bool container_import(Wsl *w, HttpRequest *request, StringBuilder *extra,
         free(directory); free(from); free(to); free(wide);
     }
     if (ok) {
-        unsigned cpus = container_number(&record, "cpus", 4), memory = container_number(&record, "memoryInMB", 8192);
+        unsigned cpus = container_number(manifest, "cpus", 4), memory = container_number(manifest, "memoryInMB", 8192);
         char runtime_name[64];
         snprintf(runtime_name, sizeof(runtime_name), "outershell-%s", id);
         ok = cpus && cpus <= 128 && memory >= 128 && memory <= 1048576 &&
@@ -383,35 +359,35 @@ static bool container_import(Wsl *w, HttpRequest *request, StringBuilder *extra,
             EnterCriticalSection(&w->gate); d->next = w->distributions; w->distributions = d; LeaveCriticalSection(&w->gate);
             ok = container_rebuild(d);
             if (ok) {
-                field(extra, "importedWorkspaceID", id);
-                char *omitted = container_json_field(manifest, "omittedMounts");
-                char count[64]; snprintf(count, sizeof(count), ",\"omittedMountCount\":%zu", container_array_count(omitted));
-                append(extra, count); free(omitted); container_tree(root, NULL, 0);
+                container_set_text(result, "importedWorkspaceID", id);
+                container_set_number(result, "omittedMountCount",
+                                     (int64_t)orwv_count(orwv_dictionary_get(manifest, "omittedMounts")));
+                container_tree(root, NULL, 0);
             }
         }
     }
 done:
     free(transfer_id); free(provider); free(destination); free(root); free(archive); free(extracted); free(build_context);
-    free(manifest); free(config); free(name); free(id); free(target); free(mounts); free(environment); free(ports); free(imported.data);
+    free(name); free(id); free(target); orwv_free(manifest); orwv_free(config); orwv_free(imported);
     return ok;
 }
 
-static bool container_transfer_operation(Wsl *w, Connection *client, HttpRequest *request, const char *operation) {
-    StringBuilder extra = {0}; bool ok = false;
+static bool container_transfer_operation(Wsl *w, Connection *client, HttpRequest *request, const OrwvValue *arguments,
+                                         const char *operation) {
+    OrwvValue *result = orwv_dictionary(); bool ok = false;
     const char *error = "Could not import the container. Check the archive, destination folders, and runtime log.";
     if (!strcmp(operation, "beginImport")) {
         char *id = container_new_id(), *root = id ? container_transfer_directory(id, true) : NULL;
         char *path = root ? win_join(root, "upload.outershell-container") : NULL;
         ok = path && win_atomic_write(path, "", 0);
-        if (ok) field(&extra, "transferID", id);
+        if (ok) container_set_text(result, "transferID", id);
         free(id); free(root); free(path);
     } else if (!strcmp(operation, "cancelImport")) {
-        char *id = request_string(request, "transferID"), *root = container_transfer_directory(id, false);
+        char *id = container_string(arguments, "transferID"), *root = container_transfer_directory(id, false);
         ok = root && container_tree(root, NULL, 0); free(root); free(id);
-    } else if (!strcmp(operation, "finishImport")) ok = container_import(w, request, &extra, &error);
-    if (ok) container_extra_response(w, client, request, extra.data);
-    else container_send_reply(w, client, request, error, NULL, false);
-    free(extra.data); return ok;
+    } else if (!strcmp(operation, "finishImport")) ok = container_import(w, arguments, result, &error);
+    container_send_reply(w, client, request, ok ? NULL : error, ok ? result : NULL, ok);
+    orwv_free(result); return ok;
 }
 
 static void container_http_upload(Wsl *w, Connection *client, HttpRequest *request) {

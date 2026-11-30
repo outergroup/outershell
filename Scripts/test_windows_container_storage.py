@@ -11,13 +11,11 @@ source = source[:start] + '''static bool storage_saved_definitions(StringBuilder
     (void)excluding; append(out, definitions); return definitions_ok;
 }
 ''' + source[end:]
-wsl = (root/'Windows/Wsl.c').read_text()
-request = wsl[wsl.index('static char *request_string(const HttpRequest *request, const char *name) {'):wsl.index('static void send_snapshot(')]
-containers = (root/'Windows/WslContainers.inc').read_text()
-container_string = containers[:containers.index('static const char *container_provider_id(')]
+value = (root/'Windows/ContainerValue.inc').read_text()
+value = value[:value.index('static bool container_empty_snapshot(')].replace('"../Backend/', '"Backend/')
 definitions = (root/'Windows/ContainerDefinitions.inc').read_text()
 uuid = definitions[:definitions.index('static char *container_directory(')]
-arguments = definitions[definitions.index('static char *container_json_field('):definitions.index('static bool container_configuration_array(')]
+arguments = definitions[definitions.index('typedef struct { char **values;'):definitions.index('static bool container_configuration_array(')]
 preamble = r'''
 #include <assert.h>
 #include <stdio.h>
@@ -26,7 +24,7 @@ preamble = r'''
 #include <strings.h>
 #include <wchar.h>
 #include "Backend/OuterShellBuffer.h"
-#include "Backend/OuterShellLayout.h"
+#include "Backend/OuterShellJSON.h"
 #define CP_UTF8 65001
 #define WC_ERR_INVALID_CHARS 0
 #define _stricmp strcasecmp
@@ -35,7 +33,6 @@ static int WideCharToMultiByte(unsigned page, unsigned flags, const wchar_t *tex
     if (count != 1 || capacity < 1 || text[0] > 127) return 0;
     out[0]=(char)text[0]; return 1;
 }
-typedef struct {StringBuilder body;} HttpRequest;
 typedef enum {RUNTIME_WSL,RUNTIME_WSLC,RUNTIME_DOCKER,RUNTIME_TAR} ContainerRuntime;
 typedef struct {int dummy;} Wsl;
 typedef struct {Wsl *owner; ContainerRuntime container; char *id;} Distribution;
@@ -43,10 +40,6 @@ static void *win_alloc(size_t n) {return calloc(1,n);}
 static char *win_strdup(const char *s) {return strdup(s);}
 static void append(StringBuilder *b,const char *s) {assert(sb_append(b,s));}
 static void bytes(StringBuilder *b,const void *s,size_t n) {assert(sb_append_n(b,s,n));}
-static void json_string(StringBuilder *b,const char *s) {
-    append(b,"\""); for(;*s;s++) {if(*s=='"'||*s=='\\') append(b,"\\"); bytes(b,s,1);} append(b,"\"");
-}
-static void field(StringBuilder *b,const char *key,const char *value) {json_string(b,key);append(b,":");json_string(b,value);}
 static const char *definitions="", *listing="", *container_list="[]", *inspection="[]";
 static bool definitions_ok=true, removal_ok=true;
 static int removed=0, caches=0, inventory_reads=0, change_on_read=0;
@@ -73,7 +66,59 @@ main = r'''
 #define ID "11111111-1111-1111-1111-111111111111"
 #define REF "outershell/managed-" ID ":latest"
 #define IMAGE "{\"Repository\":\"outershell/managed-" ID "\",\"Tag\":\"latest\",\"ID\":\"sha256:one\"}"
-static HttpRequest req(const char *body) {HttpRequest r={0};r.body.data=(char*)body;r.body.length=strlen(body);return r;}
+static OrwvValue *request, *result;
+static bool run(Wsl *w, const char *operation, const char *provider, const char *reference) {
+    orwv_free(request); orwv_free(result);
+    request = orwv_dictionary(); result = orwv_dictionary();
+    container_set_text(request, "runtimeProviderID", provider);
+    if (reference) {
+        OrwvValue *images = orwv_array();
+        orwv_array_append(images, orwv_string(reference));
+        container_set(request, "images", images);
+    }
+    return storage_request(w, request, operation, result);
+}
+static bool failed_with(const char *text) {
+    const OrwvValue *failures = orwv_dictionary_get(orwv_dictionary_get(result, "storage"), "failures");
+    char *failure = orwv_copy_string(orwv_array_at(failures, 0));
+    bool match = orwv_count(failures) == 1 && failure && strstr(failure, text);
+    free(failure);
+    return match;
+}
+static OrwvValue *parse(const char *text) {return container_runtime_object(text, strlen(text));}
+static bool repaired(const char *text, size_t length, const char *expected) {
+    OrwvValue *value = container_text_n(text, length);
+    char *copy = orwv_copy_string(value);
+    bool match = copy && !strcmp(copy, expected);
+    free(copy); orwv_free(value);
+    return match;
+}
+static void test_values(void) {
+    OrwvValue *value = parse("{\"a\":\"caf\\u00e9 \\ud83c\\udf3f\",\"n\":null,\"i\":12,\"neg\":-1,\"f\":1.5,\"big\":131072,\"t\":true,\"l\":[{\"x\":\"y\"},null]} trailing");
+    assert(value);
+    char *text = container_string(value, "a");
+    assert(text && !strcmp(text, "caf\xc3\xa9 \xf0\x9f\x8c\xbf")); free(text);
+    assert(!orwv_dictionary_get(value, "n") && !container_string(value, "i") && !container_string(NULL, "a"));
+    assert(container_number(value, "i", 7) == 12 && container_number(value, "missing", 7) == 7);
+    assert(!container_number(value, "neg", 7) && !container_number(value, "f", 7) && !container_number(value, "a", 7));
+    assert(container_number(value, "big", 7) == 131072);
+    assert(container_flag(value, "t") && !container_flag(value, "a") && !container_flag(value, "missing"));
+    assert(orwv_count(orwv_dictionary_get(value, "l")) == 1);
+    OrwvValue *copy = container_copy(value), *missing = container_copy_array(value, "missing");
+    StringBuilder a = {0}, b = {0};
+    assert(container_value_encode(value, &a) && container_value_encode(copy, &b) && a.length == b.length && !memcmp(a.data, b.data, a.length));
+    orwv_free(copy); copy = container_dictionary_decode(&a); assert(copy); orwv_free(copy);
+    assert(missing->type == ORWV_ARRAY && !orwv_count(missing));
+    orwv_free(missing); orwv_free(value); free(a.data); free(b.data);
+    OrwvValue *array = orwv_array(); StringBuilder encoded = {0};
+    assert(container_value_encode(array, &encoded) && !container_dictionary_decode(&encoded));
+    orwv_free(array); free(encoded.data); encoded = (StringBuilder){0}; assert(!container_dictionary_decode(&encoded));
+    const char *malformed[] = {"", "[]", "{", "{\"a\"", "{\"a\":", "{\"a\":1", "{\"a\":tru}", "{\"a\":01x}", "{a:1}", "{\"a\":\"\\q\"}"};
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(*malformed); i++) assert(!parse(malformed[i]));
+    assert(repaired("plain", 5, "plain") && repaired("", 0, ""));
+    assert(repaired("a\xff" "b", 3, "a\xef\xbf\xbd" "b") && repaired("\xe2\x82", 2, "\xef\xbf\xbd\xef\xbf\xbd"));
+    assert(repaired("\xff\xf0\x9f\x8c\xbf", 5, "\xef\xbf\xbd\xf0\x9f\x8c\xbf"));
+}
 int main(void) {
     Wsl w={0};StorageImage *images=NULL;
     listing="[" IMAGE "]";
@@ -93,17 +138,18 @@ int main(void) {
     listing="[{\"Repository\":\"broken\"}]";definitions="";
     assert(!storage_inventory(&w,RUNTIME_DOCKER,NULL,&images));assert(!images);
     listing=IMAGE; definitions_ok=false;assert(!storage_inventory(&w,RUNTIME_DOCKER,NULL,&images));definitions_ok=true;
-    HttpRequest r=req("{\"runtimeProviderID\":\"docker\",\"images\":[\"ubuntu:latest\"]}");StringBuilder extra={0};
-    assert(!storage_request(&w,&r,"cleanContainerStorage",&extra));assert(!removed);free(extra.data);extra=(StringBuilder){0};
-    r=req("{\"runtimeProviderID\":\"docker\",\"images\":[\"" REF "\"]}");
+    assert(!run(&w,"cleanContainerStorage","docker","ubuntu:latest"));assert(!removed);
     inventory_reads=0;change_on_read=2;
-    assert(storage_request(&w,&r,"cleanContainerStorage",&extra));assert(!removed);assert(strstr(extra.data,"now in use"));free(extra.data);extra=(StringBuilder){0};change_on_read=0;
-    removal_ok=false;assert(storage_request(&w,&r,"cleanContainerStorage",&extra));assert(!removed);assert(strstr(extra.data,"deletion failed"));free(extra.data);extra=(StringBuilder){0};
-    removal_ok=true;assert(storage_request(&w,&r,"cleanContainerStorage",&extra));assert(removed==1);free(extra.data);extra=(StringBuilder){0};
-    assert(storage_request(&w,&r,"cleanContainerBuildCache",&extra));assert(caches==1);free(extra.data);extra=(StringBuilder){0};
-    r=req("{\"runtimeProviderID\":\"wsl.container\",\"images\":[\"" REF "\"]}");
-    assert(!storage_request(&w,&r,"cleanContainerBuildCache",&extra));assert(caches==1);free(extra.data);extra=(StringBuilder){0};
-    assert(storage_request(&w,&r,"cleanContainerStorage",&extra));assert(removed==2);free(extra.data);
+    assert(run(&w,"cleanContainerStorage","docker",REF));assert(!removed);assert(failed_with("now in use"));change_on_read=0;
+    removal_ok=false;assert(run(&w,"cleanContainerStorage","docker",REF));assert(!removed);assert(failed_with("deletion failed"));
+    removal_ok=true;assert(run(&w,"cleanContainerStorage","docker",REF));assert(removed==1);
+    assert(!run(&w,"cleanContainerStorage","docker",NULL));assert(removed==1);
+    assert(run(&w,"cleanContainerBuildCache","docker",NULL));assert(caches==1);
+    assert(!run(&w,"cleanContainerBuildCache","wsl.container",REF));assert(caches==1);
+    assert(run(&w,"cleanContainerStorage","wsl.container",REF));assert(removed==2);
+    assert(!run(&w,"containerStorage","podman",NULL));
+    orwv_free(request);orwv_free(result);
+    test_values();
     assert(storage_owned_reference("outershell/container-base:18"));assert(storage_owned_reference("outershell/container-base:20"));assert(storage_owned_reference("outershell/container-base:21"));assert(storage_owned_reference("outershell/container-base:24"));assert(!storage_owned_reference("outershell/container-base:custom"));assert(!storage_owned_reference("outershell/support:latest"));
     assert(storage_owned_reference("outershell/container-base:17"));assert(!storage_owned_reference("outershell/managed-invalid:latest"));
     Distribution d={&w,RUNTIME_DOCKER,ID};removal_ok=false;assert(!storage_remove_container_image(&d));
@@ -113,6 +159,6 @@ int main(void) {
 with tempfile.TemporaryDirectory(prefix='outer-storage-c-') as temporary:
     directory=Path(temporary)
     path=directory/'test.c'
-    path.write_text(preamble+request+container_string+uuid+arguments+source+main)
-    subprocess.run(['cc','-std=c17','-D_DARWIN_C_SOURCE','-D_POSIX_C_SOURCE=200809L','-Wall','-Wextra','-Werror','-Wno-unused-function','-I',str(root),str(path),str(root/'Backend/OuterShellBuffer.c'),'-o',str(directory/'test')],check=True)
+    path.write_text(preamble+value+uuid+arguments+source+main)
+    subprocess.run(['cc','-std=c17','-D_DARWIN_C_SOURCE','-D_POSIX_C_SOURCE=200809L','-Wall','-Wextra','-Werror','-Wno-unused-function','-fsanitize=address,undefined','-I',str(root),str(path),str(root/'Backend/OuterShellBuffer.c'),'-o',str(directory/'test')],check=True)
     subprocess.run([str(directory/'test')],check=True)

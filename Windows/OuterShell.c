@@ -3,7 +3,7 @@
 #include "Icons.h"
 #include "NativeRegistry.c"
 #include "../Backend/EndpointNames.h"
-#include "../Backend/OuterShellLayout.h"
+#include "../Backend/OuterShellLayoutLegacy.h"
 #include <shlobj.h>
 
 static const char *shell_id = "org.outershell.OuterShell", *files_id = "org.outershell.Files";
@@ -515,16 +515,18 @@ static StringBuilder layout(ShellHost *s, HttpRequest *r, int *status) {
     RegistryResourceRecord *resource = registry_store_find_resource(&store, "outerloop.home.layout");
     StringBuilder current = {0};
     if (resource) {
-        if (!layout_document_valid((const char *)resource->data, resource->data_length)) {
+        const char *saved = (const char *)resource->data;
+        bool loaded = layout_is_legacy(saved, resource->data_length)
+            ? layout_convert_legacy(saved, resource->data_length, &current)
+            : layout_document_valid(saved, resource->data_length) &&
+                sb_append_n(&current, saved, resource->data_length);
+        if (!loaded) {
             store_close(s, &store, false);
-            return current;
+            free(current.data);
+            return (StringBuilder){0};
         }
-        if (!sb_append_n(&current, (const char *)resource->data, resource->data_length))
-            ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
     } else {
-        current = payload(16);
-        memcpy(current.data, "OSLAY001", 8);
-        if (!sb_append(&current, "{\"version\":1,\"pins\":{},\"order\":{},\"groups\":[],\"names\":{}}"))
+        if (!layout_append_empty(&current))
             ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
     }
     bool commit = false, ok = true;
@@ -552,6 +554,9 @@ static StringBuilder layout(ShellHost *s, HttpRequest *r, int *status) {
         changed(s);
     return current;
 }
+/* Outerframe startup data: a little-endian UInt32 of flags. Other platforms send none. */
+enum { OUTER_SHELL_CONFIGURATION_WINDOWS_HOST = 1 };
+
 static bool serve_outerframe(ShellHost *s, Connection *c, const HttpRequest *r) {
     bool navigator = !strcmp(r->path, "/") || !strcmp(r->path, "/apps") ||
                      !strcmp(r->path, "/backends") || !strcmp(r->path, "/new") ||
@@ -584,16 +589,15 @@ static bool serve_outerframe(ShellHost *s, Connection *c, const HttpRequest *r) 
         snprintf(arm_url, sizeof(arm_url), "%s/macos-arm", url);
         snprintf(x86_url, sizeof(x86_url), "%s/macos-x86", url);
         if (navigator) {
-            const char *json = "{\"hostPlatform\":\"windows\",\"backendsAPIPath\":\"/api/backends\",\"logsAPIPath\":\"/api/logs\",\"controlAPIPath\":\"/api/control\",\"createAPIPath\":\"/api/create\",\"filePickerAPIPath\":\"/api/file-picker\"}";
             StringBuilder descriptor = payload(40);
             memcpy(descriptor.data, "OUTR", 4);
             payload_u32(&descriptor, 4, 1);
             payload_u64(&descriptor, 8, 40);
             payload_u64(&descriptor, 16, strlen(url));
             payload_u64(&descriptor, 24, 40 + strlen(url));
-            payload_u64(&descriptor, 32, strlen(json));
+            payload_u64(&descriptor, 32, 4);
             sb_append(&descriptor, url);
-            sb_append(&descriptor, json);
+            layout_append_u32(&descriptor, OUTER_SHELL_CONFIGURATION_WINDOWS_HOST);
             http_send(c, r, 200, "application/vnd.outerframe", descriptor.data, descriptor.length);
             free(descriptor.data);
         } else if (!strcmp(r->path, url)) {

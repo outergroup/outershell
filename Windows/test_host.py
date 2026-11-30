@@ -152,8 +152,7 @@ with tempfile.TemporaryDirectory(prefix='outer-c-test-') as temporary:
         assert version == 1 and offset == 40 and data_offset == offset + length
         assert len(descriptor) == data_offset + data_length
         bundle = descriptor[offset:offset + length].decode()
-        assert json.loads(descriptor[data_offset:])['backendsAPIPath'] == '/api/backends'
-        assert json.loads(descriptor[data_offset:])['hostPlatform'] == 'windows'
+        assert struct.unpack('<I', descriptor[data_offset:]) == (1,)
         snapshot_status, snapshot = request(pipe, '/api/container-snapshot')
         codec = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'Resources' / 'outershell-container-provider'))
         assert snapshot_status == 200 and codec['offset_archive_decode'](snapshot)['hostPlatform'] == 'windows'
@@ -172,12 +171,12 @@ with tempfile.TemporaryDirectory(prefix='outer-c-test-') as temporary:
         assert duplicate.returncode != 0
         assert request(pipe, '/api/backends')[0] == 200
         status, layout = request(pipe, '/api/layout')
-        assert status == 200 and layout.startswith(b'OSLAY001')
-        document = layout[:16] + json.dumps({'version': 1, 'pins': {}, 'order': {}, 'groups': [], 'names': {'test': 'C'}}).encode()
+        assert status == 200 and layout.startswith(b'OSLAY002')
+        document = layout[:16] + bytes(12) + struct.pack('<II', 1, 4) + b'test' + struct.pack('<I', 1) + b'C'
         status, updated = request(pipe, '/api/layout', document, 'POST')
         assert status == 200 and struct.unpack_from('<Q', updated, 8)[0] == struct.unpack_from('<Q', layout, 8)[0] + 1
         assert request(pipe, '/api/layout', document, 'POST') == (409, updated)
-        assert request(pipe, '/api/layout', b'OSLAY001' + bytes(8) + b'{broken}', 'POST')[0] == 400
+        assert request(pipe, '/api/layout', b'OSLAY002' + bytes(8) + b'{broken}', 'POST')[0] == 400
         assert request(pipe, '/api/control?serviceID=org.outershell.Files&operation=stop', method='POST', extra=b'Origin: http://evil.invalid\r\n')[0] == 403
         assert request(pipe, '/api/control')[0] == 405
         status, uninstall = request(pipe, '/api/control?serviceID=org.outershell.OuterShell&operation=uninstallOuterShell&scope=user', method='POST')

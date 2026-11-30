@@ -1267,15 +1267,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         guard FileManager.default.fileExists(atPath: path) else { return [:] }
         do {
             let data = try Data(contentsOf: URL(fileURLWithPath: path))
-            guard data.count >= 18, data.prefix(8) == Data("OSLAY001".utf8),
-                  let layout = try JSONSerialization.jsonObject(with: data.dropFirst(16)) as? [String: Any] else {
-                NSLog("Could not read endpoint names from %@: unrecognized layout record", path)
-                return [:]
-            }
-            return (layout["names"] as? [String: Any] ?? [:]).compactMapValues { value in
-                guard let name = value as? String, !name.isEmpty else { return nil }
-                return name
-            }
+            return try OverviewLayout.decode(data).0.names.filter { !$0.value.isEmpty }
         } catch {
             NSLog("Could not read endpoint names from %@: %@", path, error.localizedDescription)
             return [:]
@@ -1283,15 +1275,10 @@ final class SafeSpaceManager: @unchecked Sendable {
     }
 
     private func containerEndpointLayoutKey(workspaceID: String, app: [String: Any]) -> String? {
-        func encode(_ values: [Any]) -> String? {
-            guard let data = try? JSONSerialization.data(withJSONObject: values,
-                                                         options: [.fragmentsAllowed, .withoutEscapingSlashes]) else { return nil }
-            return String(data: data, encoding: .utf8)
-        }
-        guard let serviceID = app["serviceID"] as? String,
-              let frontend = encode([app["frontendID"] as? String ?? "", app["socketPath"] as? String ?? "",
-                                     app["url"] as? String ?? "", 0]) else { return nil }
-        return encode(["container", workspaceID.lowercased(), serviceID, frontend])
+        guard let serviceID = app["serviceID"] as? String else { return nil }
+        return OverviewLayout.key(["container", workspaceID.lowercased(), serviceID,
+                                   app["frontendID"] as? String ?? "", app["socketPath"] as? String ?? "",
+                                   app["url"] as? String ?? ""])
     }
 
     private func publishEndpointNames(_ workspaces: [[String: Any]]) throws {

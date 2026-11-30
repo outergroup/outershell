@@ -243,8 +243,8 @@ static bool admin_commands_request(ShellHost *s, Connection *c, HttpRequest *r) 
     if (strcmp(r->path, "/api/admin-commands")) return false;
     bool local = admin_local_client(c);
     if (!strcmp(r->method, "GET")) {
-        const char *body = local ? "{\"localSetup\":true}" : "{\"localSetup\":false}";
-        http_send(c, r, 200, "application/json", body, strlen(body));
+        unsigned char flags = local ? 1 : 0;
+        http_send(c, r, 200, "application/octet-stream", &flags, sizeof(flags));
         return true;
     }
     if (strcmp(r->method, "POST")) { http_text(c, r, 405, "Unsupported method."); return true; }

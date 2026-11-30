@@ -9,7 +9,7 @@ let server = {revision: 0n, layout: {}}, outage = false, conflict = false;
 function client() {
   const state = {groupPins:{},endpointOrder:{},groupOrder:[],endpointNames:{},layoutReady:false,layoutRevision:0n};
   const errors = [];
-  const context = {state, decoder:new TextDecoder(),TextDecoder,TextEncoder,Uint8Array,DataView,JSON,console,AbortController,
+  const context = {state, decoder:new TextDecoder(),TextDecoder,TextEncoder,Uint8Array,DataView,JSON,console,AbortController,startRefreshTimeout:()=>0,window:{clearTimeout(){}},Object,
 
     render(){},updateStatus(){},clearRefreshFailure(){},reportRefreshFailure:(key,error)=>errors.push(error.message),toast:message=>errors.push(message)};
   Object.defineProperty(context, "localStorage", {get(){throw new Error("Browser storage must not be accessed");}});

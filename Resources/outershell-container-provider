@@ -2841,22 +2841,51 @@ def layout_endpoint_names():
         print(f"Could not read endpoint names from {path}: {error}", file=sys.stderr)
         return {}
     try:
-        if len(data) < 18 or data[:8] != b"OSLAY001":
-            raise ValueError("unrecognized layout record")
-        names = json.loads(data[16:].decode()).get("names", {})
-    except (ValueError, AttributeError) as error:
+        names = decode_layout_names(data)
+    except (ValueError, struct.error) as error:
         print(f"Could not read endpoint names from {path}: {error}", file=sys.stderr)
         return {}
-    if not isinstance(names, dict):
-        return {}
-    return {key: value for key, value in names.items() if isinstance(value, str) and value}
+    return {key: value for key, value in names.items() if value}
+
+
+def decode_layout_names(data):
+    if data[:8] != b"OSLAY002":
+        raise ValueError("unrecognized layout record")
+    offset = 16
+
+    def number():
+        nonlocal offset
+        offset += 4
+        return struct.unpack_from("<I", data, offset - 4)[0]
+
+    def string():
+        nonlocal offset
+        length = number()
+        if len(data) - offset < length:
+            raise ValueError("truncated layout record")
+        offset += length
+        return data[offset - length:offset].decode()
+
+    for _ in range(2):
+        for _ in range(number()):
+            string()
+            for _ in range(number()):
+                string()
+    for _ in range(number()):
+        string()
+    names = {}
+    for _ in range(number()):
+        key = string()
+        names[key] = string()
+    if offset != len(data):
+        raise ValueError("unexpected data after layout record")
+    return names
 
 
 def container_endpoint_layout_key(workspace, app):
-    def encode(value):
-        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-    frontend = encode([app.get("frontendID") or "", app.get("socketPath") or "", app.get("url") or "", 0])
-    return encode(["container", str(workspace["id"]).lower(), app["serviceID"], frontend])
+    fields = ["container", str(workspace["id"]).lower(), app["serviceID"],
+              app.get("frontendID") or "", app.get("socketPath") or "", app.get("url") or ""]
+    return "".join(f"{len(field.encode())}:{field}" for field in fields)
 
 
 def publish_endpoint_names(workspaces):

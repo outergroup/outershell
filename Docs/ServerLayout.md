@@ -12,14 +12,25 @@ that daemon share a layout, including its view of root services and containers.
 compare-and-swap revision. Both are proxied to outershelld (UI route IDs 11 and 12).
 The content type is `application/octet-stream`; the format is:
 
-- Bytes 0–7: ASCII `OSLAY001`.
+- Bytes 0–7: ASCII `OSLAY002`.
 - Bytes 8–15: unsigned 64-bit little-endian revision.
-- Remaining bytes: a UTF-8 JSON object, maximum total record size 256 KiB.
+- Remaining bytes: four sections in order, with nothing after them.
 
-GET on an uninitialized server returns revision 0 and `{}`. POST must supply the
-revision it read. A successful write increments the revision and returns the new
-record. A stale write returns HTTP 409 without modifying storage. Invalid framing,
-JSON, encoding, excessive nesting, or size returns 400. Storage failures and
+The maximum total record size is 256 KiB. Integers are little-endian. A `string`
+is a `UInt32` byte length followed by that many bytes of UTF-8 without NUL. A
+`list` is a `UInt32` count followed by that many strings.
+
+```text
+pins:   UInt32 count, then for each group: string group ID, list of endpoint keys
+order:  UInt32 count, then for each group: string group ID, list of endpoint keys
+groups: list of group IDs
+names:  UInt32 count, then for each endpoint: string endpoint key, string display name
+```
+
+GET on an uninitialized server returns revision 0 and four empty sections (32
+bytes in all). POST must supply the revision it read. A successful write
+increments the revision and returns the new record. A stale write returns HTTP 409 without modifying storage. Invalid framing,
+encoding, or size returns 400. Storage failures and
 corrupted existing records return 500; corrupt records are never reset silently.
 
 Clients normally don't GET the layout. Every `/api/events` response that sets the
@@ -27,23 +38,19 @@ overview-changed flag also carries the current layout record, so watching client
 receive layout changes as notifications. GET remains for recovery, such as after a
 409 or when an events response could not include the record.
 
-The web layout schema (version 1) is:
+Group IDs are `user`, `root`, and `container:<workspace-id>`. An endpoint key is a
+sequence of fields, each written as its UTF-8 byte length in decimal, a colon, and
+the field's text, with no separators (for example `4:host4:user11:com.example`…):
 
-```json
-{
-  "version": 1,
-  "pins": { "user": ["endpoint-key"] },
-  "order": { "user": ["another-endpoint-key"] },
-  "groups": ["container:workspace-id", "user", "root"],
-  "names": { "endpoint-key": "Display name" }
-}
+```text
+host endpoint:      "host", scope, service ID, frontend ID (or its URL when it has no ID)
+container endpoint: "container", workspace ID, service ID, frontend ID, socket path, URL
 ```
 
-Group IDs are `user`, `root`, and `container:<workspace-id>`. Endpoint keys reuse
-the stable JSON-encoded identities in `hostBookmarkKey` and
-`containerBookmarkKey`; container keys use internal frontend identities, not
-transient host relay addresses. These historical helper names do not imply a
-favorites feature.
+Container keys use internal frontend identities, not transient host relay
+addresses. Clients compare keys as whole strings and never parse them. The web
+client builds them in `hostBookmarkKey` and `containerBookmarkKey`, historical
+names that do not imply a favorites feature.
 
 Array position is the ordinal. A missing pin list uses the Files/Top defaults;
 an empty list explicitly pins nothing. Unlisted endpoints/cards follow saved
@@ -51,8 +58,15 @@ entries in discovery order. The lists are small, so replacing an ordered array
 is simpler than floating-point ranks, which eventually require rebalancing.
 Missing endpoints are omitted from display without discarding saved preferences.
 
-The daemon validates framing, encoding, and JSON syntax; the web client validates
-the versioned layout schema. Other API clients must preserve the same schema.
+The daemon validates the whole record, including every string's encoding.
+
+Records written before this format have the magic `OSLAY001` and a JSON body with
+JSON endpoint keys. outershelld converts such a file when it starts, and the
+Windows host converts the registry resource as it reads it. The revision is kept.
+A record that cannot be converted is left unchanged. The conversion is in
+`Backend/OuterShellLayoutLegacy.h`, and nothing else reads that format. Versions
+of Outer Shell that predate it treat a converted record as corrupt.
+
 The daemon writes `<registry-path>.layout` under an advisory lock, with mode 0600,
 a temporary file, fsync, atomic rename, and directory fsync. No SQLite dependency
 is introduced. Include this sidecar in backups of the registry.

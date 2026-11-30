@@ -2,7 +2,7 @@
 #include "AppProcess.h"
 #include "Icons.h"
 #include "../Backend/EndpointNames.h"
-#include "../Backend/OuterShellLayout.h"
+#include "../Backend/OuterShellJSON.h"
 #include "../Resources/ContainerHelper.h"
 #include <bcrypt.h>
 #include <shlobj.h>
@@ -13,6 +13,7 @@
 
 #define WSL_LIMIT (4u * 1024u * 1024u)
 #define WSL_BRIDGE "/usr/local/bin/outershell-socket-bridge"
+struct OrwvValue;
 typedef struct {
     HANDLE process, cancel;
     Connection input, output;
@@ -39,7 +40,7 @@ struct Distribution {
     ContainerRuntime container;
     unsigned cpus, memory_mb;
     char *runtime_id;
-    StringBuilder apps;
+    struct OrwvValue *apps;
     StringBuilder endpoint_names;
     Child keepalive;
 };
@@ -65,43 +66,6 @@ static void append(StringBuilder *b, const char *text) {
 static void bytes(StringBuilder *b, const void *text, size_t length) {
     if (!sb_append_n(b, text, length))
         ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
-}
-static void json_string(StringBuilder *b, const char *text) {
-    append(b, "\"");
-    for (const unsigned char *p = (const unsigned char *)text; *p; p++) {
-        char escape[7];
-        if (*p == '"' || *p == '\\') {
-            escape[0] = '\\';
-            escape[1] = (char)*p;
-            escape[2] = 0;
-            append(b, escape);
-        } else if (*p < 32) {
-            snprintf(escape, sizeof(escape), "\\u%04x", *p);
-            append(b, escape);
-        } else
-            bytes(b, p, 1);
-    }
-    append(b, "\"");
-}
-static void field(StringBuilder *b, const char *name, const char *value) {
-    json_string(b, name);
-    append(b, ":");
-    json_string(b, value);
-}
-static void json_base64(StringBuilder *json, StringBuilder data) {
-    static const char alphabet[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    append(json, "\"");
-    for (size_t i = 0; i < data.length; i += 3) {
-        unsigned a = (unsigned char)data.data[i];
-        unsigned b = i + 1 < data.length ? (unsigned char)data.data[i + 1] : 0;
-        unsigned c = i + 2 < data.length ? (unsigned char)data.data[i + 2] : 0;
-        char encoded[] = {alphabet[a >> 2], alphabet[((a & 3) << 4) | (b >> 4)],
-                          i + 1 < data.length ? alphabet[((b & 15) << 2) | (c >> 6)] : '=',
-                          i + 2 < data.length ? alphabet[c & 63] : '='};
-        bytes(json, encoded, sizeof(encoded));
-    }
-    append(json, "\"");
 }
 static void quote_argument(StringBuilder *b, const char *value) {
     if (*value && !strpbrk(value, " \t\r\n\"")) {
@@ -851,25 +815,26 @@ static bool serve_guest_backends(Endpoint *endpoint, Connection *client) {
     http_free(&request);
     return true;
 }
-static bool app_list(Distribution *d, StringBuilder *json) {
+#include "ContainerValue.inc"
+
+static OrwvValue *app_list(Distribution *d) {
     StringBuilder response = {0};
     if (!(d->container ? container_ui(d, 1, "", &response) : guest_http(d, "GET", "/api/backends", &response)) || response.length < 12 ||
         reference(response, 0).length) {
         free(response.data);
-        return false;
+        return NULL;
     }
     uint32_t count = read_uint32_le((unsigned char *)response.data + 8);
     if (count > 256 || response.length < 12 + (size_t)count * 8) {
         free(response.data);
-        return false;
+        return NULL;
     }
     EnterCriticalSection(&d->owner->gate);
     for (Endpoint *e = d->owner->endpoints; e; e = e->next)
         if (e->distribution == d)
             e->enabled = false;
     StringBuilder names = {0};
-    append(json, "[");
-    size_t added = 0;
+    OrwvValue *list = orwv_array();
     for (uint32_t i = 0; i < count; i++) {
         StringBuilder backend = reference(response, 12 + i * 8);
         if (backend.length < 84)
@@ -897,37 +862,25 @@ static bool app_list(Distribution *d, StringBuilder *json) {
                 if (connectable)
                     endpoint_name_append(&names, "pipe", endpoint->pipe, 0, d->name,
                                          name);
-                if (added++)
-                    append(json, ",");
-                append(json, "{");
-                field(json, "serviceID", service);
-                append(json, ",");
-                field(json, "frontendID", id);
-                append(json, ",");
-                field(json, "displayName", name);
-                append(json, ",");
-                field(json, "socketPath", socket);
-                append(json, ",");
-                field(json, "externalSocketPath", endpoint->pipe);
-                append(json, ",");
-                field(json, "url", url);
-                append(json, ",");
-                field(json, "userName", system ? "root" : d->user);
-                append(json, ",");
-                field(json, "serviceScope", system ? "system" : "user");
+                uint32_t flags = read_uint32_le((unsigned char *)app.data + 60);
+                OrwvValue *value = orwv_dictionary();
+                container_set_text(value, "serviceID", service);
+                container_set_text(value, "frontendID", id);
+                container_set_text(value, "displayName", name);
+                container_set_text(value, "socketPath", socket);
+                container_set_text(value, "externalSocketPath", endpoint->pipe);
+                container_set_text(value, "url", url);
+                container_set_text(value, "userName", system ? "root" : d->user);
+                container_set_text(value, "serviceScope", system ? "system" : "user");
                 StringBuilder icon = reference(app, 32), discovered = {0};
                 if (!icon.length && icons_endpoint(endpoint->pipe, NULL, 0, &discovered)) icon = discovered;
-                if (icon.length && icon.length <= 512 * 1024 &&
-                    !(read_uint32_le((unsigned char *)app.data + 60) & 2)) {
-                    append(json, ",\"iconData\":");
-                    json_base64(json, icon);
-                }
+                if (icon.length && icon.length <= 512 * 1024 && !(flags & 2))
+                    container_set(value, "iconData", orwv_data(icon.data, icon.length));
                 free(discovered.data);
-                append(json, ",\"iconPath\":\"\",\"publishedPort\":0,\"isRunning\":");
-                append(json, (read_uint32_le((unsigned char *)app.data + 60) & 1)
-                                 ? "true"
-                                 : "false");
-                append(json, "}");
+                container_set_text(value, "iconPath", "");
+                container_set_number(value, "publishedPort", 0);
+                container_set_flag(value, "isRunning", flags & 1);
+                orwv_array_append(list, value);
             }
             free(socket);
             free(name);
@@ -936,12 +889,11 @@ static bool app_list(Distribution *d, StringBuilder *json) {
         }
         free(service);
     }
-    append(json, "]");
     free(d->endpoint_names.data);
     d->endpoint_names = names;
     LeaveCriticalSection(&d->owner->gate);
     free(response.data);
-    return true;
+    return list;
 }
 static char *registry_string(HKEY key, const wchar_t *name) {
     DWORD bytes_count = 0;
@@ -1051,12 +1003,13 @@ static void discover_impl(Wsl *w) {
                 d->user = win_strdup(user.data);
             }
             free(user.data);
-            StringBuilder apps = {0};
-            if (app_list(d, &apps)) {
-                free(d->apps.data);
+            OrwvValue *apps = app_list(d);
+            if (apps) {
+                EnterCriticalSection(&w->gate);
+                orwv_free(d->apps);
                 d->apps = apps;
-            } else
-                free(apps.data);
+                LeaveCriticalSection(&w->gate);
+            }
         }
         free(name);
         free(id);
@@ -1068,61 +1021,59 @@ static void discover_impl(Wsl *w) {
     discover_containers(w, RUNTIME_DOCKER);
     publish_snapshot(w);
 }
+static OrwvValue *distribution_snapshot(Distribution *d) {
+    OrwvValue *snapshot = orwv_dictionary();
+    container_set_text(snapshot, "id", d->id);
+    container_set_text(snapshot, "name", d->name);
+    container_set_text(snapshot, "userName", d->user);
+    container_set_text(snapshot, "state", d->running ? "running" : "stopped");
+    container_set_text(snapshot, "runtimeKind", "wsl");
+    container_set_text(snapshot, "managementKind", "attached");
+    container_set_flag(snapshot, "ownsContainer", false);
+    container_set_number(snapshot, "cpus", 0);
+    container_set_number(snapshot, "memoryInMB", 0);
+    container_set_text(snapshot, "shellCommand", "");
+    container_set(snapshot, "runtime", container_runtime_description("wsl", "WSL", "wsl"));
+    container_set(snapshot, "capabilities", container_capabilities(false, false));
+    container_set(snapshot, "outerShellSupport", container_support(
+        d->apps ? "available" : "unknown",
+        d->apps ? "" : d->running ? "Outer Shell support is not responding in this distribution."
+                                  : "Start this distribution to discover its apps."));
+    container_set(snapshot, "apps", d->apps ? container_copy(d->apps) : orwv_array());
+    container_set(snapshot, "commands", orwv_array());
+    container_set(snapshot, "mounts", orwv_array());
+    container_set(snapshot, "persistentData", orwv_array());
+    return snapshot;
+}
 static void publish_snapshot(Wsl *w) {
-    StringBuilder snapshot = {0}, names = {0};
+    StringBuilder encoded = {0}, names = {0};
     append(&names, "outerssh-endpoints-v2\n");
-    append(&snapshot, "{\"hostPlatform\":\"windows\",\"providers\":[");
-    container_provider(w, &snapshot, RUNTIME_WSLC);
-    append(&snapshot, ",");
-    container_provider(w, &snapshot, RUNTIME_DOCKER);
-    append(&snapshot, "],\"workspaces\":[");
-    size_t count = 0;
+    OrwvValue *snapshot = orwv_dictionary(), *providers = orwv_array(), *workspaces = orwv_array();
+    container_set_text(snapshot, "hostPlatform", "windows");
+    orwv_array_append(providers, container_provider(w, RUNTIME_WSLC));
+    orwv_array_append(providers, container_provider(w, RUNTIME_DOCKER));
     EnterCriticalSection(&w->gate);
     for (Distribution *d = w->distributions; d; d = d->next) {
         if (!d->present)
             continue;
         if (d->running && d->endpoint_names.data) bytes(&names, d->endpoint_names.data, d->endpoint_names.length);
-        if (count++)
-            append(&snapshot, ",");
-        if (d->container) {
-            container_snapshot(d, &snapshot);
-            continue;
-        }
-        append(&snapshot, "{");
-        field(&snapshot, "id", d->id);
-        append(&snapshot, ",");
-        field(&snapshot, "name", d->name);
-        append(&snapshot, ",");
-        field(&snapshot, "userName", d->user);
-        append(&snapshot, ",");
-        field(&snapshot, "state", d->running ? "running" : "stopped");
-        append(&snapshot, ",\"runtimeKind\":\"wsl\",\"managementKind\":\"attached\","
-                          "\"ownsContainer\":false,\"cpus\":0,\"memoryInMB\":0,\"shellCommand\":\"\","
-                          "\"runtime\":{\"providerID\":\"wsl\",\"providerName\":\"WSL\","
-                          "\"operatingSystemName\":\"Linux\",\"operatingSystemVersion\":\"\","
-                          "\"architecture\":\"\",\"isolationKind\":\"wsl\",\"isolationName\":\"\"},"
-                          "\"capabilities\":{\"supportsApps\":true,\"supportsShell\":false,"
-                          "\"supportsDefinitions\":false,\"supportsMounts\":false,\"supportsLiveMounts\":false},"
-                          "\"outerShellSupport\":{");
-        field(&snapshot, "status", d->apps.data ? "available" : "unknown");
-        append(&snapshot, ",");
-        field(&snapshot, "detail",
-              d->apps.data ? ""
-              : d->running ? "Outer Shell support is not responding in this distribution."
-                           : "Start this distribution to discover its apps.");
-        append(&snapshot, "},\"apps\":");
-        append(&snapshot, d->apps.data ? d->apps.data : "[]");
-        append(&snapshot, ",\"commands\":[],\"mounts\":[],\"persistentData\":[]}");
+        orwv_array_append(workspaces, d->container ? container_snapshot(d) : distribution_snapshot(d));
     }
-    append(&snapshot, "]}");
-    if (!w->snapshot.data || strcmp(w->snapshot.data, snapshot.data)) {
+    container_set(snapshot, "providers", providers);
+    container_set(snapshot, "workspaces", workspaces);
+    if (!container_value_encode(snapshot, &encoded)) {
+        fprintf(stderr, "Could not encode the container snapshot.\n");
+    } else if (!w->snapshot.data || w->snapshot.length != encoded.length ||
+               memcmp(w->snapshot.data, encoded.data, encoded.length)) {
         free(w->snapshot.data);
-        w->snapshot = snapshot;
+        w->snapshot = encoded;
+        encoded = (StringBuilder){0};
         w->version++;
-    } else
-        free(snapshot.data);
+    }
     WakeAllConditionVariable(&w->ready);
     LeaveCriticalSection(&w->gate);
+    orwv_free(snapshot);
+    free(encoded.data);
     if (!win_publish_endpoint_names("outershell-containers", &names))
         fprintf(stderr, "Could not publish container endpoint names.\n");
     free(names.data);
@@ -1200,7 +1151,7 @@ void wsl_stop(Wsl *w) {
         free(d->name);
         free(d->user);
         free(d->build_context);
-        free(d->apps.data);
+        orwv_free(d->apps);
         free(d);
     }
     if (w->job)
@@ -1224,89 +1175,14 @@ uint64_t wsl_version(Wsl *w) {
     LeaveCriticalSection(&w->gate);
     return version;
 }
-static char *request_string(const HttpRequest *request, const char *name) {
-    const unsigned char *cursor = (const unsigned char *)request->body.data;
-    const unsigned char *end = cursor + request->body.length;
-    layout_json_space(&cursor, end);
-    if (cursor == end || *cursor++ != '{')
-        return NULL;
-    while (cursor < end) {
-        layout_json_space(&cursor, end);
-        const unsigned char *key = cursor;
-        if (!layout_json_string(&cursor, end))
-            return NULL;
-        size_t length = (size_t)(cursor - key);
-        bool match = length == strlen(name) + 2 && !memcmp(key + 1, name, length - 2);
-        layout_json_space(&cursor, end);
-        if (cursor == end || *cursor++ != ':')
-            return NULL;
-        layout_json_space(&cursor, end);
-        const unsigned char *start = cursor;
-        if (!layout_json_value(&cursor, end, 0))
-            return NULL;
-        if (match) {
-            if (*start != '"')
-                return NULL;
-            StringBuilder result = {0};
-            for (const unsigned char *p = start + 1; p < cursor - 1; p++) {
-                unsigned char c = *p;
-                if (c == '\\') {
-                    c = *++p;
-                    if (c == 'u') {
-                        unsigned value = 0;
-                        for (unsigned i = 0; i < 4; i++) {
-                            c = *++p;
-                            value =
-                                value * 16 + (c <= '9' ? c - '0' : (unsigned)tolower(c) - 'a' + 10);
-                        }
-                        wchar_t wide[2] = {(wchar_t)value, 0};
-                        int units = 1;
-                        if (value >= 0xd800 && value <= 0xdbff && p + 6 < cursor - 1 && p[1] == '\\' && p[2] == 'u') {
-                            unsigned low = 0; p += 2;
-                            for (unsigned i = 0; i < 4; i++) { unsigned char digit = *++p; low = low * 16 + (digit <= '9' ? digit - '0' : (unsigned)tolower(digit) - 'a' + 10); }
-                            if (low < 0xdc00 || low > 0xdfff) { free(result.data); return NULL; }
-                            wide[1] = (wchar_t)low; units = 2;
-                        }
-                        char utf8[8];
-                        int length = value ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, units, utf8, sizeof(utf8), NULL, NULL) : 0;
-                        if (!length) { free(result.data); return NULL; }
-                        bytes(&result, utf8, (size_t)length);
-                        continue;
-                    } else if (c == 'n') c = '\n';
-                    else if (c == 'r') c = '\r';
-                    else if (c == 't') c = '\t';
-                    else if (c == 'b') c = '\b';
-                    else if (c == 'f') c = '\f';
-                    else if (c != '"' && c != '\\' && c != '/') {
-                        free(result.data);
-                        return NULL;
-                    }
-                }
-                bytes(&result, &c, 1);
-            }
-            if (!result.data)
-                append(&result, "");
-            return result.data;
-        }
-        layout_json_space(&cursor, end);
-        if (cursor == end || *cursor++ != ',')
-            break;
-    }
-    return NULL;
-}
 static void send_snapshot(Wsl *w, Connection *c, HttpRequest *r) {
     wsl_version(w);
-    EnterCriticalSection(&w->gate);
-    const char *json = w->snapshot.data ? w->snapshot.data : "{\"hostPlatform\":\"windows\",\"providers\":[],\"workspaces\":[]}";
-    char *copy = win_strdup(json);
-    LeaveCriticalSection(&w->gate);
     StringBuilder snapshot = {0};
-    if (container_value_encode(copy, &snapshot))
+    if (container_current_snapshot(w, &snapshot))
         http_send(c, r, 200, "application/octet-stream", snapshot.data, snapshot.length);
     else
         http_text(c, r, 503, "Container discovery failed. Retrying…");
     free(snapshot.data);
-    free(copy);
 }
 static const char *const container_operations[] = {
     "list", "checkRuntimes", "containerStorage", "cleanContainerStorage", "cleanContainerBuildCache",
@@ -1323,42 +1199,27 @@ static bool container_message_reference(const HttpRequest *r, size_t at, const u
     *data = body + offset;
     return true;
 }
-static bool container_message_request(HttpRequest *r) {
+static bool container_message_request(const HttpRequest *r, const char **operation_name, char **workspace_id,
+                                      OrwvValue **arguments) {
     const unsigned char *body = (const unsigned char *)r->body.data;
     if (r->body.length < 24 || read_uint16_le(body) != 35) return false;
     uint16_t operation = read_uint16_le(body + 2);
-    const unsigned char *id = NULL, *arguments = NULL;
-    uint32_t id_length = 0, arguments_length = 0;
+    const unsigned char *id = NULL, *encoded = NULL;
+    uint32_t id_length = 0, encoded_length = 0;
     if (operation >= sizeof(container_operations) / sizeof(*container_operations) ||
         !container_message_reference(r, 8, &id, &id_length) || id_length > 64 ||
-        !container_message_reference(r, 16, &arguments, &arguments_length))
+        !container_message_reference(r, 16, &encoded, &encoded_length))
         return false;
-    StringBuilder json = {0}, decoded = {0};
-    if (arguments_length) {
-        StringBuilder encoded = {(char *)arguments, arguments_length, 0};
-        if (!container_value_decode(&encoded, &decoded) || !decoded.data || decoded.data[0] != '{') {
-            free(decoded.data);
-            return false;
-        }
-    }
-    append(&json, "{");
-    field(&json, "operation", container_operations[operation]);
+    StringBuilder archive = {(char *)encoded, encoded_length, 0};
+    *arguments = encoded_length ? container_dictionary_decode(&archive) : orwv_dictionary();
+    if (!*arguments) return false;
+    *operation_name = container_operations[operation];
     if (id_length) {
-        char identifier[65];
-        memcpy(identifier, id, id_length);
-        identifier[id_length] = 0;
-        append(&json, ",");
-        field(&json, "workspaceID", identifier);
-    }
-    if (decoded.data && strcmp(decoded.data, "{}")) {
-        append(&json, ",");
-        append(&json, decoded.data + 1);
+        *workspace_id = win_alloc((size_t)id_length + 1);
+        memcpy(*workspace_id, id, id_length);
     } else {
-        append(&json, "}");
+        *workspace_id = container_string(*arguments, "workspaceID");
     }
-    free(decoded.data);
-    free(r->body.data);
-    r->body = json;
     return true;
 }
 static void container_registry_passthrough(Wsl *w, Connection *c, HttpRequest *r) {
@@ -1496,15 +1357,15 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         container_registry_passthrough(w, c, r);
         return;
     }
-    if (!container_message_request(r)) {
+    const char *operation = NULL;
+    char *id = NULL;
+    OrwvValue *arguments = NULL;
+    if (!container_message_request(r, &operation, &id, &arguments)) {
         container_send_reply(w, c, r, "The container request is invalid.", NULL, false);
         return;
     }
     const char *error = "This container operation is not supported.";
-    char *operation = request_string(r, "operation"), *id = request_string(r, "workspaceID");
     bool ok = false, locked = false;
-    if (!operation || strcmp(r->method, "POST"))
-        goto done;
     if (!strcmp(operation, "list") || !strcmp(operation, "checkRuntimes")) {
         ok = true;
         goto done;
@@ -1512,17 +1373,17 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
     EnterCriticalSection(&w->commands);
     locked = true;
     if (!strcmp(operation, "containerStorage") || !strcmp(operation, "cleanContainerStorage") || !strcmp(operation, "cleanContainerBuildCache")) {
-        StringBuilder extra = {0};
-        if (storage_request(w, r, operation, &extra)) container_extra_response(w, c, r, extra.data);
-        else container_send_reply(w, c, r, "Storage inventory changed or cleanup failed. Refresh storage and check the runtime log before retrying.", NULL, false);
-        free(extra.data); LeaveCriticalSection(&w->commands); free(operation); free(id); return;
+        OrwvValue *result = orwv_dictionary();
+        ok = storage_request(w, arguments, operation, result);
+        container_send_reply(w, c, r, ok ? NULL : "Storage inventory changed or cleanup failed. Refresh storage and check the runtime log before retrying.", ok ? result : NULL, ok);
+        orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
     }
     if (!strcmp(operation, "beginImport") || !strcmp(operation, "cancelImport") || !strcmp(operation, "finishImport")) {
-        container_transfer_operation(w, c, r, operation);
-        LeaveCriticalSection(&w->commands); free(operation); free(id); return;
+        container_transfer_operation(w, c, r, arguments, operation);
+        LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
     }
     if (!strcmp(operation, "create")) {
-        ok = create_container(w, r, &error);
+        ok = create_container(w, arguments, &error);
         goto done;
     }
     EnterCriticalSection(&w->gate);
@@ -1536,28 +1397,27 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         goto done;
     }
     if (d->container && !strcmp(operation, "prepareShare")) {
-        StringBuilder extra = {0};
-        ok = container_share(d, r, &extra);
-        if (ok) container_extra_response(w, c, r, extra.data);
-        else container_send_reply(w, c, r, "Could not share the container. Linked folders and files cannot be included.", NULL, false);
-        free(extra.data); LeaveCriticalSection(&w->commands); free(operation); free(id); return;
+        OrwvValue *result = orwv_dictionary();
+        ok = container_share(d, arguments, result);
+        container_send_reply(w, c, r, ok ? NULL : "Could not share the container. Linked folders and files cannot be included.", ok ? result : NULL, ok);
+        orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
     }
     if (d->container && !strcmp(operation, "appLogs")) {
-        container_logs(d, c, r);
+        container_logs(d, c, r, arguments);
         LeaveCriticalSection(&w->commands);
-        free(operation);
+        orwv_free(arguments);
         free(id);
         return;
     }
     if (d->container && (!strcmp(operation, "updateDockerfile") || !strcmp(operation, "updateContainerConfiguration"))) {
-        ok = container_definition_update(d, r, !strcmp(operation, "updateContainerConfiguration"));
+        ok = container_definition_update(d, arguments, !strcmp(operation, "updateContainerConfiguration"));
         error = "Could not save the definition. Check the Dockerfile, folder paths, environment, and ports.";
         if (ok) publish_snapshot(w);
     } else if (d->container && !strcmp(operation, "rebuild")) {
         ok = container_rebuild(d);
         error = "A rebuild is already running or this container is not managed by Outer Shell.";
     } else if (d->container && !strcmp(operation, "rename")) {
-        char *name = request_string(r, "name");
+        char *name = container_string(arguments, "name");
         if (valid_container_name(name)) {
             ok = container_registry_upsert(d->id, name, d->container, "", 0, 0, 0, CONTAINER_SET_NAME);
             if (ok) {
@@ -1580,9 +1440,9 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
                 free(d->runtime_id); d->runtime_id = win_strdup(""); d->running = false;
                 LeaveCriticalSection(&w->gate);
             }
-            char *config = container_read(d->id, "configuration", container_empty_configuration);
+            OrwvValue *config = container_current_configuration(d->id);
             if (ok) ok = container_volumes_remove(w, d->container, d->id, config);
-            free(config);
+            orwv_free(config);
             if (ok) ok = storage_remove_container_image(d);
             if (ok) {
                 EnterCriticalSection(&w->gate);
@@ -1633,8 +1493,8 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         error = "WSL could not change the distribution state.";
     } else if (!strcmp(operation, "startApp") || !strcmp(operation, "stopApp") ||
                !strcmp(operation, "restartApp")) {
-        char *scope = request_string(r, "serviceScope");
-        char *service = request_string(r, "serviceID");
+        char *scope = container_string(arguments, "serviceScope");
+        char *service = container_string(arguments, "serviceID");
         bool valid = service && service[0] && strlen(service) < 256;
         if (service)
             for (const char *p = service; *p; p++)
@@ -1653,7 +1513,7 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
 done:
     if (locked)
         LeaveCriticalSection(&w->commands);
-    free(operation);
+    orwv_free(arguments);
     free(id);
     if (ok) {
         SetEvent(w->refresh);
@@ -1675,8 +1535,14 @@ int wsl_inspect(void) {
     }
     w->inspect = true;
     discover(w);
-    puts(w->snapshot.data ? w->snapshot.data : "WSL discovery failed.");
     int result = w->snapshot.data ? 0 : 1;
+    if (result) puts("WSL discovery failed.");
+    for (Distribution *d = w->distributions; d; d = d->next) {
+        if (!d->present) continue;
+        printf("%s\t%s\t%s\t%s\t%zu apps\n", d->id, d->name,
+               d->container ? container_provider_id(d->container) : "wsl", d->running ? "running" : "stopped",
+               orwv_count(d->apps));
+    }
     SetEvent(stop);
     wsl_stop(w);
     CloseHandle(stop);

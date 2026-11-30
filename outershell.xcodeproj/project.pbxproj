@@ -28,6 +28,8 @@
 		C011DA7A0000000000000001 /* ContainerRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = C011DA7A0000000000000002 /* ContainerRuntime.swift */; };
 		OA0000000000000000000002 /* OffsetArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = OA0000000000000000000001 /* OffsetArchive.swift */; };
 		OA0000000000000000000003 /* OffsetArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = OA0000000000000000000001 /* OffsetArchive.swift */; };
+		OB0000000000000000000002 /* OverviewLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = OB0000000000000000000001 /* OverviewLayout.swift */; };
+		OB0000000000000000000003 /* OverviewLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = OB0000000000000000000001 /* OverviewLayout.swift */; };
 		SS0000000000000000000001 /* SafeSpaceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = SS0000000000000000000011 /* SafeSpaceManager.swift */; };
 		SS0000000000000000000005 /* SafeSpaceSocketRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = SS0000000000000000000015 /* SafeSpaceSocketRelay.swift */; };
 /* End PBXBuildFile section */
@@ -76,6 +78,7 @@
 		AG0000000000000000000023 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		C011DA7A0000000000000002 /* ContainerRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContainerRuntime.swift; sourceTree = "<group>"; };
 		OA0000000000000000000001 /* OffsetArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OffsetArchive.swift; sourceTree = "<group>"; };
+		OB0000000000000000000001 /* OverviewLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverviewLayout.swift; sourceTree = "<group>"; };
 		SS0000000000000000000011 /* SafeSpaceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafeSpaceManager.swift; sourceTree = "<group>"; };
 		SS0000000000000000000015 /* SafeSpaceSocketRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SafeSpaceSocketRelay.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -200,6 +203,7 @@
 			isa = PBXGroup;
 			children = (
 				OA0000000000000000000001 /* OffsetArchive.swift */,
+				OB0000000000000000000001 /* OverviewLayout.swift */,
 			);
 			path = SharedSwift;
 			sourceTree = "<group>";
@@ -338,6 +342,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				OA0000000000000000000003 /* OffsetArchive.swift in Sources */,
+				OB0000000000000000000003 /* OverviewLayout.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -372,6 +377,7 @@
 				C011DA7A0000000000000001 /* ContainerRuntime.swift in Sources */,
 				SS0000000000000000000005 /* SafeSpaceSocketRelay.swift in Sources */,
 				OA0000000000000000000002 /* OffsetArchive.swift in Sources */,
+				OB0000000000000000000002 /* OverviewLayout.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
