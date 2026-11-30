@@ -118,6 +118,7 @@ outerctl backend upsert \
   [--name <display-name>] \
   [--systemd-unit <unit>] \
   [--launchd-plist <plist-path>] \
+  [--windows-task <task-path>] \
   [--outershell-owns true]
 ```
 
@@ -145,12 +146,16 @@ Flags:
 
 ```text
 0x01 owns platform service-manager entry
+0x04 entry is a portable .outerservice file
+0x08 entry is a Windows Task Scheduler task path
 ```
 
-The platform service-manager entry is a systemd unit name on Linux and a
-launchd plist path on macOS. `outerctl` accepts `--systemd-unit` and
-`--launchd-plist` as command-line spellings, but they encode into the same
-field. Use only the spelling that matches the platform.
+The platform service-manager entry is a systemd unit name on Linux, a launchd
+plist path on macOS, and a full Task Scheduler path such as `\Folder\MyApp` on
+Windows. `outerctl` accepts `--systemd-unit`, `--launchd-plist`, and
+`--windows-task` as command-line spellings, and they encode into the same field.
+Use only the spelling that matches the platform. Windows accepts an entry only
+with flag `0x08`, and other platforms reject that flag.
 
 ### `outerctl backend remove`
 
@@ -199,7 +204,7 @@ Backend row, 36 bytes:
 bytes 0..3:    UInt32 flags
 bytes 4..11:   StringRef32 service id
 bytes 12..19:  StringRef32 display name
-bytes 20..27:  StringRef32 systemd unit name
+bytes 20..27:  StringRef32 systemd unit name or Windows task path
 bytes 28..35:  StringRef32 launchd plist path
 ```
 
@@ -368,6 +373,8 @@ bytes 10..17:  StringRef32 log path
 
 Response: `commandResponse` (`messageType = 100`).
 
+Windows accepts only absolute paths that start with a drive letter.
+
 ### `outerctl log remove`
 
 ```bash
@@ -417,7 +424,7 @@ bytes 8..15:  StringRef32 backend service id
 ## Service Manager Metadata
 
 Service-manager metadata is now stored on the backend row. Prefer
-`backend upsert --systemd-unit` or `backend upsert --launchd-plist` to set it.
+`backend upsert --systemd-unit`, `--launchd-plist`, or `--windows-task` to set it.
 `backend remove` removes the backend row, app rows, log rows, opener rows,
 content-type rows, and service-manager metadata for that backend. Use
 `backend list` to inspect the `unit_name`, `unit_path`, and `owns_unit` fields.

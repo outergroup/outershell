@@ -13,6 +13,20 @@ static BSTR task_string(const char *value) {
     free(wide);
     return result;
 }
+/* Task Scheduler reports a stopped task as ready before its process has exited. */
+static HANDLE task_process(IRegisteredTask *task) {
+    IRunningTaskCollection *instances = NULL;
+    IRunningTask *instance = NULL;
+    DWORD pid = 0;
+    VARIANT index; VariantInit(&index);
+    index.vt = VT_I4; index.lVal = 1;
+    if (SUCCEEDED(IRegisteredTask_GetInstances(task, 0, &instances)) &&
+        SUCCEEDED(IRunningTaskCollection_get_Item(instances, index, &instance)))
+        IRunningTask_get_EnginePID(instance, &pid);
+    if (instance) IRunningTask_Release(instance);
+    if (instances) IRunningTaskCollection_Release(instances);
+    return pid ? OpenProcess(SYNCHRONIZE, FALSE, pid) : NULL;
+}
 HRESULT command_task(const char *name, const char *operation, const char *xml, DWORD *state) {
     HRESULT initialized = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(initialized)) return initialized;
@@ -47,10 +61,14 @@ HRESULT command_task(const char *name, const char *operation, const char *xml, D
         hr = IRegisteredTask_get_State(task, &value);
         if (SUCCEEDED(hr) && state) *state = (DWORD)value;
     } else if (SUCCEEDED(hr)) {
-        bool stop = !strcmp(operation, "stop") || !strcmp(operation, "restart") || !strcmp(operation, "uninstall");
-        bool start = !strcmp(operation, "start") || !strcmp(operation, "restart");
+        bool rerun = !strcmp(operation, "rerun"), remove = !strcmp(operation, "remove"), end = !strcmp(operation, "end");
+        bool run = !strcmp(operation, "run");
+        bool keep_enabled = administrator || run || end || rerun || remove;
+        bool stop = end || rerun || remove || !strcmp(operation, "stop") || !strcmp(operation, "restart") || !strcmp(operation, "uninstall");
+        bool start = run || rerun || !strcmp(operation, "start") || !strcmp(operation, "restart");
         if (stop) {
-            hr = administrator ? S_OK : IRegisteredTask_put_Enabled(task, VARIANT_FALSE);
+            HANDLE process = end || rerun || remove ? task_process(task) : NULL;
+            hr = keep_enabled ? S_OK : IRegisteredTask_put_Enabled(task, VARIANT_FALSE);
             if (SUCCEEDED(hr)) hr = IRegisteredTask_Stop(task, 0);
             if (hr == SCHED_E_TASK_NOT_RUNNING) hr = S_OK;
             else if (hr == S_FALSE) {
@@ -66,13 +84,17 @@ HRESULT command_task(const char *name, const char *operation, const char *xml, D
                 Sleep(50);
             }
             if (SUCCEEDED(hr) && (value == TASK_STATE_RUNNING || value == TASK_STATE_QUEUED)) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (SUCCEEDED(hr) && process && WaitForSingleObject(process, 10000) != WAIT_OBJECT_0) hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (process) CloseHandle(process);
         }
         if (SUCCEEDED(hr) && !strcmp(operation, "enable")) hr = IRegisteredTask_put_Enabled(task, VARIANT_TRUE);
         if (SUCCEEDED(hr) && start) {
-            hr = administrator ? S_OK : IRegisteredTask_put_Enabled(task, VARIANT_TRUE);
-            if (SUCCEEDED(hr)) hr = IRegisteredTask_Run(task, empty, &running);
+            hr = keep_enabled ? S_OK : IRegisteredTask_put_Enabled(task, VARIANT_TRUE);
+            TASK_STATE value = TASK_STATE_UNKNOWN;
+            if (SUCCEEDED(hr) && run) hr = IRegisteredTask_get_State(task, &value);
+            if (SUCCEEDED(hr) && value != TASK_STATE_RUNNING) hr = IRegisteredTask_Run(task, empty, &running);
         }
-        if (SUCCEEDED(hr) && !strcmp(operation, "uninstall")) hr = ITaskFolder_DeleteTask(folder, path, 0);
+        if (SUCCEEDED(hr) && (remove || !strcmp(operation, "uninstall"))) hr = ITaskFolder_DeleteTask(folder, path, 0);
     }
     if (running) IRunningTask_Release(running);
     if (task) IRegisteredTask_Release(task);

@@ -115,6 +115,29 @@ static bool valid_pipe(const char *path) {
     }
     return true;
 }
+static bool valid_task_path(const char *path) {
+    size_t length = strlen(path);
+    if (length < 2 || length > 1024 || path[0] != '\\') return false;
+    for (const char *part = path + 1;;) {
+        size_t size = strcspn(part, "\\");
+        if (!size || (size == 1 && part[0] == '.') || (size == 2 && !strncmp(part, "..", 2))) return false;
+        for (size_t i = 0; i < size; i++)
+            if ((unsigned char)part[i] < 32 || strchr("/:*?\"<>|", part[i])) return false;
+        if (!part[size]) return true;
+        part += size + 1;
+    }
+}
+static bool upsert_backend(RegistryStore *store, const char *id, const char *name, const char *task,
+                           uint16_t flags, char *error, size_t error_size) {
+    bool names_task = (flags & OUTERSHELLD_API_FLAG_WINDOWS_TASK_ENTRY) != 0;
+    if (names_task ? !valid_task_path(task) : task[0] != 0) {
+        snprintf(error, error_size, "%s", names_task
+            ? "--windows-task needs a full Task Scheduler path, such as \\MyApp."
+            : "Windows backends can name only a Task Scheduler task. Use --windows-task.");
+        return false;
+    }
+    return registry_store_upsert_backend(store, id, name, task, "", (flags & OUTERSHELLD_API_FLAG_OWNS_SERVICE_MANAGER_ENTRY) != 0);
+}
 static bool build_list(RegistryStore *store, uint16_t type, const char *filter, StringBuilder *response) {
     size_t count = 0, row_size = type == 12 ? 36 : type == 15 ? 88 : 16;
     if (type == 12) for (size_t i = 0; i < store->backend_count; i++) if (!filter[0] || !strcmp(filter, store->backends[i].service_id)) count++;
@@ -225,7 +248,7 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
         switch (type) {
         case 10:
             ok = length >= 28 && READ_REF(0, 4) && READ_REF(1, 12) && READ_REF(2, 20) && fields[0][0] &&
-                registry_store_upsert_backend(&store, fields[0], fields[1], fields[2], "", (read_uint16_le(request + 2) & 1) != 0);
+                upsert_backend(&store, fields[0], fields[1], fields[2], read_uint16_le(request + 2), error, sizeof(error));
             break;
         case 11:
             ok = READ_REF(0, 2) && fields[0][0];
@@ -238,6 +261,12 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
             ok = length >= 82;
             for (size_t i = 0; ok && i < 7; i++) ok = READ_REF(i, 10 + i * 8);
             if (ok) ok = READ_REF(7, 74);
+            if (ok && fields[0][0] && !fields[1][0]) {
+                size_t size = strlen(fields[0]) + sizeof(":main");
+                free(fields[1]);
+                fields[1] = malloc(size);
+                ok = fields[1] && snprintf(fields[1], size, "%s:main", fields[0]) > 0;
+            }
             if (ok) {
                 uint16_t kind = read_uint16_le(request + 2), scheme = read_uint16_le(request + 4);
                 ok = fields[0][0] && fields[1][0] && fields[2][0] && registry_store_find_backend(&store, fields[0]) &&
@@ -261,6 +290,10 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
             break;
         case 16: case 17:
             ok = READ_REF(0, 2) && READ_REF(1, 10) && fields[0][0] && fields[1][0];
+            if (ok && type == 16 && !(isalpha((unsigned char)fields[1][0]) && fields[1][1] == ':' && (fields[1][2] == '\\' || fields[1][2] == '/'))) {
+                snprintf(error, sizeof(error), "Log paths must be absolute, such as C:\\Logs\\app.log.");
+                ok = false;
+            }
             if (ok && type == 16) ok = registry_store_upsert_log(&store, fields[1], fields[0]);
             if (ok && type == 17) for (size_t i = store.log_count; i > 0; i--) {
                 if (!strcmp(store.logs[i - 1].service_id, fields[0]) && !strcmp(store.logs[i - 1].path, fields[1])) registry_store_remove_log_at(&store, i - 1);

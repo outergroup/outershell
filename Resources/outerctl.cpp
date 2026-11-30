@@ -571,7 +571,8 @@ enum : uint32_t {
 
 enum : uint16_t {
     kFlagOwnsServiceManagerEntry = 0x01,
-    kFlagOuterServiceEntry = 0x04
+    kFlagOuterServiceEntry = 0x04,
+    kFlagWindowsTaskEntry = 0x08
 };
 
 enum : uint16_t {
@@ -808,6 +809,15 @@ bool stderrIsTerminal() {
 #endif
 }
 
+bool isServiceManagerOption(const char *arg) {
+    const char *const options[] = {"--plist", "--launchd-plist", "--unit", "--systemd-unit",
+                                   "--service-file", "--outerservice", "--windows-task"};
+    for (const char *option : options) {
+        if (strcmp(arg, option) == 0) return true;
+    }
+    return false;
+}
+
 bool isEndpointResource(const char *resource) {
     return strcmp(resource, "endpoint") == 0 || strcmp(resource, "app") == 0;
 }
@@ -933,10 +943,30 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
             } \
             target = argv[++i]; \
         } while (0)
+#ifdef _WIN32
+        if (isServiceManagerOption(arg) && strcmp(arg, "--windows-task") != 0) {
+            assignCString(errorMessage, arg);
+            appendCString(errorMessage, " is not supported on Windows. Use --windows-task.");
+            return false;
+        }
+#else
+        if (strcmp(arg, "--windows-task") == 0) {
+            assignCString(errorMessage, "--windows-task is only supported on Windows.");
+            return false;
+        }
+#endif
         if (strcmp(arg, "--backend") == 0) {
             REQUIRE_VALUE("--backend", request.backend);
         } else if (strcmp(arg, "--name") == 0) {
             REQUIRE_VALUE("--name", request.displayName);
+        } else if (strcmp(arg, "--windows-task") == 0) {
+            if (request.hasServiceManagerPath) {
+                assignCString(errorMessage, "Specify only one service-manager value.");
+                return false;
+            }
+            REQUIRE_VALUE("--windows-task", request.serviceManagerPath);
+            request.hasServiceManagerPath = true;
+            request.flags |= kFlagWindowsTaskEntry;
         } else if (strcmp(arg, "--plist") == 0 || strcmp(arg, "--launchd-plist") == 0) {
             if (request.hasServiceManagerPath) {
                 assignCString(errorMessage, "Specify only one service-manager value.");

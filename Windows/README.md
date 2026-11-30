@@ -153,8 +153,15 @@ The web home lists real registered backends and apps. Files supports local drive
 and mounted-share browsing, text/media previews, downloads, bounded uploads, and
 folder creation. Its home listing uses the Windows known Desktop folder, including
 Parallels' `C:\Mac\Home\Desktop` redirection. Files start/stop/restart and enabled
-state are available from Outer Shell. Registered SCM services can expose controls
-when their registry record declares ownership.
+state are available from Outer Shell. A backend registered
+with `outerctl backend upsert --windows-task '\Folder\MyApp'` gets start and stop
+for that task, which Outer Shell never enables or disables. Outer Shell waits for
+the task's process to exit when it stops it. Uninstall deletes the task if the
+record declares ownership; otherwise the backend can only be removed from Outer
+Shell. Log files registered with `outerctl log add` appear under View Logs and
+update while open. Paths must be absolute and on a drive letter, and UTF-16 files,
+such as those Windows PowerShell's `>` writes, are converted. Registered SCM services aren't supported: register those backends with no
+entry.
 
 The Windows host does not implement Unix recipes/installers, container creation,
 content-type/openers registration, or cross-app Open With. Unsupported actions

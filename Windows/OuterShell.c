@@ -158,78 +158,8 @@ static bool legacy_stop_files(ShellHost *s) {
     changed(s);
     return true;
 }
-static DWORD service_query(const char *name) {
-    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!manager)
-        return 0;
-    wchar_t *wide = win_wide(name);
-    SC_HANDLE service = wide ? OpenServiceW(manager, wide, SERVICE_QUERY_STATUS) : NULL;
-    free(wide);
-    SERVICE_STATUS status = {0};
-    if (service) {
-        QueryServiceStatus(service, &status);
-        CloseServiceHandle(service);
-    }
-    CloseServiceHandle(manager);
-    return status.dwCurrentState;
-}
-static bool service_wait(ShellHost *s, SC_HANDLE service, DWORD target) {
-    ULONGLONG deadline = GetTickCount64() + 15000;
-    do {
-        SERVICE_STATUS status;
-        if (!QueryServiceStatus(service, &status))
-            return false;
-        if (status.dwCurrentState == target)
-            return true;
-        if (WaitForSingleObject(s->stop, 100) == WAIT_OBJECT_0)
-            return false;
-    } while (GetTickCount64() < deadline);
-    return false;
-}
-static bool service_control(ShellHost *s, const char *name, const char *operation) {
-    bool start = !strcmp(operation, "start") || !strcmp(operation, "restart"),
-         stop = !strcmp(operation, "stop") || !strcmp(operation, "restart");
-    if (!start && !stop)
-        return false;
-    SC_HANDLE manager = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
-    if (!manager)
-        return false;
-    wchar_t *wide = win_wide(name);
-    SC_HANDLE service =
-        wide ? OpenServiceW(manager, wide,
-                            SERVICE_QUERY_STATUS | (start ? SERVICE_START : 0) | (stop ? SERVICE_STOP : 0))
-             : NULL;
-    free(wide);
-    bool ok = service != NULL;
-    SERVICE_STATUS status;
-    if (ok && stop)
-        ok = (ControlService(service, SERVICE_CONTROL_STOP, &status) ||
-              GetLastError() == ERROR_SERVICE_NOT_ACTIVE) &&
-             service_wait(s, service, SERVICE_STOPPED);
-    if (ok && start)
-        ok = (StartServiceW(service, 0, NULL) || GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) &&
-             service_wait(s, service, SERVICE_RUNNING);
-    if (service)
-        CloseServiceHandle(service);
-    CloseServiceHandle(manager);
-    return ok;
-}
-static const char *service_label(DWORD status) {
-    switch (status) {
-    case SERVICE_RUNNING:
-        return "running";
-    case SERVICE_STOPPED:
-        return "stopped";
-    case SERVICE_START_PENDING:
-        return "starting";
-    case SERVICE_STOP_PENDING:
-        return "stopping";
-    case SERVICE_PAUSED:
-        return "paused";
-    default:
-        return "service unavailable";
-    }
-}
+#include "RegisteredTasks.inc"
+#include "Logs.inc"
 static const char *backend_status(ShellHost *s, const RegistryBackendRecord *b, bool *running, bool *controls) {
     *running = false;
     *controls = false;
@@ -246,11 +176,12 @@ static const char *backend_status(ShellHost *s, const RegistryBackendRecord *b, 
         *controls = true;
         return *running ? "running" : "stopped";
     }
-    if (b->unit_name[0]) {
-        DWORD state = service_query(b->unit_name);
-        *running = state == SERVICE_RUNNING;
-        *controls = b->owns_unit;
-        return service_label(state);
+    const char *task = registered_task_path(b);
+    if (task) {
+        DWORD state = registered_task_state(s, task);
+        *running = state == TASK_STATE_RUNNING;
+        *controls = true;
+        return *running ? "running" : state == REGISTERED_TASK_MISSING ? "task unavailable" : "stopped";
     }
     return "registered";
 }
@@ -358,17 +289,11 @@ static StringBuilder backends(ShellHost *s) {
         payload_text(&row, 16, b->unit_name);
         payload_text(&row, 32, scope);
         payload_text(&row, 40, status);
-        payload_u32(&row, 64, 8u | (controls ? 1u : 0u) | ((command_find(s, b->service_id) || bundled_find(b->service_id)) && (!s->administrator || s->local_setup) ? 2u : 0u) | (bundled_find(b->service_id) ? 4u : 0u));
+        payload_u32(&row, 64, 8u | (controls ? 1u : 0u) | ((command_find(s, b->service_id) || bundled_find(b->service_id)) && (!s->administrator || s->local_setup) ? 2u : 0u) | (bundled_find(b->service_id) ? 4u : 0u) | registered_backend_removal_flag(s, b));
         payload_data(&row, 68, apps.data, apps.length);
-        uint32_t empty = 0;
-        if (command_find(s, b->service_id)) {
-            char *path = command_path(s, b->service_id, "output.log");
-            StringBuilder log = payload(44), logs = payload(12);
-            payload_text(&log, 0, "output"); payload_text(&log, 8, "Output"); payload_text(&log, 16, path);
-            payload_u32(&log, 40, 1); payload_u32(&logs, 0, 1); payload_data(&logs, 4, log.data, log.length);
-            payload_data(&row, 76, logs.data, logs.length);
-            free(path); free(log.data); free(logs.data);
-        } else payload_data(&row, 76, &empty, 4);
+        StringBuilder logs = log_rows(s, &store, b->service_id);
+        payload_data(&row, 76, logs.data, logs.length);
+        free(logs.data);
         payload_data(&result, 12 + i * 8, row.data, row.length);
         free(row.data);
         free(update_result.data);
@@ -438,7 +363,7 @@ static StringBuilder all_backends(ShellHost *s, bool local_setup) {
     return result;
 }
 static StringBuilder control(ShellHost *s, HttpRequest *r) {
-    char task_error[256];
+    char task_error[640];
     char *id = http_query(r, "serviceID"), *operation = http_query(r, "operation");
     bool ok = false;
     char *scope = http_query(r, "scope");
@@ -471,16 +396,8 @@ static StringBuilder control(ShellHost *s, HttpRequest *r) {
         ok = command_control(s, command_find(s, id), operation, task_error, sizeof(task_error));
         if (!ok) message = task_error;
     } else if (id && operation) {
-        RegistryStore store;
-        if (store_open(s, &store, false)) {
-            RegistryBackendRecord *b = registry_store_find_backend(&store, id);
-            char *service = b && b->owns_unit && b->unit_name[0] ? win_strdup(b->unit_name) : NULL;
-            store_close(s, &store, false);
-            if (service) {
-                ok = service_control(s, service, operation);
-                free(service);
-            }
-        }
+        ok = registered_backend_control(s, id, operation, task_error, sizeof(task_error));
+        if (!ok) message = task_error;
     }
     char updated[256];
     if (ok) {
@@ -663,22 +580,30 @@ static void serve_http(Connection *c, void *context) {
         uint64_t prior_overview = overview ? _strtoui64(overview, NULL, 10) : 0;
         free(overview);
         uint64_t current_overview = (s->version << 32) ^ wsl_version(s->wsl);
+        char *log_id = http_query(&r, "serviceID"), *since_log = http_query(&r, "sinceLog");
+        char *log_path = log_id ? log_select(s, &r) : NULL;
+        uint64_t prior_log = since_log ? _strtoui64(since_log, NULL, 10) : 0, current_log = log_id ? log_version(log_path) : 0;
         ULONGLONG deadline = GetTickCount64() + 15000;
         while (previous == s->version && GetTickCount64() < deadline &&
                WaitForSingleObject(s->stop, 0) != WAIT_OBJECT_0) {
             bundled_poll(s);
+            registered_tasks_poll(s);
             admin_refresh(s);
             for (CommandApp *a = s->commands; a; a = a->next) command_running(s, a);
             current_overview = (s->version << 32) ^ wsl_version(s->wsl);
-            if (previous != s->version || prior_overview != current_overview)
+            if (log_id) current_log = log_version(log_path);
+            if (previous != s->version || prior_overview != current_overview || (log_id && prior_log != current_log))
                 break;
             SleepConditionVariableCS(&s->changed, &s->gate, 250);
         }
         body = payload(40);
-        payload_u32(&body, 0, (previous == s->version ? 4 : 1) |
+        bool log_changed = log_id && prior_log != current_log;
+        payload_u32(&body, 0, (previous != s->version ? 1 : log_changed ? 0 : 4) | (log_changed ? 2 : 0) |
                     (prior_overview != current_overview ? 8 : 0));
         payload_u64(&body, 8, s->version);
+        payload_u64(&body, 16, current_log);
         payload_u64(&body, 24, current_overview);
+        free(log_id); free(since_log); free(log_path);
         if (prior_overview != current_overview) {
             HttpRequest read = {.method = (char[]){"GET"}};
             int layout_status = 200;
@@ -693,17 +618,7 @@ static void serve_http(Connection *c, void *context) {
             body = control(s, &r);
     } else if (!strcmp(r.path, "/api/logs")) {
         if (strcmp(r.method, "GET")) status = 405;
-        else {
-            char *scope = http_query(&r, "scope"), *id = http_query(&r, "serviceID");
-            bool system = scope ? !strcmp(scope, "system") : id && !command_find(s, id);
-            ShellHost admin = {0};
-            if (system && admin_host(&admin, false)) {
-                commands_load(&admin);
-                body = command_logs(&admin, &r);
-                admin_host_free(&admin);
-            } else body = command_logs(s, &r);
-            free(scope); free(id);
-        }
+        else body = log_response(s, &r);
     } else if (!strcmp(r.path, "/api/create")) {
         if (strcmp(r.method, "POST")) status = 405;
         else body = command_create(s, &r);
@@ -780,7 +695,7 @@ static bool shell_start(ShellHost *s) {
         char app[128];
         snprintf(app, sizeof(app), "%s:main", ids[i]);
         ok = pipe &&
-             registry_store_upsert_backend(&store, ids[i], names[i], i ? "" : s->service_name, "", false) &&
+             registry_store_upsert_backend(&store, ids[i], names[i], "", "", false) &&
              registry_store_upsert_frontend_endpoint(&store, app, ids[i], names[i], 3, 1, 0, "", 0, "/", pipe,
                                                      "", true);
         free(pipe);

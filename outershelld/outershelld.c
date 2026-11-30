@@ -13764,7 +13764,7 @@ static bool process_api_command_request(ReactorClient *client, const unsigned ch
              READ_REF(12, display_name) &&
              READ_REF(20, service_manager_path);
         flags = ok ? read_uint16_le(message + 2) : 0;
-        ok = ok &&
+        ok = ok && !(flags & OUTERSHELLD_API_FLAG_WINDOWS_TASK_ENTRY) &&
              api_command_append_option(argv, &argc, 64, "--backend", backend) &&
              api_command_append_option(argv, &argc, 64, "--name", display_name);
 #if defined(__APPLE__)

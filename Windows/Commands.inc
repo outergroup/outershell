@@ -384,32 +384,3 @@ done:
     StringBuilder response = payload(28); payload_u32(&response, 0, ok ? 1 : 0); payload_text(&response, 4, message);
     return response;
 }
-
-static StringBuilder command_logs(ShellHost *s, HttpRequest *r) {
-    char *id = http_query(r, "serviceID");
-    StringBuilder result = payload(52), contents = {0};
-    const char *error = "This app has no command output log.";
-    if (id && command_find(s, id)) {
-        char *path = command_path(s, id, "output.log");
-        wchar_t *wide = win_wide(path);
-        HANDLE file = wide ? CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL) : INVALID_HANDLE_VALUE;
-        LARGE_INTEGER size = {0}, offset = {0};
-        bool ok = file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &size);
-        offset.QuadPart = size.QuadPart > 262144 ? size.QuadPart - 262144 : 0;
-        ok = ok && SetFilePointerEx(file, offset, NULL, FILE_BEGIN);
-        char buffer[8192]; DWORD count = 0;
-        while (ok && contents.length < 262144) {
-            ok = ReadFile(file, buffer, (DWORD)(262144 - contents.length < sizeof(buffer) ? 262144 - contents.length : sizeof(buffer)), &count, NULL) != 0;
-            if (!ok || !count) break;
-            ok = sb_append_n(&contents, buffer, count);
-        }
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-        payload_text(&result, 0, id); payload_text(&result, 8, path);
-        payload_data(&result, 16, contents.data, contents.length);
-        payload_u32(&result, 24, offset.QuadPart ? 1 : 0); payload_u64(&result, 28, (uint64_t)size.QuadPart);
-        error = ok ? "" : "Could not read the command output log.";
-        free(path); free(wide);
-    }
-    payload_text(&result, 44, error);
-    free(id); free(contents.data); return result;
-}
