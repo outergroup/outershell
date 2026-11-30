@@ -13,7 +13,7 @@ section, or below it on narrow screens.
 
 The card treats a coding agent as an app like any other. One that runs in a
 terminal is used in Terminal; one with a browser UI is registered with
-`outerctl app upsert` so it appears with the apps. Either way, it is installed
+`outerctl endpoint upsert` so it appears with the apps. Either way, it is installed
 from Terminal, so the card opens Terminal, or offers to install it from the
 catalog. Terminal sessions put Outer Shell's `outerctl` on PATH.
 

@@ -1225,6 +1225,25 @@ static void registry_store_remove_opener_at(RegistryStore *store, size_t index) 
     store->opener_count--;
 }
 
+#ifndef _WIN32
+static void registry_store_backend_title(const RegistryStore *store, const char *service_id, char *out, size_t out_size) {
+    const RegistryBackendRecord *backend = registry_store_find_backend_const(store, service_id);
+    if (backend && backend->display_name && backend->display_name[0]) {
+        snprintf(out, out_size, "%s", backend->display_name);
+        return;
+    }
+    out[0] = '\0';
+    for (size_t i = 0; i < store->frontend_count; i++) {
+        const RegistryFrontendRecord *frontend = &store->frontends[i];
+        if (strcmp(frontend->service_id ? frontend->service_id : "", service_id) != 0 ||
+            !frontend->display_name || !frontend->display_name[0]) continue;
+        size_t used = strlen(out);
+        snprintf(out + used, out_size - used, "%s%s", used ? ", " : "", frontend->display_name);
+    }
+    if (!out[0]) snprintf(out, out_size, "%s", service_id);
+}
+#endif
+
 static bool registry_store_remove_backend(RegistryStore *store, const char *service_id) {
     for (size_t i = 0; i < store->backend_count; i++) {
         if (strcmp(store->backends[i].service_id, service_id ? service_id : "") != 0) continue;

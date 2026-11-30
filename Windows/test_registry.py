@@ -37,6 +37,8 @@ with tempfile.TemporaryDirectory() as temporary:
         assert (struct.unpack_from('<I', response, 2)[0] == 0) == success, response
         return response
     request(message(10, 28, [(4, 'test.backend'), (12, 'Registry test'), (20, '')]))
+    request(message(10, 28, [(4, 'nameless.backend'), (12, ''), (20, '')]))
+    request(message(10, 28, [(4, ''), (12, 'No identifier'), (20, '')]), False)
     pipe = r'\\.\pipe\test.backend.s-1-5-18'
     app = message(13, 82, [(10, 'test.backend'), (18, 'test:main'), (26, 'Test'), (34, '/'), (42, ''), (50, pipe), (58, ''), (74, '')])
     struct.pack_into('<HH', app, 2, 3, 1)

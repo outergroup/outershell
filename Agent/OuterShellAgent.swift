@@ -227,6 +227,12 @@ private enum OuterShellBackendAPI {
         let logFiles: [String]
     }
 
+    private static func title(for record: BackendRecord) -> String {
+        if !record.displayName.isEmpty { return record.displayName }
+        let names = record.frontends.map(\.name).filter { !$0.isEmpty }
+        return names.isEmpty ? record.serviceID : names.joined(separator: ", ")
+    }
+
     static func loadBackends() throws -> [ManagedBackend] {
         let body = try httpGet(path: "/api/backends", socketPath: defaultSocketPath())
         let reader = BinaryPayloadReader(data: body)
@@ -246,7 +252,7 @@ private enum OuterShellBackendAPI {
             .filter { $0.serviceID != "org.outershell.OuterShell" }
             .map { record in
                 ManagedBackend(serviceID: record.serviceID,
-                               displayName: record.displayName.isEmpty ? record.serviceID : record.displayName,
+                               displayName: title(for: record),
                                registryScope: record.serviceScope,
                                plistPath: record.launchdPlistPath,
                                logFiles: record.logFiles.sorted(),

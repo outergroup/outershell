@@ -224,7 +224,7 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
 #define READ_REF(slot, offset) request_text(request, length, offset, &fields[slot])
         switch (type) {
         case 10:
-            ok = length >= 28 && READ_REF(0, 4) && READ_REF(1, 12) && READ_REF(2, 20) && fields[0][0] && fields[1][0] &&
+            ok = length >= 28 && READ_REF(0, 4) && READ_REF(1, 12) && READ_REF(2, 20) && fields[0][0] &&
                 registry_store_upsert_backend(&store, fields[0], fields[1], fields[2], "", (read_uint16_le(request + 2) & 1) != 0);
             break;
         case 11:

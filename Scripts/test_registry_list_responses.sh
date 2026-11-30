@@ -187,6 +187,38 @@ assert b'/icons/legacy.png' in data
 PYCHECK
 outerctl backend remove --backend legacy.backend
 
+outerctl backend upsert --backend nameless.backend
+outerctl endpoint upsert --backend nameless.backend --endpoint-id nameless.endpoint \
+    --name "Movies" --port 8124
+outerctl backend list --backend nameless.backend >"$build_dir/nameless.tsv"
+awk -F '\t' 'NR == 2 && $1 == "nameless.backend" && $2 == "" { found = 1 } END { exit !found }' "$build_dir/nameless.tsv"
+outerctl endpoint list --backend nameless.backend >"$build_dir/endpoint-list.tsv" 2>"$build_dir/endpoint-list.err"
+outerctl app list --backend nameless.backend >"$build_dir/app-list.tsv" 2>"$build_dir/app-list.err"
+cmp "$build_dir/endpoint-list.tsv" "$build_dir/app-list.tsv"
+grep -q '^nameless.endpoint' "$build_dir/endpoint-list.tsv"
+[ ! -s "$build_dir/endpoint-list.err" ]
+[ ! -s "$build_dir/app-list.err" ]
+python3 - "$build_dir/outerctl" "$api_socket" <<'PYDEPRECATED'
+import os
+import pty
+import subprocess
+import sys
+
+for resource, deprecated in [("endpoint", False), ("app", True)]:
+    master, slave = pty.openpty()
+    subprocess.run([sys.argv[1], resource, "list"], check=True, stdout=subprocess.DEVNULL, stderr=slave,
+                   env={**os.environ, "OUTERSHELLD_API_SOCKET": sys.argv[2]})
+    os.write(slave, b"end\n")
+    note = os.read(master, 4096)
+    assert (b"deprecated; use 'outerctl endpoint list'" in note) == deprecated, note
+    os.close(slave)
+    os.close(master)
+PYDEPRECATED
+outerctl endpoint remove --backend nameless.backend --endpoint-id nameless.endpoint
+outerctl endpoint list --backend nameless.backend >"$build_dir/removed.tsv"
+! grep -q nameless.endpoint "$build_dir/removed.tsv"
+outerctl backend remove --backend nameless.backend
+
 for number in 1 2 3; do
     outerctl backend upsert \
         --backend "test.backend.$number" \

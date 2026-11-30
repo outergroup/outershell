@@ -799,13 +799,26 @@ bool parseOpenerCapabilities(const char *raw, uint32_t &out) {
     return true;
 }
 
+bool stderrIsTerminal() {
+#ifdef _WIN32
+    DWORD mode = 0;
+    return GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode) != 0;
+#else
+    return isatty(STDERR_FILENO) != 0;
+#endif
+}
+
+bool isEndpointResource(const char *resource) {
+    return strcmp(resource, "endpoint") == 0 || strcmp(resource, "app") == 0;
+}
+
 bool mapCommand(const char *resource, const char *action, uint16_t &messageType) {
     if (strcmp(resource, "backend") == 0) {
         if (strcmp(action, "upsert") == 0) messageType = kMessageBackendUpsertRequest;
         else if (strcmp(action, "remove") == 0) messageType = kMessageBackendRemoveRequest;
         else if (strcmp(action, "list") == 0) messageType = kMessageBackendListRequest;
         else return false;
-    } else if (strcmp(resource, "app") == 0) {
+    } else if (isEndpointResource(resource)) {
         if (strcmp(action, "upsert") == 0) messageType = kMessageAppUpsertRequest;
         else if (strcmp(action, "remove") == 0) messageType = kMessageAppRemoveRequest;
         else if (strcmp(action, "list") == 0) messageType = kMessageAppListRequest;
@@ -907,6 +920,9 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
         return false;
     }
     request.action = argv[2];
+    if (strcmp(argv[1], "app") == 0 && stderrIsTerminal()) {
+        fprintf(stderr, "note: 'outerctl app' is deprecated; use 'outerctl endpoint %s'.\n", argv[2]);
+    }
 
     for (int i = 3; i < argc; i += 1) {
         const char *arg = argv[i];
@@ -944,7 +960,7 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
             request.hasServiceManagerPath = true;
             request.flags |= kFlagOuterServiceEntry;
         } else if (strcmp(arg, "--path") == 0) {
-            if (strcmp(argv[1], "app") == 0) {
+            if (isEndpointResource(argv[1])) {
                 REQUIRE_VALUE("--path", request.path);
             } else {
                 REQUIRE_VALUE("--path", request.logPath);
@@ -962,8 +978,8 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
                 assignCString(errorMessage, "Invalid app endpoint scheme.");
                 return false;
             }
-        } else if (strcmp(arg, "--frontend-id") == 0 || strcmp(arg, "--id") == 0) {
-            REQUIRE_VALUE("--frontend-id", request.frontendId);
+        } else if (strcmp(arg, "--endpoint-id") == 0 || strcmp(arg, "--frontend-id") == 0 || strcmp(arg, "--id") == 0) {
+            REQUIRE_VALUE("--endpoint-id", request.frontendId);
         } else if (strcmp(arg, "--icon-path") == 0 || strcmp(arg, "--icon-file") == 0) {
             REQUIRE_VALUE("--icon-path", request.iconPath);
         } else if (strcmp(arg, "--socket-path") == 0) {
@@ -1765,10 +1781,9 @@ bool writeImageAppRegistration(const ImageAppRequest &request,
                     "export OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api\n"
                     "/usr/local/bin/outerctl backend upsert --backend ", file) != EOF;
     if (ok) ok = shellQuote(file, serviceID);
-    if (ok) ok = fputs(" --name ", file) != EOF && shellQuote(file, request.displayName);
-    if (ok) ok = fputs("\n/usr/local/bin/outerctl app upsert --backend ", file) != EOF &&
+    if (ok) ok = fputs("\n/usr/local/bin/outerctl endpoint upsert --backend ", file) != EOF &&
         shellQuote(file, serviceID);
-    if (ok) ok = fputs(" --frontend-id ", file) != EOF;
+    if (ok) ok = fputs(" --endpoint-id ", file) != EOF;
     if (ok) {
         Buffer frontendID;
         appendCString(frontendID, serviceID);
@@ -1787,7 +1802,6 @@ bool writeImageAppRegistration(const ImageAppRequest &request,
     if (ok) ok = fputs(" --path ", file) != EOF && shellQuote(file, logPath);
     if (ok) ok = fputs("\n/usr/local/bin/outerctl backend upsert --backend ", file) != EOF &&
         shellQuote(file, serviceID);
-    if (ok) ok = fputs(" --name ", file) != EOF && shellQuote(file, request.displayName);
     if (ok) ok = fputs(" --service-file ", file) != EOF && shellQuote(file, servicePath);
     if (ok) ok = fputs(" --outershell-owns true\n", file) != EOF;
     return ok && finishImageFile(file, destination, 0755);

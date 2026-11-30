@@ -343,7 +343,7 @@ static StringBuilder command_create(ShellHost *s, HttpRequest *r) {
     }
     bool owns_allowlist_entry = !s->administrator && named_pipe && !win_pipe_is_allowed(pipe);
     unsigned char enabled = 1 | (owns_allowlist_entry ? 2 : 0);
-    ok = ok && registry_store_upsert_backend(&store, service, name, "", "", false) &&
+    ok = ok && registry_store_upsert_backend(&store, service, "", "", "", false) &&
         registry_store_upsert_frontend_endpoint(&store, app_id, service, name, named_pipe ? 3 : 1, 1, 0, named_pipe ? "" : "127.0.0.1", (uint16_t)port, "/", named_pipe ? pipe : "", "", true) &&
         registry_store_upsert_resource(&store, key, &enabled, 1);
     ok = store_close(s, &store, ok) && ok;

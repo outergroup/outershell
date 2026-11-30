@@ -421,6 +421,15 @@
     return (state.addWorkspace ? state.workspaceCatalog || [] : state.backends).find(backend => backendKey(backend) === key);
   }
 
+  function backendEndpointNames(backend) {
+    return (backend.frontends || []).map(frontend =>
+      state.endpointNames[hostBookmarkKey({ backend, frontend })] || frontend.name.trim()).filter(Boolean);
+  }
+
+  function backendTitle(backend) {
+    return backend.displayName.trim() || backendEndpointNames(backend).join(", ") || backend.serviceID;
+  }
+
   function initials(name) {
     const parts = String(name || "App").trim().split(/\s+/).filter(Boolean);
     return parts.slice(0, 2).map(part => part[0]).join("").toUpperCase() || "A";
@@ -1040,7 +1049,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       return `<aside class="agent-hosted"><h2>Coding agents in this container</h2><p>Use any coding agent installed in this container from Terminal, whether it came with the image or you added it.</p>${open}<h3>Add an agent</h3><p>Containers are rebuilt from their Dockerfile, so that’s where to add one. Anything installed only in the running container is lost on the next rebuild.</p>${snippets}<h3>Any other agent</h3><p>Add it to the Dockerfile:</p><ul class="agent-kinds"><li><strong>Install it</strong> with <code>RUN</code>.</li><li><strong>Keep its sign-in</strong> across rebuilds by making its settings folder a <code>VOLUME</code>.</li><li><strong>Runs in a terminal:</strong> register it with <code>RUN outerctl image add-command</code>, and it appears among this container’s terminal commands.</li><li><strong>Runs in a browser:</strong> register it with <code>RUN outerctl image add-app</code>, and it appears with this container’s apps.</li></ul><p><a href="https://outershell.org/cookbook" target="_blank" rel="noopener noreferrer">Container cookbook ↗</a></p><small>Bring your model provider account or API key.</small></aside>`;
     }
     if (container && scope === "server" || !container && !state.addWorkspace) {
-      return `<aside class="agent-hosted"><h2>Add a coding agent</h2><p>Install any coding agent on this server, then use it from here.</p><ul class="agent-kinds"><li><strong>Runs in a terminal:</strong> install and run it in Terminal. Your sessions keep running when you close the page or switch devices.</li><li><strong>Runs in a browser:</strong> install it in Terminal, then register it with <code>outerctl app upsert</code> so it appears with your apps.</li></ul><div class="agent-actions">${terminalButtonHTML("Open Terminal")}</div><small>Bring your model provider account or API key.</small></aside>`;
+      return `<aside class="agent-hosted"><h2>Add a coding agent</h2><p>Install any coding agent on this server, then use it from here.</p><ul class="agent-kinds"><li><strong>Runs in a terminal:</strong> install and run it in Terminal. Your sessions keep running when you close the page or switch devices.</li><li><strong>Runs in a browser:</strong> install it in Terminal, then register it with <code>outerctl endpoint upsert</code> so it appears with your apps.</li></ul><div class="agent-actions">${terminalButtonHTML("Open Terminal")}</div><small>Bring your model provider account or API key.</small></aside>`;
     }
     return "";
   }
@@ -1748,7 +1757,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       throw new Error(decoder.decode(buffer).trim() || "Outer Shell could not complete the request.");
     }
     if (!result.ok && result.needsPassword && allowPassword) {
-      const password = await requestPassword(backend.displayName, result.message);
+      const password = await requestPassword(backendTitle(backend), result.message);
       if (password === null) return result;
       return control(backend, operation, { ...values, sudoPassword: password }, false, workspace);
     }
@@ -3332,7 +3341,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       toast(result.message);
       await refreshBackends({ quiet: true });
     } catch (error) {
-      showOperationFailure(`Could not complete the action for ${backend.displayName}`, error);
+      showOperationFailure(`Could not complete the action for ${backendTitle(backend)}`, error);
       button.disabled = false;
       label.textContent = original;
     }
@@ -3346,12 +3355,12 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     try {
       const operation = backend.serviceScope === "system" ? "runRoot" : "runUser";
       const result = await control(backend, operation);
-      if (!result.ok) throw new Error(result.message || `Could not install ${backend.displayName}.`);
+      if (!result.ok) throw new Error(result.message || `Could not install ${backendTitle(backend)}.`);
       closeDialog();
-      toast(result.message || `Installed ${backend.displayName}.`);
+      toast(result.message || `Installed ${backendTitle(backend)}.`);
       await Promise.all([refreshBackends({ quiet: true }), refreshSafeSpaces({ quiet: true })]);
     } catch (error) {
-      showOperationFailure(`Could not install ${backend.displayName}`, error);
+      showOperationFailure(`Could not install ${backendTitle(backend)}`, error);
       button.disabled = false;
       button.textContent = backend.serviceScope === "system" ? (state.hostPlatform === "windows" && !state.addWorkspace ? "Install as administrator" : "Install as root") : "Install";
     }
@@ -3371,8 +3380,8 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     if (!backend) return;
     await performEndpointControl(`host:${key}`, "update", async () => {
       const result = await control(backend, "updateApp");
-      if (!result.ok) throw new Error(result.message || `Could not update ${backend.displayName}.`);
-      toast(result.message || `Updated ${backend.displayName}.`);
+      if (!result.ok) throw new Error(result.message || `Could not update ${backendTitle(backend)}.`);
+      toast(result.message || `Updated ${backendTitle(backend)}.`);
       await refreshBackends({ quiet: true });
     });
   }
@@ -3381,7 +3390,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const backend = findBackend(key);
     if (!backend) return;
     const approval = state.hostPlatform === "windows" && backend.serviceScope === "system" ? " Windows will ask for administrator approval." : "";
-    if (!window.confirm(`Uninstall ${backend.displayName}?${approval}`)) return;
+    if (!window.confirm(`Uninstall ${backendTitle(backend)}?${approval}`)) return;
     await performControl(key, "uninstall", button);
   }
 
@@ -3389,8 +3398,9 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const backend = findBackend(key);
     if (!backend) return;
     const label = "Remove";
-    const dialog = openDialog(`${containerDialogHeader(`Remove ${backend.displayName} from Outer Shell?`)}
-      <form><div class="dialog-body"><p>Outer Shell will forget this endpoint. The service itself is not stopped, and nothing is deleted.</p><p class="form-message" role="status"></p></div>
+    const names = backendEndpointNames(backend);
+    const dialog = openDialog(`${containerDialogHeader(`Remove ${backendTitle(backend)} from Outer Shell?`)}
+      <form><div class="dialog-body"><p>Outer Shell will forget ${names.length > 1 ? `these endpoints: ${escapeHTML(names.join(", "))}` : "this endpoint"}. The service itself is not stopped, and nothing is deleted.</p><p class="form-message" role="status"></p></div>
       <footer class="dialog-footer"><button class="secondary-button" type="button" data-action="close-dialog">Cancel</button><button class="danger-button" type="submit">${label}</button></footer></form>`);
     const form = dialog.querySelector("form");
     form.addEventListener("submit", async event => {
@@ -3511,14 +3521,14 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     if (!backend.logFiles.length) {
       state.logSelection = null;
       openDialog(`
-        <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${escapeHTML(backend.displayName)} logs</h2><p>No registered log file.</p></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
+        <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${escapeHTML(backendTitle(backend))} logs</h2><p>No registered log file.</p></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
         <pre class="log-output">No registered log file.</pre>`, "log-dialog");
       restartEventWatch();
       return;
     }
     state.logSelection = { backendKey: key, index: Math.min(selectedIndex, backend.logFiles.length - 1) };
     openDialog(`
-      <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${escapeHTML(backend.displayName)} logs</h2><p>Updates automatically while this window is open.</p></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
+      <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${escapeHTML(backendTitle(backend))} logs</h2><p>Updates automatically while this window is open.</p></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
       <div class="log-toolbar">
         <select id="log-select" aria-label="Log file">${backend.logFiles.map((log, index) => `<option value="${index}" ${index === state.logSelection.index ? "selected" : ""}>${escapeHTML(log.displayName || log.path)}</option>`).join("")}</select>
         <span id="log-meta" class="log-meta">Loading…</span>

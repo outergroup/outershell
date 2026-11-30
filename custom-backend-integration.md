@@ -265,7 +265,6 @@ On Linux:
 ```bash
 "$OUTERCTL" backend upsert \
   --backend "$SERVICE_ID" \
-  --name "$DISPLAY_NAME" \
   --systemd-unit "$SERVICE_ID.service"
 ```
 
@@ -274,7 +273,6 @@ On macOS:
 ```bash
 "$OUTERCTL" backend upsert \
   --backend "$SERVICE_ID" \
-  --name "$DISPLAY_NAME" \
   --launchd-plist "$HOME/Library/LaunchAgents/$SERVICE_ID.plist" \
   --outershell-owns true
 ```
@@ -283,9 +281,9 @@ Then register the app and log path. These commands are the same shape on both
 platforms:
 
 ```bash
-"$OUTERCTL" app upsert \
+"$OUTERCTL" endpoint upsert \
   --backend "$SERVICE_ID" \
-  --frontend-id "$FRONTEND_ID" \
+  --endpoint-id "$FRONTEND_ID" \
   --port "$PORT" \
   --name "$DISPLAY_NAME" \
   --url "127.0.0.1:$PORT/" \
@@ -300,7 +298,7 @@ What each row does:
 
 - `backend upsert` creates the managed service identity and records the
   systemd unit or launchd plist so Outer Shell can start and stop it.
-- `app upsert` creates the Apps-page entry point. Reuse the same `--frontend-id`
+- `endpoint upsert` creates the Apps-page entry point. Reuse the same `--endpoint-id`
   for runtime endpoint updates.
 - `log add` lets Outer Shell show the service log viewer.
 
@@ -322,13 +320,13 @@ example:
 - The backend chooses a free port dynamically.
 - The backend creates different app entries based on local state.
 
-In that case, call `app upsert` again with the same `--frontend-id` after the
+In that case, call `endpoint upsert` again with the same `--endpoint-id` after the
 backend knows the final endpoint:
 
 ```bash
-"$OUTERCTL" app upsert \
+"$OUTERCTL" endpoint upsert \
   --backend "$SERVICE_ID" \
-  --frontend-id "$FRONTEND_ID" \
+  --endpoint-id "$FRONTEND_ID" \
   --port "$PORT" \
   --name "$DISPLAY_NAME" \
   --url "127.0.0.1:$PORT/"
@@ -344,9 +342,9 @@ If your backend listens on a Unix socket instead of a TCP port, register the app
 with `--socket-path`:
 
 ```bash
-"$OUTERCTL" app upsert \
+"$OUTERCTL" endpoint upsert \
   --backend "$SERVICE_ID" \
-  --frontend-id "$FRONTEND_ID" \
+  --endpoint-id "$FRONTEND_ID" \
   --socket-path "$XDG_RUNTIME_DIR/com.example.TensorBoard.sock" \
   --name "$DISPLAY_NAME" \
   --url "$XDG_RUNTIME_DIR/com.example.TensorBoard.sock"
@@ -369,7 +367,6 @@ sudo systemctl enable "$SERVICE_ID.service"
 
 sudo OUTERSHELL_HOME=/var/lib/outershell "$OUTERCTL" backend upsert \
   --backend "$SERVICE_ID" \
-  --name "$DISPLAY_NAME" \
   --systemd-unit "$SERVICE_ID.service"
 ```
 
@@ -380,17 +377,16 @@ sudo launchctl bootstrap system "/Library/LaunchDaemons/$SERVICE_ID.plist"
 
 sudo OUTERSHELL_HOME=/Library/Application\ Support/outershell "$OUTERCTL" backend upsert \
   --backend "$SERVICE_ID" \
-  --name "$DISPLAY_NAME" \
   --launchd-plist "/Library/LaunchDaemons/$SERVICE_ID.plist" \
   --outershell-owns true
 ```
 
-Then run the same root-scoped `app upsert` and `log add` commands:
+Then run the same root-scoped `endpoint upsert` and `log add` commands:
 
 ```bash
-sudo OUTERSHELL_HOME=/var/lib/outershell "$OUTERCTL" app upsert \
+sudo OUTERSHELL_HOME=/var/lib/outershell "$OUTERCTL" endpoint upsert \
   --backend "$SERVICE_ID" \
-  --frontend-id "$FRONTEND_ID" \
+  --endpoint-id "$FRONTEND_ID" \
   --port "$PORT" \
   --name "$DISPLAY_NAME" \
   --url "127.0.0.1:$PORT/" \
@@ -444,7 +440,7 @@ After registration, these commands should show the backend, app, and log file:
 
 ```bash
 "$OUTERCTL" backend list --backend "$SERVICE_ID"
-"$OUTERCTL" app list --backend "$SERVICE_ID"
+"$OUTERCTL" endpoint list --backend "$SERVICE_ID"
 "$OUTERCTL" log list --backend "$SERVICE_ID"
 ```
 

@@ -3483,6 +3483,13 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         return "Container"
     }
 
+    private func backendTitle(_ backend: BackendRecord) -> String {
+        let name = backend.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard name.isEmpty else { return name }
+        let endpointNames = appLauncherItems(from: [backend]).map(overviewTitle)
+        return endpointNames.isEmpty ? backend.serviceID : endpointNames.joined(separator: ", ")
+    }
+
     private func overviewTitle(for item: AppLauncherItem) -> String {
         overviewLayout.names[overviewKey(for: item)] ?? item.displayName
     }
@@ -5373,7 +5380,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                           in: layer, left: innerLeft, top: y, width: innerWidth) - 8
             let kinds: [[AgentTextRun]] = [
                 [.bold("Runs in a terminal:"), .plain(" install and run it in Terminal. Your sessions keep running when you close the page or switch devices.")],
-                [.bold("Runs in a browser:"), .plain(" install it in Terminal, then register it with "), .code("outerctl app upsert"),
+                [.bold("Runs in a browser:"), .plain(" install it in Terminal, then register it with "), .code("outerctl endpoint upsert"),
                  .plain(" so it appears with your apps.")]
             ]
             for kind in kinds {
@@ -7156,7 +7163,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
 
         let title = makeTextLayer(size: 16, weight: .semibold, color: .labelColor)
-        title.string = backend?.displayName ?? "Logs"
+        title.string = backend.map(backendTitle) ?? "Logs"
         let titleMaxX = logSelectorFrame.isNull || logSelectorFrame.isEmpty ? logDismissFrame.minX - 8 : logSelectorFrame.minX - 8
         title.frame = CGRect(x: horizontalInset,
                              y: 34,
@@ -14932,7 +14939,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         pendingPasswordAction = PendingPasswordAction(backend: backend,
                                                       workspaceID: workspaceID,
                                                       operation: operation,
-                                                      displayName: backend.displayName)
+                                                      displayName: backendTitle(backend))
         sudoPasswordInput = ""
         sudoPasswordMessage = message.isEmpty ? "Administrator password required." : message
         focusPasswordField()
@@ -21305,60 +21312,60 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func actionFailureTitle(operation: String, backend: BackendRecord) -> String {
         switch operation {
         case "run", "runUser", "installUser":
-            return "Couldn't Install \(backend.displayName)"
+            return "Couldn't Install \(backendTitle(backend))"
         case "runRoot", "installRoot", "addRootSupport":
-            return "Couldn't Install \(backend.displayName) as \(administrativeRoleName)"
+            return "Couldn't Install \(backendTitle(backend)) as \(administrativeRoleName)"
         case "removeRootSupport":
-            return "Couldn't Remove \(administrativeRoleName) Support from \(backend.displayName)"
+            return "Couldn't Remove \(administrativeRoleName) Support from \(backendTitle(backend))"
         case "uninstall", "uninstallOuterShell":
-            return "Couldn't Uninstall \(backend.displayName)"
+            return "Couldn't Uninstall \(backendTitle(backend))"
         case "unregister":
-            return "Couldn't Remove \(backend.displayName)"
+            return "Couldn't Remove \(backendTitle(backend))"
         case "checkUpdate":
-            return "Couldn't Check for \(backend.displayName) Updates"
+            return "Couldn't Check for \(backendTitle(backend)) Updates"
         case "update":
-            return "Couldn't Update \(backend.displayName)"
+            return "Couldn't Update \(backendTitle(backend))"
         case "start":
-            return "Couldn't Start \(backend.displayName)"
+            return "Couldn't Start \(backendTitle(backend))"
         case "stop":
-            return "Couldn't Stop \(backend.displayName)"
+            return "Couldn't Stop \(backendTitle(backend))"
         case "restart":
-            return "Couldn't Restart \(backend.displayName)"
+            return "Couldn't Restart \(backendTitle(backend))"
         default:
-            return "\(backend.displayName) Error"
+            return "\(backendTitle(backend)) Error"
         }
     }
 
     private func actionProgressText(operation: String, backend: BackendRecord) -> String {
         switch operation {
         case "run":
-            return "Installing \(backend.displayName)..."
+            return "Installing \(backendTitle(backend))..."
         case "runRoot", "installRoot", "addRootSupport":
-            return "Installing \(backend.displayName) as \(administrativeRoleName)..."
+            return "Installing \(backendTitle(backend)) as \(administrativeRoleName)..."
         case "runUser", "installUser":
-            return "Installing \(backend.displayName)..."
+            return "Installing \(backendTitle(backend))..."
         case "removeRootSupport":
-            return "Removing \(administrativeRoleName) support from \(backend.displayName)..."
+            return "Removing \(administrativeRoleName) support from \(backendTitle(backend))..."
         case "uninstall":
-            return "Uninstalling \(backend.displayName)..."
+            return "Uninstalling \(backendTitle(backend))..."
         case "uninstallOuterShell":
-            return "Uninstalling \(backend.displayName)..."
+            return "Uninstalling \(backendTitle(backend))..."
         case "unregister":
-            return "Removing \(backend.displayName)..."
+            return "Removing \(backendTitle(backend))..."
         case "checkUpdate":
-            return "Checking for \(backend.displayName) updates..."
+            return "Checking for \(backendTitle(backend)) updates..."
         case "update":
-            return "Updating \(backend.displayName)..."
+            return "Updating \(backendTitle(backend))..."
         case "showMenuBarWhenRunning":
-            return "Showing \(backend.displayName) in the menu bar..."
+            return "Showing \(backendTitle(backend)) in the menu bar..."
         case "hideMenuBarWhenRunning":
-            return "Hiding \(backend.displayName) from the menu bar..."
+            return "Hiding \(backendTitle(backend)) from the menu bar..."
         case "start":
-            return "Starting \(backend.displayName)..."
+            return "Starting \(backendTitle(backend))..."
         case "stop":
-            return "Stopping \(backend.displayName)..."
+            return "Stopping \(backendTitle(backend))..."
         default:
-            return "\(operation.capitalized)ing \(backend.displayName)..."
+            return "\(operation.capitalized)ing \(backendTitle(backend))..."
         }
     }
 

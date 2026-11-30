@@ -115,7 +115,7 @@ the service-manager registration used by Outer Shell.
 ```bash
 outerctl backend upsert \
   --backend <service-id> \
-  --name <display-name> \
+  [--name <display-name>] \
   [--systemd-unit <unit>] \
   [--launchd-plist <plist-path>] \
   [--outershell-owns true]
@@ -125,12 +125,17 @@ Creates or updates a backend service record. This is the root record that app,
 log, opener, and content-type rows refer to by service id. Platform
 service-manager metadata is stored on this backend row.
 
+`--name` is optional. Set it for a backend that has, or may someday have,
+multiple endpoints. Without it, the stored name is empty, and Outer Shell refers
+to the backend by its endpoints' names. Each upsert replaces the whole row, so
+omitting `--name` clears an earlier name.
+
 Socket message: `backendUpsertRequest` (`messageType = 10`)
 
 ```text
 bytes 2..3:    UInt16 flags
 bytes 4..11:   StringRef32 backend service id
-bytes 12..19:  StringRef32 display name
+bytes 12..19:  StringRef32 display name, optional
 bytes 20..27:  StringRef32 platform service-manager entry
 ```
 
@@ -207,19 +212,24 @@ Flags:
 `outerctl` prints these rows as TSV columns `service_id`, `display_name`,
 `unit_name`, `unit_path`, and `owns_unit`.
 
-## App Commands
+## Endpoint Commands
 
-App rows are user-facing entry points for a backend. Each app has either a TCP
+> **Deprecated:** `outerctl app` is the former name of `outerctl endpoint`, and
+> `--frontend-id` is the former name of `--endpoint-id`. Both still work.
+> `outerctl app` prints a deprecation note when stderr is a terminal. The socket
+> messages and TSV columns keep their original names.
+
+Endpoint rows are user-facing entry points for a backend. Each one has either a TCP
 endpoint, a Unix socket endpoint, or no endpoint yet. The endpoint scheme and
 URL path are stored separately from the endpoint-specific payload.
 
-### `outerctl app upsert`
+### `outerctl endpoint upsert`
 
 ```bash
-outerctl app upsert \
+outerctl endpoint upsert \
   --backend <service-id> \
   --name <display-name> \
-  [--frontend-id <id>] \
+  [--endpoint-id <id>] \
   [--scheme http|https] \
   [--host <host>] \
   [--path <url-path>] \
@@ -228,7 +238,7 @@ outerctl app upsert \
   [--port <port> | --socket-path <socket-path>]
 ```
 
-Creates or updates a user-facing app entry point for a backend. The entry can
+Creates or updates a user-facing entry point for a backend. The entry can
 target a TCP host and port or a Unix socket. `--path` is the URL path opened
 inside the endpoint; `--url` is accepted as command-line convenience and is
 parsed into scheme, host, port, and path before the socket request is sent.
@@ -237,7 +247,7 @@ Container hosts can publish the host-side endpoint without changing the app's
 name, icon, local socket, or other metadata:
 
 ```bash
-outerctl app upsert --backend <service-id> --frontend-id <id> \
+outerctl endpoint upsert --backend <service-id> --endpoint-id <id> \
   --external-socket-path <host-unix-socket-or-windows-named-pipe>
 ```
 
@@ -270,16 +280,16 @@ default, `1` HTTP, and `2` HTTPS. Set either TCP fields or Unix socket path,
 not both. If `frontend id` is empty, `outershelld` derives the main app id from
 the backend id.
 
-### `outerctl app remove`
+### `outerctl endpoint remove`
 
 ```bash
-outerctl app remove \
+outerctl endpoint remove \
   --backend <service-id> \
-  [--frontend-id <id>] \
+  [--endpoint-id <id>] \
   [--port <port> | --socket-path <socket-path>]
 ```
 
-Removes one app entry point for a backend. The command identifies the entry by
+Removes one endpoint for a backend. The command identifies the entry by
 frontend id when provided, otherwise by socket path or port.
 
 Socket message: `appRemoveRequest` (`messageType = 14`)
@@ -293,14 +303,14 @@ bytes 22..29:  StringRef32 socket path
 
 Response: `commandResponse` (`messageType = 100`).
 
-### `outerctl app list`
+### `outerctl endpoint list`
 
 ```bash
-outerctl app list [--backend <service-id>]
+outerctl endpoint list [--backend <service-id>]
 ```
 
-Lists app entry points. If `--backend` is present, the response contains only
-apps whose backend service id exactly matches that value.
+Lists endpoints. If `--backend` is present, the response contains only
+endpoints whose backend service id exactly matches that value.
 
 Socket message: `appListRequest` (`messageType = 15`)
 
@@ -515,7 +525,7 @@ open the file.
 ```bash
 outerctl opener upsert \
   [--backend <service-id>] \
-  [--frontend-id <frontend-id>] \
+  [--endpoint-id <frontend-id>] \
   --content-type <identifier> \
   [--url-template <template>] \
   [--rank <non-negative-integer>] \
@@ -524,7 +534,7 @@ outerctl opener upsert \
 
 Creates or updates an opener record for a frontend and content type. The opener
 record tells Outer Shell that the frontend can view, edit, or otherwise open
-files that match that content type. If `--frontend-id` is omitted, `outershelld`
+files that match that content type. If `--endpoint-id` is omitted, `outershelld`
 derives `<backend>:main` from `--backend`.
 
 Socket message: `openerUpsertRequest` (`messageType = 22`)
@@ -557,7 +567,7 @@ path and substitutes it into the template when resolving opener URLs.
 ```bash
 outerctl opener remove \
   [--backend <service-id>] \
-  [--frontend-id <frontend-id>] \
+  [--endpoint-id <frontend-id>] \
   --content-type <identifier>
 ```
 
@@ -578,12 +588,12 @@ Response: `commandResponse` (`messageType = 100`).
 ```bash
 outerctl opener list \
   [--backend <service-id>] \
-  [--frontend-id <frontend-id>] \
+  [--endpoint-id <frontend-id>] \
   [--content-type <identifier>]
 ```
 
 Lists registered opener records. If `--backend` is present, only opener rows
-whose frontend belongs to that backend are returned. If `--frontend-id` is
+whose frontend belongs to that backend are returned. If `--endpoint-id` is
 present, only opener rows for that exact frontend are returned. If
 `--content-type` is present, only opener rows whose registered content type
 exactly matches the normalized value are returned. This is a registry listing

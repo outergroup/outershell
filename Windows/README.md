@@ -109,7 +109,7 @@ Other registry operations return explicit unsupported-operation errors.
 install directory, which is added to the user `Path`. It speaks this pipe protocol
 and rejects commands Windows does not implement before connecting. Command apps
 run with `OUTERCTL_PATH` set to it and `bin` prepended to `PATH`, so scripts call
-`& $env:OUTERCTL_PATH app upsert --backend ... --port ... --url ...`. Set
+`& $env:OUTERCTL_PATH endpoint upsert --backend ... --port ... --url ...`. Set
 `OUTERSHELLD_API_SOCKET` to a `\\.\pipe\...` path to target a different pipe.
 
 The pipe owner is its SID, with a protected DACL allowing that user and SYSTEM.

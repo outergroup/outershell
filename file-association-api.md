@@ -125,7 +125,7 @@ outerctl opener remove \
 ```
 
 The frontend must already be registered before `opener upsert` or
-`opener remove`. If `--frontend-id` is omitted, `--backend` is used as shorthand
+`opener remove`. If `--endpoint-id` is omitted, `--backend` is used as shorthand
 for `<backend>:main`. Removing a backend clears opener records for its frontends.
 
 ## Listing Openers

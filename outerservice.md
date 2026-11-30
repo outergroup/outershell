@@ -100,7 +100,6 @@ Register portable services with:
 ```sh
 outerctl backend upsert \
   --backend org.example.Service \
-  --name "Example" \
   --service-file /absolute/path/org.example.Service.outerservice \
   --outershell-owns true
 ```

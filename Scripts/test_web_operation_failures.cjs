@@ -13,9 +13,20 @@ const context = {
   control: async (unused, action) => { operation = action; return {ok: success, message}; },
   toast: () => { assert(success, "Failures must remain visible in a dialog"); },
   refreshBackends: async () => { refreshes++; }, refreshSafeSpaces: async () => {},
-  state: {hostPlatform: "linux"}
+  hostBookmarkKey: item => item.frontend.id,
+  state: {hostPlatform: "linux", endpointNames: {}}
 };
 vm.createContext(context);
+vm.runInContext(source.slice(source.indexOf("  function backendEndpointNames("), source.indexOf("  function initials(")), context);
+const movies = {id: "movies", name: "Movies"}, admin = {id: "admin", name: "Admin"};
+const titled = (displayName, frontends) => context.backendTitle({displayName, serviceID: "com.example.media", frontends});
+assert.equal(titled("Media Server", [movies, admin]), "Media Server");
+assert.equal(titled("", [movies]), "Movies");
+assert.equal(titled("", [movies, admin]), "Movies, Admin");
+assert.equal(titled("", []), "com.example.media");
+context.state.endpointNames = {movies: "Films"};
+assert.equal(titled("", [movies]), "Films");
+context.state.endpointNames = {};
 vm.runInContext(source.slice(source.indexOf("  function showOperationFailure("), source.indexOf("  async function uninstallBackend(")), context);
 (async () => {
   const button = {disabled: false, textContent: "Install as root", querySelector: () => null};

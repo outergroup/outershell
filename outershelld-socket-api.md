@@ -119,7 +119,7 @@ Flags:
 ```text
 bytes 2..3:    UInt16 flags
 bytes 4..11:   StringRef32 backend service id
-bytes 12..19:  StringRef32 display name
+bytes 12..19:  StringRef32 display name, optional
 bytes 20..27:  StringRef32 platform service-manager entry
 ```
 

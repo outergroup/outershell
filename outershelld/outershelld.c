@@ -4493,7 +4493,7 @@ static bool build_backend_payload(const char *service_id,
     }
     if (!binary_append_zero(payload, 124)) return false;
     return binary_append_string_ref_at(payload, 0, service_id) &&
-           binary_append_string_ref_at(payload, 8, display_name && display_name[0] ? display_name : service_id) &&
+           binary_append_string_ref_at(payload, 8, display_name ? display_name : "") &&
            binary_append_string_ref_at(payload, 16, service_unit) &&
            binary_append_string_ref_at(payload, 24, service_unit_path) &&
            binary_append_string_ref_at(payload, 32, service_scope) &&
@@ -7688,7 +7688,7 @@ static bool make_blank_script(const char *service_id, const char *display_name, 
         "# Outer Loop sets OUTERCTL_PATH before this script runs.\n"
         "# Keep your own startup logic here, in a file you control.\n"
         "# If your app chooses a dynamic port or URL, announce it after it starts:\n"
-        "# \"$OUTERCTL_PATH\" app upsert --backend \"$BACKEND_ID\" --port 9000 --name \"$DISPLAY_NAME\" --url \"127.0.0.1:9000/\"\n"
+        "# \"$OUTERCTL_PATH\" endpoint upsert --backend \"$BACKEND_ID\" --port 9000 --name \"$DISPLAY_NAME\" --url \"127.0.0.1:9000/\"\n"
         "\n"
         "python3 -m http.server 9000\n");
 }
@@ -7774,10 +7774,11 @@ static bool register_created_backend(const char *service_id,
         ok = false;
     }
     if (ok) {
+        const char *backend_name = frontend_id && frontend_id[0] ? "" : display_name;
 #ifdef __APPLE__
-        ok = registry_store_upsert_backend(&database, service_id, display_name, "", unit_name, true);
+        ok = registry_store_upsert_backend(&database, service_id, backend_name, "", unit_name, true);
 #else
-        ok = registry_store_upsert_backend(&database, service_id, display_name, unit_name, "", true);
+        ok = registry_store_upsert_backend(&database, service_id, backend_name, unit_name, "", true);
 #endif
         if (!ok) snprintf(error, error_size, "Out of memory.");
     }
@@ -8477,6 +8478,7 @@ static int outershelld_handle_outerctl(int argc, char **argv, StringBuilder *std
 
     const char *resource = argv[1];
     const char *action = argv[2];
+    if (strcmp(resource, "endpoint") == 0) resource = "app";
     const char *backend = NULL;
     const char *display_name = NULL;
     const char *plist_path = NULL;
@@ -8534,8 +8536,8 @@ static int outershelld_handle_outerctl(int argc, char **argv, StringBuilder *std
             REQUIRE_VALUE("--host", frontend_host);
         } else if (strcmp(arg, "--scheme") == 0) {
             REQUIRE_VALUE("--scheme", frontend_scheme);
-        } else if (strcmp(arg, "--frontend-id") == 0 || strcmp(arg, "--id") == 0) {
-            REQUIRE_VALUE("--frontend-id", frontend_id);
+        } else if (strcmp(arg, "--endpoint-id") == 0 || strcmp(arg, "--frontend-id") == 0 || strcmp(arg, "--id") == 0) {
+            REQUIRE_VALUE("--endpoint-id", frontend_id);
         } else if (strcmp(arg, "--icon-path") == 0 || strcmp(arg, "--icon-file") == 0) {
             REQUIRE_VALUE("--icon-path", icon_path);
         } else if (strcmp(arg, "--socket-path") == 0) {
@@ -8731,7 +8733,7 @@ static int outershelld_handle_outerctl(int argc, char **argv, StringBuilder *std
             } else if (ok) {
                 ok = registry_store_upsert_backend(&database,
                                                    backend,
-                                                   (display_name && display_name[0]) ? display_name : backend,
+                                                   display_name ? display_name : "",
                                                    (systemd_unit && systemd_unit[0]) ? systemd_unit : (plist_path && plist_path[0] ? backend : ""),
                                                    (service_file && service_file[0]) ? service_file : ((plist_path && plist_path[0]) ? plist_path : ""),
                                                    owns_plist);
@@ -9340,12 +9342,14 @@ static bool unregister_external_backend(const char *service_id, char *message, s
         (void)registry_store_close(&database, false, error, sizeof(error));
         return false;
     }
+    char title[1024];
+    registry_store_backend_title(&database, service_id, title, sizeof(title));
     (void)registry_store_remove_backend_and_owned_records(&database, service_id);
     if (!registry_store_close(&database, true, error, sizeof(error))) {
         snprintf(message, message_size, "%s", error);
         return false;
     }
-    snprintf(message, message_size, "Removed %s from Outer Shell.", service_id);
+    snprintf(message, message_size, "Removed %s from Outer Shell.", title);
     return true;
 }
 
@@ -11248,6 +11252,22 @@ static bool uninstall_backend(const char *service_id, const char *requested_scop
         : (requested_scope && strcmp(requested_scope, "system") == 0 ? "system" : "user");
     bool primary_scope = direct_root_session_uses_system_scope() || strcmp(selected_scope, "user") == 0;
 
+    char title[1024];
+    snprintf(title, sizeof(title), "%s", service_id);
+    RegistryStore title_store;
+#ifdef __APPLE__
+    bool title_store_opened = registry_store_open_user_readonly(&title_store, error, sizeof(error));
+#else
+    bool title_store_opened = primary_scope
+        ? registry_store_open_user_readonly(&title_store, error, sizeof(error))
+        : registry_store_open_system_readonly(&title_store, error, sizeof(error));
+#endif
+    if (title_store_opened) {
+        registry_store_backend_title(&title_store, service_id, title, sizeof(title));
+        registry_store_free(&title_store);
+    }
+    error[0] = '\0';
+
 #ifdef __APPLE__
     const char *launchd_scopes[] = {selected_scope};
     for (size_t i = 0; i < sizeof(launchd_scopes) / sizeof(launchd_scopes[0]); i++) {
@@ -11335,7 +11355,7 @@ static bool uninstall_backend(const char *service_id, const char *requested_scop
         if (loaded || access(service_file, F_OK) == 0) {
             found_any = true;
             if (!outer_service_manager_unload_service(g_outer_service_manager, service_id, error, sizeof(error))) {
-                snprintf(message, message_size, "Could not stop %s: %s", service_id, error);
+                snprintf(message, message_size, "Could not stop %s: %s", title, error);
                 return false;
             }
             if (unlink(service_file) != 0 && errno != ENOENT) {
@@ -11554,7 +11574,7 @@ static bool uninstall_backend(const char *service_id, const char *requested_scop
         }
     }
 
-    snprintf(message, message_size, "Uninstalled %s.", service_id);
+    snprintf(message, message_size, "Uninstalled %s.", title);
     return true;
 }
 
