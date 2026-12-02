@@ -612,9 +612,9 @@ exactly matches the normalized value are returned. This is a registry listing
 filter; it does not expand content type conformance and does not infer a file's
 type.
 
-Use `fileOpenersQuery` when you want “which apps can open this file?” behavior
-with content-type inference, optional explicit content type, conformance
-expansion, and resolved URLs.
+Use `outerctl opener query` when you want “which apps can open this file?”
+behavior with content-type inference, optional explicit content type,
+conformance expansion, and resolved URLs.
 
 Socket message: `openerListRequest` (`messageType = 24`)
 
@@ -731,6 +731,31 @@ These messages are accepted only by the host's `outershelld`. The daemon inside
 a container runs with `--container-guest` and refuses every container message,
 and the host's API socket is never mounted into containers, so `outerctl`
 inside a container cannot register or reconfigure containers.
+
+
+### `outerctl opener query`
+
+```bash
+outerctl opener query --file <path> [--content-type <identifier>]
+outerctl opener query --content-type <identifier>
+```
+
+Lists the openers of a file, or of a content type, with conformance expansion,
+as `file-association-api.md` describes. `outerctl` makes `--file` absolute
+(`~` is the home folder) and prints TSV columns `content_type`, `service_id`,
+`display_name`, `socket_path`, `url`, and `capabilities`. Not available on
+Windows.
+
+Socket message: `fileOpenersQuery` (`messageType = 25`)
+
+```text
+bytes 2..9:    StringRef32 file path, empty with a content type
+bytes 10..17:  StringRef32 content type, empty to infer it from the file
+bytes 18..25:  StringRef32 requester user, empty
+```
+
+Response message: `fileOpenersResponse` (`messageType = 106`), with 44-byte
+rows starting at byte 18; see `file-association-api.md`.
 
 ### `outerctl container upsert`
 

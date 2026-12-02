@@ -146,7 +146,39 @@ content_type  frontend_id  url_template  rank  capabilities
 
 This is a registry listing command. `--content-type` matches the opener's
 registered content type exactly after normalization. It does not infer a file's
-type and does not expand conformed-to content types.
+type and does not expand conformed-to content types; `outerctl opener query`
+does.
+
+## Querying Openers
+
+`outerctl opener query` asks which apps can open a file, the way Files does. It
+sends `fileOpenersQuery` (below) and prints TSV, one row per opener:
+
+```bash
+outerctl opener query --file ~/data/inventory.sqlite
+outerctl opener query --file notes.txt --content-type public.text
+outerctl opener query --content-type public.text
+```
+
+Columns:
+
+```text
+content_type  service_id  display_name  socket_path  url  capabilities
+```
+
+`--file` may be relative or start with `~`; `outerctl` sends the absolute path,
+because `outershelld` infers the type from the file's contents as well as its
+name. A file that doesn't exist is known by its name alone: its extension and
+basename. Every file also matches openers for `public.data` and the other
+types that all files conform to. With `--content-type`, that type and the
+types it conforms to are used instead of inferred ones; `--file` then only
+fills in each URL. With `--content-type` alone, the URLs have an empty file
+path. `content_type` is the type each opener is registered for, and `url` is
+the opener's URL template resolved for the file. Rows from the user registry
+come before rows from the system registry.
+
+Not available on Windows: Outer Shell for Windows doesn't register content
+types or openers yet.
 
 ## Typed Socket Query
 
@@ -168,8 +200,9 @@ bytes 10..17:  StringRef32 content type, optional
 bytes 18..25:  StringRef32 requester user, optional
 ```
 
-If `content type` is empty, `outershelld` infers content types from the file
-path. If a content type is provided, `outershelld` expands it through its
+Send all three references, with an empty requester user when there is none:
+a request of 26 bytes or more is read as having the third. If `content type`
+is empty, `outershelld` infers content types from the file path. If a content type is provided, `outershelld` expands it through its
 `conforms_to` graph. If `requester user` is present, `outershelld` queries
 that user's registry before adding accessible system-registry openers.
 

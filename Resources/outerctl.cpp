@@ -510,7 +510,7 @@ bool openOuterctlApi(ApiConnection &connection, Buffer &errorMessage) {
         assignCString(errorMessage, "outershelld API socket path is too long.");
         return false;
     }
-    snprintf(address.sun_path, sizeof(address.sun_path), "%s", socketPath);
+    memcpy(address.sun_path, socketPath, strlen(socketPath) + 1);
     int connected = connect(connection, reinterpret_cast<sockaddr *>(&address), sizeof(address));
 #ifdef __linux__
     // In a container, root's outershelld is the container's own rather than a system one.
@@ -551,6 +551,7 @@ enum : uint16_t {
     kMessageOpenerUpsertRequest = 22,
     kMessageOpenerRemoveRequest = 23,
     kMessageOpenerListRequest = 24,
+    kMessageFileOpenersQuery = 25,
     kMessageBundledAppControlRequest = 27,
     kMessageResourceGetRequest = 28,
     kMessageResourceSetRequest = 29,
@@ -564,6 +565,7 @@ enum : uint16_t {
     kMessageLogListResponse = 103,
     kMessageContentTypeListResponse = 104,
     kMessageOpenerListResponse = 105,
+    kMessageFileOpenersResponse = 106,
     kMessageContainerListResponse = 108
 };
 
@@ -643,6 +645,8 @@ struct CommandRequest {
     const char *runtimeName = "";
     const char *buildContextPath = "";
     char resolvedBuildContextPath[4096] = "";
+    const char *filePath = "";
+    char resolvedFilePath[4096] = "";
     bool outerShellBuildContext = false;
     int selfModifying = -1;
     uint64_t createdAtMilliseconds = 0;
@@ -733,7 +737,9 @@ bool parseHostPort(const char *start, size_t length, Buffer &host, uint32_t &por
 bool parseAppEndpoint(CommandRequest &request, Buffer &hostBuffer, Buffer &pathBuffer, Buffer &errorMessage) {
     bool hasSocket = request.socketPath && request.socketPath[0];
     bool hasPort = request.port > 0;
-    request.endpointKind = hasSocket ? kFrontendEndpointLocalSocket : (hasPort ? kFrontendEndpointTcp : kFrontendEndpointNone);
+    request.endpointKind = kFrontendEndpointNone;
+    if (hasSocket) request.endpointKind = kFrontendEndpointLocalSocket;
+    else if (hasPort) request.endpointKind = kFrontendEndpointTcp;
     if (request.endpointScheme == kFrontendSchemeDefault) request.endpointScheme = kFrontendSchemeHttp;
     assignCString(hostBuffer, "127.0.0.1");
     normalizePath("/", pathBuffer);
@@ -863,6 +869,7 @@ bool mapCommand(const char *resource, const char *action, uint16_t &messageType)
         if (strcmp(action, "upsert") == 0) messageType = kMessageOpenerUpsertRequest;
         else if (strcmp(action, "remove") == 0) messageType = kMessageOpenerRemoveRequest;
         else if (strcmp(action, "list") == 0) messageType = kMessageOpenerListRequest;
+        else if (strcmp(action, "query") == 0) messageType = kMessageFileOpenersQuery;
         else return false;
     } else if (strcmp(resource, "bundled-app") == 0) {
         if (strcmp(action, "install") == 0 || strcmp(action, "uninstall") == 0) {
@@ -1123,6 +1130,34 @@ bool prepareContainerRegistration(CommandRequest &request, Buffer &errorMessage)
     return true;
 }
 
+// An absolute path for PATH, which need not exist: ~ and ~/... are the home
+// folder, and a relative path is relative to the current folder. Opener
+// queries infer a file's type from its contents as well as its name, and
+// outershelld reads the file from its own current folder.
+bool absoluteFilePath(const char *path, char *resolved, size_t size) {
+#ifdef _WIN32
+    const char *home = getenv("USERPROFILE");
+#else
+    const char *home = getenv("HOME");
+#endif
+    char expanded[4096];
+    if (path[0] == '~' && (path[1] == '\0' || path[1] == '/' || path[1] == '\\')) {
+        if (!home || !home[0]) return false;
+        if (snprintf(expanded, sizeof(expanded), "%s%s", home, path + 1) >= static_cast<int>(sizeof(expanded))) return false;
+        path = expanded;
+    }
+#ifdef _WIN32
+    return _fullpath(resolved, path, size) != nullptr;
+#else
+    if (path[0] == '/') return snprintf(resolved, size, "%s", path) < static_cast<int>(size);
+    char current[4096];
+    if (!getcwd(current, sizeof(current))) return false;
+    if (path[0] == '.' && path[1] == '/') path += 2;
+    if (strcmp(path, ".") == 0) return snprintf(resolved, size, "%s", current) < static_cast<int>(size);
+    return snprintf(resolved, size, "%s/%s", strcmp(current, "/") ? current : "", path) < static_cast<int>(size);
+#endif
+}
+
 bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer &errorMessage) {
     if (argc < 3) {
         assignCString(errorMessage, "Usage: outerctl <resource> <action> [options]");
@@ -1219,6 +1254,8 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
             REQUIRE_VALUE("--socket-path", request.socketPath);
         } else if (strcmp(arg, "--external-socket-path") == 0) {
             REQUIRE_VALUE("--external-socket-path", request.externalSocketPath);
+        } else if (strcmp(arg, "--file") == 0 && request.messageType == kMessageFileOpenersQuery) {
+            REQUIRE_VALUE("--file", request.filePath);
         } else if (strcmp(arg, "--content-type") == 0 || strcmp(arg, "--type") == 0) {
             REQUIRE_VALUE("--content-type", request.contentType);
         } else if (strcmp(arg, "--conforms-to") == 0) {
@@ -1373,6 +1410,25 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
         !prepareContainerRegistration(request, errorMessage)) {
         return false;
     }
+    if (request.messageType == kMessageFileOpenersQuery) {
+#ifdef _WIN32
+        assignCString(errorMessage, "outerctl opener query is not available on Windows: Outer Shell for Windows does not "
+                                    "register content types or openers.");
+        return false;
+#endif
+        if (!request.filePath[0] && !request.contentType[0]) {
+            assignCString(errorMessage, "Usage: outerctl opener query --file PATH [--content-type TYPE]\n"
+                                        "       outerctl opener query --content-type TYPE");
+            return false;
+        }
+        if (request.filePath[0] && !absoluteFilePath(request.filePath, request.resolvedFilePath,
+                                                     sizeof(request.resolvedFilePath))) {
+            assignCString(errorMessage, "Could not resolve the path: ");
+            appendCString(errorMessage, request.filePath);
+            return false;
+        }
+        if (request.filePath[0]) request.filePath = request.resolvedFilePath;
+    }
     return true;
 }
 
@@ -1446,6 +1502,11 @@ bool appendCommandRequestMessage(Buffer &message, const CommandRequest &request)
             appendLittleEndianUInt32(message, request.rank) &&
             appendLittleEndianUInt32(message, request.openerCapabilities) &&
             appendStringRefs(message, values, 4);
+        break;
+    }
+    case kMessageFileOpenersQuery: {
+        const char *values[] = {request.filePath, request.contentType, ""};
+        ok = ok && appendStringRefs(message, values, 3);
         break;
     }
     case kMessageOpenerRemoveRequest:
@@ -1524,6 +1585,43 @@ uint16_t listResponseTypeForRequest(uint16_t messageType) {
     default:
         return 0;
     }
+}
+
+// The openers of a file or content type, from a fileOpenersQuery response.
+bool writeFileOpenersResponse(const Buffer &response, int &exitStatus, Buffer &errorMessage) {
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(response.data);
+    Buffer errorBuffer;
+    bool ok = response.size >= 18 && readOuterctlApiStringRef(response, 6, errorBuffer);
+    if (!ok) {
+        freeBuffer(errorBuffer);
+        assignCString(errorMessage, "outershelld API opener query response is invalid.");
+        return false;
+    }
+    exitStatus = static_cast<int>(readLittleEndianUInt32(bytes + 2));
+    if (exitStatus != 0) {
+        if (errorBuffer.size > 0) fwrite(errorBuffer.data, 1, errorBuffer.size, stderr);
+        if (errorBuffer.size == 0 || errorBuffer.data[errorBuffer.size - 1] != '\n') fputc('\n', stderr);
+        freeBuffer(errorBuffer);
+        return true;
+    }
+    freeBuffer(errorBuffer);
+    const char *headers[] = {"content_type", "service_id", "display_name", "socket_path", "url", "capabilities"};
+    const uint32_t rowCount = readLittleEndianUInt32(bytes + 14);
+    ok = writeTsvHeaders(headers, sizeof(headers) / sizeof(headers[0]));
+    for (uint32_t row = 0; ok && row < rowCount; row += 1) {
+        const size_t offset = 18 + static_cast<size_t>(row) * 44;
+        if (offset + 44 > response.size) {
+            ok = false;
+            break;
+        }
+        const size_t refs[] = {0, 8, 16, 24, 32};
+        ok = writeTsvRefs(response, offset, refs, sizeof(refs) / sizeof(refs[0])) &&
+            fputc('\t', stdout) != EOF &&
+            writeOpenerCapabilities(readLittleEndianUInt32(bytes + offset + 40)) &&
+            fputc('\n', stdout) != EOF;
+    }
+    if (!ok) assignCString(errorMessage, "outershelld API opener query response is invalid.");
+    return ok;
 }
 
 bool writeRegistryListResponse(const CommandRequest &request, const Buffer &response, int &exitStatus, Buffer &errorMessage) {
@@ -1785,6 +1883,11 @@ bool tryOuterctlApi(const CommandRequest &request, int &exitStatus, Buffer &erro
 
     const uint8_t *responseBytes = reinterpret_cast<const uint8_t *>(response.data);
     const uint16_t responseType = readLittleEndianUInt16(responseBytes);
+    if (request.messageType == kMessageFileOpenersQuery && responseType == kMessageFileOpenersResponse) {
+        ok = writeFileOpenersResponse(response, exitStatus, errorMessage);
+        freeBuffer(response);
+        return ok;
+    }
     const uint16_t expectedListResponseType = listResponseTypeForRequest(request.messageType);
     if (expectedListResponseType != 0) {
         ok = writeRegistryListResponse(request, response, exitStatus, errorMessage);
@@ -2421,8 +2524,11 @@ int handleImageBackendUpsert(int argc, char *argv[], ImageCommand &command) {
     char servicePath[PATH_MAX], logDirectory[PATH_MAX], logPath[PATH_MAX];
     char hostServicePath[PATH_MAX], hostLogDirectory[PATH_MAX], hostLogPath[PATH_MAX], hostWorkingDirectory[PATH_MAX];
     imageServiceName(backend, servicePath);
-    snprintf(logDirectory, sizeof(logDirectory), "%s/%s", kImageAppsDirectory, backend);
-    snprintf(logPath, sizeof(logPath), "%s/backend.log", logDirectory);
+    if (snprintf(logDirectory, sizeof(logDirectory), "%s/%s", kImageAppsDirectory, backend) >= static_cast<int>(sizeof(logDirectory)) ||
+        snprintf(logPath, sizeof(logPath), "%s/backend.log", logDirectory) >= static_cast<int>(sizeof(logPath))) {
+        fputs("The backend's log path is too long.\n", stderr);
+        return 1;
+    }
     bool ok = recordImageCommand(command.root, backend, command.record);
     if (ok && command.commandIndex) {
         ok = imagePath(command.root, servicePath, hostServicePath, sizeof(hostServicePath)) &&
@@ -2607,7 +2713,10 @@ int handleImageApply(int argc, char *argv[]) {
     for (int pass = 0; pass < 3; pass += 1) {
         for (size_t index = 0; index < count; index += 1) {
             char path[PATH_MAX];
-            snprintf(path, sizeof(path), "%s/%s", directory, names[index]);
+            if (snprintf(path, sizeof(path), "%s/%s", directory, names[index]) >= static_cast<int>(sizeof(path))) {
+                status = 1;
+                continue;
+            }
             RecordedCommand *records = nullptr;
             size_t recordCount = 0;
             if (!readRecordedCommands(path, records, recordCount)) {

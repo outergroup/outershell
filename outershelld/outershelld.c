@@ -8317,10 +8317,11 @@ static bool append_file_opener_url(StringBuilder *out,
     const char *safe_template = (url_template && url_template[0]) ? url_template : "?file={file}";
     if (safe_base[0]) {
         size_t base_length = strlen(safe_base);
-        if (!sb_append(out, safe_base)) return false;
+        if (safe_template[0] == '/' && safe_base[base_length - 1] == '/') base_length -= 1;
+        if (!sb_append_n(out, safe_base, base_length)) return false;
         if (safe_template[0] == '?' && safe_base[base_length - 1] != '/') {
             if (!sb_append(out, "/")) return false;
-        } else if (safe_template[0] != '/') {
+        } else if (safe_template[0] != '/' && safe_template[0] != '?' && safe_base[base_length - 1] != '/') {
             if (!sb_append(out, "/")) return false;
         }
     }
