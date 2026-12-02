@@ -16,6 +16,18 @@ static pthread_mutex_t g_posix_state_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_posix_storage_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_posix_readiness_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+// Starts a thread for container work. The container core's operations nest
+// deeply, so the thread gets a stack of a known size rather than the C
+// library's default, which is 128 KiB on musl.
+static int posix_start_thread(pthread_t *thread, void *(*function)(void *), void *argument) {
+    pthread_attr_t attributes;
+    if (pthread_attr_init(&attributes) != 0) return pthread_create(thread, NULL, function, argument);
+    pthread_attr_setstacksize(&attributes, 4u * 1024u * 1024u);
+    int result = pthread_create(thread, &attributes, function, argument);
+    pthread_attr_destroy(&attributes);
+    return result;
+}
+
 static int64_t posix_now_ms(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -156,14 +168,17 @@ static bool posix_read_regular(const char *path, size_t limit, StringBuilder *da
     if (fd < 0) return false;
     struct stat status;
     bool ok = fstat(fd, &status) == 0 && S_ISREG(status.st_mode) && (size_t)status.st_size <= limit;
-    char buffer[65536];
+    enum { POSIX_READ_CHUNK = 65536 };
+    char *buffer = ok ? malloc(POSIX_READ_CHUNK) : NULL;
+    ok = ok && buffer;
     while (ok) {
-        ssize_t count = read(fd, buffer, sizeof(buffer));
+        ssize_t count = read(fd, buffer, POSIX_READ_CHUNK);
         if (count < 0 && errno == EINTR) continue;
         if (count < 0) ok = false;
         else if (count == 0) break;
         else ok = data->length + (size_t)count <= limit && sb_append_n(data, buffer, (size_t)count);
     }
+    free(buffer);
     close(fd);
     if (ok && !data->data) ok = sb_append(data, "");
     return ok;
@@ -1601,6 +1616,7 @@ static ContainerHost posix_container_host(PosixHost *storage, const PosixRuntime
         .context = storage,
         .provider_id = runtime->id,
         .remove_verb = runtime->remove_verb,
+        .supports_rename = !strcmp(runtime->id, "docker"),
         .supports_init = true,
         .supports_stop_timeout = !runtime->apple,
         .supports_restart_policies = !runtime->apple,

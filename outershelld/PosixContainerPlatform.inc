@@ -186,7 +186,7 @@ static bool posix_platform_background(void *context, void (*function)(void *argu
     if (!work) return false;
     *work = (PosixWork){function, argument};
     atomic_fetch_add(&g_active_container_callbacks, 1);
-    if (pthread_create(&thread, NULL, posix_platform_thread, work) != 0) {
+    if (posix_start_thread(&thread, posix_platform_thread, work) != 0) {
         atomic_fetch_sub(&g_active_container_callbacks, 1);
         free(work);
         return false;

@@ -38,6 +38,9 @@ typedef struct {
     // The verb that removes containers and volumes: "rm", "remove" for wslc, or
     // "delete" for Apple container.
     const char *remove_verb;
+    // Whether `rename OLD NEW` renames a container. Docker can; Apple container
+    // can't.
+    bool supports_rename;
     // Whether `create` accepts --init.
     bool supports_init;
     // Whether `create` accepts --stop-timeout.

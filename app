@@ -214,6 +214,7 @@ build_linux_target() {
     source_root="$(mktemp -d "${TMPDIR:-/tmp}/outershell-linux-source.XXXXXX")"
     cp -R \
         "${ROOT}/Backend" \
+        "${ROOT}/ContainerCore" \
         "${ROOT}/outershelld" \
         "${ROOT}/Resources" \
         "${ROOT}/SocketBridge" \
@@ -229,6 +230,7 @@ build_linux_target() {
         container run --rm --platform "${platform}" \
             --network "${network}" \
             --mount "type=bind,source=${source_root}/Backend,target=/work/Backend,readonly" \
+            --mount "type=bind,source=${source_root}/ContainerCore,target=/work/ContainerCore,readonly" \
             --mount "type=bind,source=${source_root}/outershelld,target=/work/outershelld,readonly" \
             --mount "type=bind,source=${source_root}/Resources,target=/work/Resources,readonly" \
             --mount "type=bind,source=${source_root}/SocketBridge,target=/work/SocketBridge,readonly" \
@@ -245,6 +247,7 @@ build_linux_target() {
         docker run --rm --platform "${platform}" \
             --network none \
             --mount "type=bind,source=${source_root}/Backend,target=/work/Backend,readonly" \
+            --mount "type=bind,source=${source_root}/ContainerCore,target=/work/ContainerCore,readonly" \
             --mount "type=bind,source=${source_root}/outershelld,target=/work/outershelld,readonly" \
             --mount "type=bind,source=${source_root}/Resources,target=/work/Resources,readonly" \
             --mount "type=bind,source=${source_root}/SocketBridge,target=/work/SocketBridge,readonly" \

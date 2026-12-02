@@ -25,7 +25,7 @@ from `outershelld/PosixContainers.inc`, on Linux (Docker) and in the macOS agent
 | `ContainerConfiguration.inc` | The configuration format, `configure`, image volumes, realized state |
 | `ContainerArguments.inc` | `create` arguments, persistent data volumes |
 | `ContainerSupport.inc` | The `outershell/support` image and its fingerprint label |
-| `ContainerRebuild.inc` | Building, creating, and replacing containers, and moving them between runtimes |
+| `ContainerRebuild.inc` | Building, creating, and replacing containers under their stable name, and moving them between runtimes |
 | `ContainerAddresses.inc` | App addresses, relay names, identities of discovered containers |
 | `ContainerLink.inc` | The link engine: relays and app watchers over outershell-socket-bridge, without I/O or threads |
 | `ContainerOperations.inc` | The container operations, their requests and responses, and the snapshot parts from a definition, through a `ContainerPlatform` |

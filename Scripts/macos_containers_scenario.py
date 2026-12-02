@@ -11,6 +11,7 @@ removed at the end, and nothing else is touched.
 
 Usage: macos_containers_scenario.py DAEMON_FOLDER [docker] [apple.container]
 """
+import base64
 import http.client
 import json
 import os
@@ -122,11 +123,29 @@ def http_get(socket_path, path="/index.html"):
     return connection.getresponse().read()
 
 
+# A server that answers with its environment.
+ENVIRONMENT_SERVER = base64.b64encode(b"""import http.server, os
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = "".join(f"{k}={v}\\n" for k, v in sorted(os.environ.items())).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", 8002), Handler).serve_forever()
+""").decode()
+
 DOCKERFILE = ("FROM alpine:3.22\nCOPY --from=outershell/support /outershell-rootfs/ /\n"
               "RUN apk add --no-cache python3 && mkdir -p /srv/t && echo hello-from-{runtime} > /srv/t/index.html\n"
               "VOLUME /data\n"
               "RUN outerctl image add-endpoint --id test --name Test --port 8000 -- /usr/bin/python3 -m http.server 8000 "
-              "--bind 127.0.0.1 --directory /srv/t\n")
+              "--bind 127.0.0.1 --directory /srv/t\n"
+              "RUN outerctl image backend upsert --backend org.example.pair --name Pair "
+              "-- /usr/bin/python3 -m http.server 8001 --bind 127.0.0.1 --directory /srv/t "
+              "&& outerctl image endpoint upsert --backend org.example.pair --endpoint-id org.example.pair:main "
+              "--name Pair --port 8001\n"
+              "RUN echo " + ENVIRONMENT_SERVER + " | base64 -d > /srv/environment.py\n"
+              "ENV BEFORE_DECLARATION=before\n"
+              "RUN outerctl image add-endpoint --id environment --name Environment --port 8002 "
+              "-- /usr/bin/python3 /srv/environment.py\n"
+              "ENV AFTER_DECLARATION=after HOME=/image-home\n")
 
 
 def running_app(identifier, seconds=120):
@@ -190,13 +209,39 @@ def scenario(runtime, others):
     read = tool(runtime, "exec", runtime_name, "cat", "/workspaces/mounts/shared-data/hello", "/data/kept")
     check(f"{name}: rebuilt container sees the folder and keeps its data", read.stdout == "from the mac\nkept\n",
           (read.stdout, read.stderr, current.get("buildProgress")))
+    check(f"{name}: the rebuilt container keeps its stable name", runtime_name == f"outershell-container-{identifier}",
+          runtime_name)
+    error, _, _ = request("startApp", identifier, {"serviceID": "org.example.pair"})
+    deadline = time.monotonic() + 60
+    pair = None
+    while time.monotonic() < deadline and not pair:
+        pair = next((a for a in workspace(identifier)["apps"] if a["serviceID"] == "org.example.pair"
+                     and a.get("isRunning") and a.get("externalSocketPath")), None)
+        time.sleep(1)
+    error, _, _ = request("startApp", identifier, {"serviceID": "org.outershell.image.environment"})
+    deadline = time.monotonic() + 60
+    served = None
+    while time.monotonic() < deadline and not served:
+        served = next((a for a in workspace(identifier)["apps"] if a["serviceID"] == "org.outershell.image.environment"
+                       and a.get("isRunning") and a.get("externalSocketPath")), None)
+        time.sleep(1)
+    lines = http_get(served["externalSocketPath"], "/").decode(errors="replace").splitlines() if served else []
+    names = [line.split("=", 1)[0] for line in lines]
+    check(f"{name}: an image server starts with the image's ENV, before and after its declaration, and Outer Shell's on top",
+          error is None and "BEFORE_DECLARATION=before" in lines and "AFTER_DECLARATION=after" in lines and
+          "HOME=/root" in lines and "PATH" in names and len(names) == len(set(names)),
+          (error, lines))
+    check(f"{name}: image backend upsert and endpoint upsert, after a rebuild",
+          error is None and pair is not None and f"hello-from-{name}".encode() in http_get(pair["externalSocketPath"]),
+          (error, pair))
     error, _, _ = request("unmountFolder", identifier, {"mountID": mount["id"] if mount else ""})
     check(f"{name}: unmountFolder", error is None and not any(m["hostPath"] == shared for m in workspace(identifier)["mounts"]), error)
     error, _, _ = request("stop", identifier)
     check(f"{name}: stop", error is None and workspace(identifier)["state"] == "stopped", error)
     request("rebuild", identifier)
     current = wait(identifier)
-    check(f"{name}: rebuild keeps it stopped", current["state"] == "stopped", current.get("buildProgress"))
+    check(f"{name}: rebuild keeps it stopped, and its name", current["state"] == "stopped" and
+          current["runtimeName"] == f"outershell-container-{identifier}", (current.get("buildProgress"), current["runtimeName"]))
     error, _, _ = request("start", identifier)
     check(f"{name}: start", error is None and workspace(identifier)["state"] == "running", error)
     rows = {row[0]: row for row in environments()}
@@ -209,7 +254,8 @@ def scenario(runtime, others):
         created.append((runtime, copy))
         current = wait(copy)
         read = tool(runtime, "exec", current.get("runtimeName", ""), "cat", "/data/kept")
-        check(f"{name}: duplicate runs with the source's data", current["state"] == "running" and read.stdout == "kept\n",
+        check(f"{name}: duplicate runs with the source's data, under its own stable name", current["state"] == "running" and
+              read.stdout == "kept\n" and current.get("runtimeName") == f"outershell-container-{copy}",
               (read.stdout, read.stderr, {key: value for key, value in current.items() if key not in ("apps", "commands")}))
         check(f"{name}: source runs again", workspace(identifier)["state"] == "running")
     error, result, _ = request("containerStorage", arguments={"runtimeProviderID": runtime})

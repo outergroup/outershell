@@ -125,7 +125,7 @@ static void windows_platform_remove_configuration(void *context, const char *id)
 
 static void windows_platform_runtime_container_name(void *context, const char *id, char name[80]) {
     (void)context;
-    snprintf(name, 80, "outershell-%s", id);
+    snprintf(name, 80, "outershell-container-%s", id);
 }
 
 static void windows_platform_image_name(void *context, const char *id, char image[100]) {

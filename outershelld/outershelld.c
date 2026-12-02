@@ -8968,7 +8968,11 @@ static int outershelld_handle_outerctl(int argc, char **argv, StringBuilder *std
             }
         } else if (strcmp(action, "upsert") == 0) {
             if (!display_name || !display_name[0]) {
-                snprintf(error, sizeof(error), "Missing app display name.");
+                const RegistryBackendRecord *owner = registry_store_find_backend_const(&database, backend);
+                if (owner && owner->display_name && owner->display_name[0]) display_name = owner->display_name;
+            }
+            if (!display_name || !display_name[0]) {
+                snprintf(error, sizeof(error), "Give the endpoint a --name, or its backend a name.");
                 ok = false;
             }
             uint16_t endpoint_kind = OUTERSHELLD_API_FRONTEND_ENDPOINT_NONE;

@@ -687,6 +687,34 @@ static bool service_environment_defines(const OuterService *service, const char 
     return false;
 }
 
+static bool strings_define(char **entries, const char *name, size_t name_length) {
+    for (size_t index = 0; entries && entries[index]; index++) {
+        if (strncmp(entries[index], name, name_length) == 0 && entries[index][name_length] == '=') return true;
+    }
+    return false;
+}
+
+// Whether a variable of the manager's own environment is replaced by one that
+// the service is given, or describes the manager's own socket activation.
+static bool inherited_variable_replaced(const OuterServiceManager *manager,
+                                        const OuterService *service,
+                                        char **extra,
+                                        const char *entry) {
+    const char *separator = strchr(entry, '=');
+    if (!separator || separator == entry) return true;
+    size_t name_length = (size_t)(separator - entry);
+    char name[256];
+    if (name_length >= sizeof(name)) return false;
+    memcpy(name, entry, name_length);
+    name[name_length] = 0;
+    static const char *const manager_variables[] = {"LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", NULL};
+    for (const char *const *variable = manager_variables; *variable; variable++) {
+        if (strcmp(name, *variable) == 0) return true;
+    }
+    if (strcmp(name, "OUTERSHELLD_API_SOCKET") == 0 && manager->api_socket_path && manager->api_socket_path[0]) return true;
+    return service_environment_defines(service, name) || strings_define(extra, name, name_length);
+}
+
 static char **build_environment(const OuterServiceManager *manager,
                                 const OuterService *service,
                                 size_t socket_count) {
@@ -707,6 +735,7 @@ static char **build_environment(const OuterServiceManager *manager,
     size_t count = 0;
     if (service->inherit_environment) {
         for (size_t index = 0; index < inherited_count; index++) {
+            if (inherited_variable_replaced(manager, service, extra, environ[index])) continue;
             result[count++] = duplicate_string(environ[index]);
         }
     } else {

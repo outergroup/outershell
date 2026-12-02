@@ -4933,7 +4933,9 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         if let command = serverSSHCommand { parts.append("Connect using:\n" + command) }
         if let workspace {
             if scope == "container" {
-                parts.append("Run commands inside the “\(workspace.name)” container using:\n\(workspace.runtimeKind == "apple.container" ? "container" : "docker") exec outershell-container-\(workspace.id.uuidString.lowercased()) /bin/bash -lc '<command>'")
+                let containerName = workspace.runtimeName.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? "outershell-container-\(workspace.id.uuidString.lowercased())"
+                parts.append("Run commands inside the “\(workspace.name)” container using:\n\(workspace.runtimeKind == "apple.container" ? "container" : "docker") exec \(containerName) /bin/bash -lc '<command>'")
                 parts.append("Read https://outershell.org/api/containers/ for instructions. Keep durable installs and app registrations in the Dockerfile and build context. Use existing mounted folders or persistent volumes for user data. Work only inside the container and its existing mounts. Do not change host mounts or invoke the host container engine from inside the container. For host configuration, ask the user to use Folder mounts or a whole-server coding agent.")
             } else {
                 parts.append("Help me update the “\(workspace.name)” container in Outer Shell (ID: \(workspace.id.uuidString.lowercased())).")
@@ -5323,8 +5325,8 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 [.bold("Keep its sign-in"), .plain(" across rebuilds by making its settings folder a "), .code("VOLUME"), .plain(".")],
                 [.bold("Runs in a terminal:"), .plain(" register it with "), .code("RUN outerctl image add-command"),
                  .plain(", and it appears among this container’s terminal commands.")],
-                [.bold("Runs in a browser:"), .plain(" register it with "), .code("RUN outerctl image add-endpoint"),
-                 .plain(", and it appears with this container’s apps.")]
+                [.bold("Runs in a browser:"), .plain(" register it with "), .code("RUN outerctl image backend upsert"),
+                 .plain(" and "), .code("outerctl image endpoint upsert"), .plain(", and it appears with this container’s apps.")]
             ]
             for step in steps {
                 y = agentRichText(step, in: layer, left: innerLeft, top: y, width: innerWidth, bullet: true) - 6

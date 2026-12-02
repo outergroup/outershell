@@ -30,4 +30,7 @@ for attempt in $(seq 1 60); do
   sleep 2
 done
 docker exec -u root "$name" apk add --no-cache python3 >/dev/null
-docker exec -u rootless "$name" sh -c 'cp -R /work/daemon /tmp/daemon && cp /work/*.py /tmp/ && cd /tmp && python3 /tmp/linux_containers_rootless_scenario.py'
+docker exec -u rootless "$name" sh -c 'cp -R /work/daemon /tmp/daemon && cp /work/*.py /tmp/ && cd /tmp && python3 /tmp/linux_containers_rootless_scenario.py' || {
+  docker exec "$name" tail -40 /tmp/real/outershelld.log >&2
+  exit 1
+}

@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <glob.h>
+#include <dirent.h>
 #endif
 
 #include <ctype.h>
@@ -1829,8 +1830,9 @@ void printImageAddEndpointUsage(FILE *stream) {
     fputs(
         "Usage: outerctl image add-endpoint --id ID --name NAME (--port PORT | --socket-argument OPTION) [options]\n"
         "                                   -- EXECUTABLE [ARGUMENTS...]\n"
-        "Declares an endpoint, and the server that provides it. Outer Shell starts the\n"
-        "server and makes the endpoint reachable once the server answers.\n"
+        "Older shorthand for outerctl image backend upsert + outerctl image endpoint upsert:\n"
+        "the backend org.outershell.image.ID with its server, and its endpoint\n"
+        "org.outershell.image.ID:main.\n"
         "Options:\n"
         "  --port PORT                The server listens on 127.0.0.1:PORT; Outer Shell serves it\n"
         "                             at the endpoint's Unix socket (alias: --tcp-port)\n"
@@ -1843,7 +1845,7 @@ void printImageAddEndpointUsage(FILE *stream) {
         "  --start manual|eager       Start when opened or at container boot (default: manual)\n"
         "  --needs-address            Don't start until OUTERSHELL_APP_ORIGINS is known\n"
         "  --icon-path PATH           Icon path inside the image\n"
-        "outerctl image add-app is an alias of add-endpoint.\n",
+        "outerctl image add-app is another name for it.\n",
         stream
     );
 }
@@ -2019,88 +2021,335 @@ bool makeParentDirectories(const char *path, mode_t mode) {
     return makeDirectories(parent, mode);
 }
 
-bool shellQuote(FILE *file, const char *value) {
-    if (fputc('\'', file) == EOF) return false;
-    for (const char *cursor = value ? value : ""; *cursor; cursor += 1) {
-        if (*cursor == '\'') {
-            if (fputs("'\"'\"'", file) == EOF) return false;
-        } else if (fputc(*cursor, file) == EOF) {
-            return false;
-        }
-    }
-    return fputc('\'', file) != EOF;
-}
-
 bool finishImageFile(FILE *file, const char *path, mode_t mode) {
     const bool flushed = fflush(file) == 0;
     const bool closed = fclose(file) == 0;
     return flushed && closed && chmod(path, mode) == 0;
 }
 
-bool writeImageAppRegistration(const ImageAppRequest &request,
-                               const char *serviceID,
-                               const char *servicePath,
-                               const char *socketPath,
-                               const char *logPath,
-                               const char *destination) {
-    if (!makeParentDirectories(destination, 0755)) return false;
-    FILE *file = fopen(destination, "w");
-    if (!file) return false;
-    bool ok = fputs("#!/bin/sh\nset -eu\n"
-                    "export HOME=/root USER=root LOGNAME=root XDG_RUNTIME_DIR=/run/user/0\n"
-                    "export OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api\n"
-                    "/usr/local/bin/outerctl backend upsert --backend ", file) != EOF;
-    if (ok) ok = shellQuote(file, serviceID);
-    if (ok) ok = fputs("\n/usr/local/bin/outerctl endpoint upsert --backend ", file) != EOF &&
-        shellQuote(file, serviceID);
-    if (ok) ok = fputs(" --endpoint-id ", file) != EOF;
-    if (ok) {
-        Buffer frontendID;
-        appendCString(frontendID, serviceID);
-        appendCString(frontendID, ":main");
-        ok = shellQuote(file, frontendID.data);
-        freeBuffer(frontendID);
-    }
-    if (ok) ok = fputs(" --socket-path ", file) != EOF && shellQuote(file, socketPath);
-    if (ok) ok = fputs(" --name ", file) != EOF && shellQuote(file, request.displayName);
-    if (ok) ok = fputs(" --url ", file) != EOF && shellQuote(file, request.url);
-    if (ok && request.iconPath[0]) {
-        ok = fputs(" --icon-path ", file) != EOF && shellQuote(file, request.iconPath);
-    }
-    if (ok) ok = fputs("\n/usr/local/bin/outerctl log add --backend ", file) != EOF &&
-        shellQuote(file, serviceID);
-    if (ok) ok = fputs(" --path ", file) != EOF && shellQuote(file, logPath);
-    if (ok) ok = fputs("\n/usr/local/bin/outerctl backend upsert --backend ", file) != EOF &&
-        shellQuote(file, serviceID);
-    if (ok) ok = fputs(" --service-file ", file) != EOF && shellQuote(file, servicePath);
-    if (ok) ok = fputs(" --outershell-owns true\n", file) != EOF;
-    return ok && finishImageFile(file, destination, 0755);
+// Registrations recorded in an image. `outerctl image backend|endpoint|log`
+// take the same options as the commands that register with outershelld, check
+// them the same way, and record them in /etc/outershell/registrations.d, one
+// file per backend. When the container starts, `outerctl image apply` sends
+// each recorded command to the container's outershelld.
+
+int runResourceCommand(int argc, char *argv[]);
+
+const char kImageRegistrationsDirectory[] = "/etc/outershell/registrations.d";
+const char kImageServicesDirectory[] = "/var/lib/outershell/services";
+const char kImageAppsDirectory[] = "/var/lib/outershell/apps";
+
+// One recorded command: its arguments after `outerctl`.
+struct RecordedCommand {
+    char **arguments = nullptr;
+    int count = 0;
+};
+
+void clearRecordedCommand(RecordedCommand &record) {
+    for (int argument = 0; argument < record.count; argument += 1) free(record.arguments[argument]);
+    free(record.arguments);
+    record = RecordedCommand();
 }
 
-// The server's service. outershelld starts it, checks that it is ready, and for
-// a server on a port, serves the port at the endpoint's socket.
-bool writeImageAppService(int argc,
-                          char *argv[],
-                          const ImageAppRequest &request,
-                          const char *socketPath,
-                          const char *logPath,
-                          const char *destination) {
-    if (!makeParentDirectories(destination, 0755)) return false;
-    FILE *file = fopen(destination, "w");
+void freeRecordedCommands(RecordedCommand *records, size_t count) {
+    for (size_t index = 0; index < count; index += 1) clearRecordedCommand(records[index]);
+    free(records);
+}
+
+bool appendRecordedArgument(RecordedCommand &record, const char *value) {
+    char **grown = static_cast<char **>(realloc(record.arguments, (record.count + 2) * sizeof(char *)));
+    if (!grown) return false;
+    record.arguments = grown;
+    record.arguments[record.count] = strdup(value);
+    if (!record.arguments[record.count]) return false;
+    record.count += 1;
+    record.arguments[record.count] = nullptr;
+    return true;
+}
+
+bool appendRecordedCommand(RecordedCommand *&records, size_t &count, RecordedCommand &record) {
+    RecordedCommand *grown = static_cast<RecordedCommand *>(realloc(records, (count + 1) * sizeof(RecordedCommand)));
+    if (!grown) return false;
+    records = grown;
+    records[count++] = record;
+    record = RecordedCommand();
+    return true;
+}
+
+// A recorded registration file: [Command] sections of Argument= lines.
+bool readRecordedCommands(const char *path, RecordedCommand *&records, size_t &count) {
+    records = nullptr;
+    count = 0;
+    FILE *file = fopen(path, "r");
+    if (!file) return errno == ENOENT;
+    char line[8192];
+    RecordedCommand current;
+    bool inCommand = false, ok = true;
+    while (ok && fgets(line, sizeof(line), file)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0] || line[0] == '#') continue;
+        if (strcmp(line, "[Command]") == 0) {
+            if (inCommand && current.count) ok = appendRecordedCommand(records, count, current);
+            inCommand = true;
+        } else if (inCommand && strncmp(line, "Argument=", 9) == 0) {
+            ok = appendRecordedArgument(current, line + 9);
+        } else {
+            ok = false;
+        }
+    }
+    if (ok && inCommand && current.count) ok = appendRecordedCommand(records, count, current);
+    clearRecordedCommand(current);
+    fclose(file);
+    if (!ok) {
+        freeRecordedCommands(records, count);
+        records = nullptr;
+        count = 0;
+    }
+    return ok;
+}
+
+bool writeRecordedCommands(const char *path, const RecordedCommand *records, size_t count) {
+    if (!makeParentDirectories(path, 0755)) return false;
+    char temporary[PATH_MAX];
+    snprintf(temporary, sizeof(temporary), "%s.new", path);
+    FILE *file = fopen(temporary, "w");
     if (!file) return false;
-    bool ok = fprintf(file,
-                      "[Service]\nFormat=1\nName=%s\nExecutable=%s\n",
-                      request.displayName,
-                      argv[request.commandIndex]) >= 0;
-    for (int index = request.commandIndex + 1; ok && index < argc; index += 1) {
+    bool ok = fputs("# Recorded by outerctl image. Outer Shell applies these registrations when the container starts.\n",
+                    file) != EOF;
+    for (size_t index = 0; ok && index < count; index += 1) {
+        ok = fputs("\n[Command]\n", file) != EOF;
+        for (int argument = 0; ok && argument < records[index].count; argument += 1) {
+            ok = fprintf(file, "Argument=%s\n", records[index].arguments[argument]) >= 0;
+        }
+    }
+    ok = finishImageFile(file, temporary, 0644) && ok;
+    if (ok) ok = rename(temporary, path) == 0;
+    else unlink(temporary);
+    return ok;
+}
+
+const char *recordedOption(const RecordedCommand &record, const char *const *names) {
+    for (int argument = 2; argument + 1 < record.count; argument += 1) {
+        for (const char *const *name = names; *name; name += 1) {
+            if (strcmp(record.arguments[argument], *name) == 0) return record.arguments[argument + 1];
+        }
+    }
+    return "";
+}
+
+bool isServiceRegistration(const RecordedCommand &record) {
+    static const char *const names[] = {"--service-file", "--outerservice", nullptr};
+    return strcmp(record.arguments[0], "backend") == 0 && recordedOption(record, names)[0];
+}
+
+// What a recorded command registers: a later command for the same thing replaces it.
+void recordKey(const RecordedCommand &record, Buffer &key) {
+    static const char *const endpointNames[] = {"--endpoint-id", "--frontend-id", "--id", nullptr};
+    static const char *const pathNames[] = {"--path", nullptr};
+    static const char *const backendNames[] = {"--backend", nullptr};
+    const char *resource = strcmp(record.arguments[0], "app") == 0 ? "endpoint" : record.arguments[0];
+    assignCString(key, resource);
+    appendCString(key, isServiceRegistration(record) ? " service" : " ");
+    appendCString(key, record.arguments[1]);
+    appendCString(key, "\n");
+    appendCString(key, recordedOption(record, backendNames));
+    appendCString(key, "\n");
+    if (strcmp(resource, "endpoint") == 0) appendCString(key, recordedOption(record, endpointNames));
+    if (strcmp(resource, "log") == 0) appendCString(key, recordedOption(record, pathNames));
+}
+
+// Records a command in its backend's registration file, replacing an earlier
+// command for the same thing.
+bool recordImageCommand(const char *root, const char *backend, const RecordedCommand &record) {
+    char name[PATH_MAX], path[PATH_MAX];
+    snprintf(name, sizeof(name), "%s/%s.outerregistration", kImageRegistrationsDirectory, backend);
+    if (!imagePath(root, name, path, sizeof(path))) return false;
+    RecordedCommand *records = nullptr;
+    size_t count = 0;
+    if (!readRecordedCommands(path, records, count)) {
+        fprintf(stderr, "Could not read %s.\n", path);
+        return false;
+    }
+    RecordedCommand copy;
+    bool ok = true;
+    for (int argument = 0; ok && argument < record.count; argument += 1) ok = appendRecordedArgument(copy, record.arguments[argument]);
+    Buffer key, other;
+    recordKey(record, key);
+    bool replaced = false;
+    for (size_t index = 0; ok && index < count && !replaced; index += 1) {
+        recordKey(records[index], other);
+        if (strcmp(key.data, other.data) == 0) {
+            bool same = records[index].count == copy.count;
+            for (int argument = 0; same && argument < copy.count; argument += 1)
+                same = strcmp(records[index].arguments[argument], copy.arguments[argument]) == 0;
+            static const char *const endpointNames[] = {"--endpoint-id", "--frontend-id", "--id", nullptr};
+            if (!same && strcmp(copy.arguments[0], "endpoint") == 0) {
+                fprintf(stderr, "Note: this replaces the endpoint %s declared earlier. Give another endpoint its own --endpoint-id.\n",
+                        recordedOption(copy, endpointNames));
+            }
+            clearRecordedCommand(records[index]);
+            records[index] = copy;
+            copy = RecordedCommand();
+            replaced = true;
+        }
+    }
+    if (ok && !replaced) ok = appendRecordedCommand(records, count, copy);
+    ok = ok && writeRecordedCommands(path, records, count);
+    clearRecordedCommand(copy);
+    freeRecordedCommands(records, count);
+    freeBuffer(key);
+    freeBuffer(other);
+    return ok;
+}
+
+bool validImageBackend(const char *backend) {
+    if (!backend || !backend[0] || strlen(backend) > 90 || strcmp(backend, ".") == 0 || strcmp(backend, "..") == 0) return false;
+    for (const char *cursor = backend; *cursor; cursor += 1) {
+        const char character = *cursor;
+        if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+              (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '-'))
+            return false;
+    }
+    return true;
+}
+
+// The options of a command after `outerctl image`, without the image's own
+// options (--root, and for backend upsert, those of its server), checked as
+// the command itself would check them.
+struct ImageCommand {
+    const char *root = "/";
+    const char *startMode = "manual";
+    const char *workingDirectory = "/root";
+    const char *ready = "http";
+    bool needsAddress = false;
+    bool sawServerOption = false;
+    int commandIndex = 0;
+    char backend[96] = {};
+    RecordedCommand record;
+    CommandRequest request;
+};
+
+bool parseImageCommand(int argc, char *argv[], ImageCommand &command, Buffer &errorMessage) {
+    const char *environmentRoot = getenv("OUTERCTL_IMAGE_ROOT");
+    if (environmentRoot && environmentRoot[0]) command.root = environmentRoot;
+    const bool backend = strcmp(argv[2], "backend") == 0;
+    bool ok = appendRecordedArgument(command.record, argv[2]) && appendRecordedArgument(command.record, argv[3]);
+    for (int index = 4; ok && index < argc; index += 1) {
+        const char *value = nullptr;
+        if (strcmp(argv[index], "--") == 0 && backend) {
+            command.commandIndex = index + 1;
+            break;
+        } else if (parseImageOption(index, argc, argv, "--root", value)) {
+            command.root = value;
+        } else if (backend && parseImageOption(index, argc, argv, "--start", value)) {
+            command.startMode = value;
+            command.sawServerOption = true;
+        } else if (backend && parseImageOption(index, argc, argv, "--working-directory", value)) {
+            command.workingDirectory = value;
+            command.sawServerOption = true;
+        } else if (backend && parseImageOption(index, argc, argv, "--ready", value)) {
+            command.ready = value;
+            command.sawServerOption = true;
+        } else if (backend && strcmp(argv[index], "--needs-address") == 0) {
+            command.needsAddress = true;
+            command.sawServerOption = true;
+        } else if (!isSingleLine(argv[index])) {
+            assignCString(errorMessage, "Arguments must not contain line breaks.");
+            return false;
+        } else {
+            ok = appendRecordedArgument(command.record, argv[index]);
+        }
+    }
+    if (!ok) {
+        assignCString(errorMessage, "Out of memory.");
+        return false;
+    }
+    char *checked[256];
+    if (command.record.count + 1 > 256) {
+        assignCString(errorMessage, "Too many arguments.");
+        return false;
+    }
+    checked[0] = argv[0];
+    for (int index = 0; index < command.record.count; index += 1) checked[index + 1] = command.record.arguments[index];
+    if (!parseCommandRequest(command.record.count + 1, checked, command.request, errorMessage)) return false;
+    if (!validImageBackend(command.request.backend)) {
+        assignCString(errorMessage, "--backend must contain 1-90 letters, digits, periods, underscores, or hyphens.");
+        return false;
+    }
+    snprintf(command.backend, sizeof(command.backend), "%s", command.request.backend);
+    if (strcmp(argv[2], "log") == 0 && !command.request.logPath[0] && !command.request.path[0]) {
+        assignCString(errorMessage, "log add needs --path.");
+        return false;
+    }
+    if (strcmp(command.startMode, "manual") != 0 && strcmp(command.startMode, "eager") != 0) {
+        assignCString(errorMessage, "--start must be manual or eager.");
+        return false;
+    }
+    if (strcmp(command.ready, "http") != 0 && strcmp(command.ready, "connect") != 0) {
+        assignCString(errorMessage, "--ready must be http or connect.");
+        return false;
+    }
+    if (command.workingDirectory[0] != '/' || !isSingleLine(command.workingDirectory) || command.root[0] != '/') {
+        assignCString(errorMessage, "--working-directory and --root must be absolute paths.");
+        return false;
+    }
+    if (backend && command.commandIndex && (command.commandIndex >= argc || argv[command.commandIndex][0] != '/')) {
+        assignCString(errorMessage, "Specify the server's absolute executable path after --.");
+        return false;
+    }
+    for (int index = command.commandIndex; command.commandIndex && index < argc; index += 1) {
+        if (!isSingleLine(argv[index])) {
+            assignCString(errorMessage, "Server arguments must not contain line breaks.");
+            return false;
+        }
+    }
+    if (backend && command.sawServerOption && !command.commandIndex) {
+        assignCString(errorMessage, "--start, --working-directory, --ready, and --needs-address describe a server: add -- COMMAND.");
+        return false;
+    }
+    if (backend && command.commandIndex && command.request.hasServiceManagerPath) {
+        assignCString(errorMessage, "Use either --service-file or -- COMMAND, not both.");
+        return false;
+    }
+    return true;
+}
+
+void imageServiceName(const char *backend, char path[PATH_MAX]) {
+    snprintf(path, PATH_MAX, "%s/%s.outerservice", kImageServicesDirectory, backend);
+}
+
+void imageForwardSocket(const char *backend, char path[108]) {
+    snprintf(path, 108, "/run/user/0/%s", backend);
+}
+
+// The lines of a service file that its endpoints added: kept when the server is declared again.
+void endpointServiceLines(const char *path, Buffer &lines) {
+    FILE *file = fopen(path, "r");
+    char line[8192];
+    while (file && fgets(line, sizeof(line), file)) {
+        if (strncmp(line, "TcpPort=", 8) == 0 || strncmp(line, "ForwardSocket=", 14) == 0 ||
+            strncmp(line, "ReadySocket=", 12) == 0)
+            appendCString(lines, line);
+    }
+    if (file) fclose(file);
+}
+
+// Describes a backend's server for outershelld's service manager. The server
+// inherits the container's environment, so the image's ENV applies to it, as
+// it does to the container's own command.
+bool writeImageService(int argc, char *argv[], const ImageCommand &command, const char *hostServicePath,
+                       const char *logPath) {
+    Buffer kept;
+    endpointServiceLines(hostServicePath, kept);
+    if (!makeParentDirectories(hostServicePath, 0755)) return false;
+    FILE *file = fopen(hostServicePath, "w");
+    if (!file) return false;
+    bool ok = fprintf(file, "[Service]\nFormat=1\nName=%s\nExecutable=%s\n",
+                      command.request.displayName[0] ? command.request.displayName : command.request.backend,
+                      argv[command.commandIndex]) >= 0;
+    for (int index = command.commandIndex + 1; ok && index < argc; index += 1) {
         ok = fprintf(file, "Argument=%s\n", argv[index]) >= 0;
     }
-    if (ok && request.tcpPort) {
-        ok = fprintf(file, "TcpPort=%u\nForwardSocket=%s\n", request.tcpPort, socketPath) >= 0;
-    } else if (ok) {
-        ok = fprintf(file, "Argument=%s=%s\nReadySocket=%s\n", request.socketArgument, socketPath, socketPath) >= 0;
-    }
-    if (ok) ok = fprintf(file, "Ready=%s\n", request.ready) >= 0;
     if (ok) {
         ok = fprintf(file,
                      "WorkingDirectory=%s\n"
@@ -2108,78 +2357,327 @@ bool writeImageAppService(int argc,
                      "Environment=USER=root\n"
                      "Environment=LOGNAME=root\n"
                      "Environment=XDG_RUNTIME_DIR=/run/user/0\n"
-                     "Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
-                     "EnvironmentPolicy=clean\n"
+                     "EnvironmentPolicy=inherit\n"
                      "Start=%s\n"
                      "Restart=on-failure\n"
                      "RestartDelayMilliseconds=1000\n"
                      "StopTimeoutMilliseconds=10000\n"
-                     "LogPath=%s\n",
-                     request.workingDirectory,
-                     request.startMode,
-                     logPath) >= 0;
+                     "LogPath=%s\n"
+                     "Ready=%s\n",
+                     command.workingDirectory, command.startMode, logPath, command.ready) >= 0;
     }
-    if (ok && request.needsAddress) ok = fputs("NeedsAddress=true\n", file) != EOF;
-    return ok && finishImageFile(file, destination, 0644);
+    if (ok && command.needsAddress) ok = fputs("NeedsAddress=true\n", file) != EOF;
+    if (ok && kept.data) ok = fputs(kept.data, file) != EOF;
+    freeBuffer(kept);
+    return finishImageFile(file, hostServicePath, 0644) && ok;
 }
 
+// Adds keys to a backend's service file, replacing earlier values of the same keys.
+bool setServiceKeys(const char *hostServicePath, const char *const *keys, const char *const *values, size_t count) {
+    FILE *file = fopen(hostServicePath, "r");
+    if (!file) return false;
+    Buffer contents;
+    char line[8192];
+    while (fgets(line, sizeof(line), file)) {
+        bool replaced = false;
+        for (size_t index = 0; index < count; index += 1) {
+            const size_t length = strlen(keys[index]);
+            replaced = replaced || (strncmp(line, keys[index], length) == 0 && line[length] == '=');
+        }
+        if (!replaced) appendCString(contents, line);
+    }
+    fclose(file);
+    for (size_t index = 0; index < count; index += 1) {
+        appendCString(contents, keys[index]);
+        appendCString(contents, "=");
+        appendCString(contents, values[index]);
+        appendCString(contents, "\n");
+    }
+    file = fopen(hostServicePath, "w");
+    bool ok = file && fputs(contents.data ? contents.data : "", file) != EOF;
+    if (file) ok = finishImageFile(file, hostServicePath, 0644) && ok;
+    freeBuffer(contents);
+    return ok;
+}
+
+bool readServiceKey(const char *hostServicePath, const char *key, char *value, size_t size) {
+    FILE *file = fopen(hostServicePath, "r");
+    char line[8192];
+    bool found = false;
+    const size_t length = strlen(key);
+    while (file && !found && fgets(line, sizeof(line), file)) {
+        if (strncmp(line, key, length) == 0 && line[length] == '=') {
+            line[strcspn(line, "\r\n")] = '\0';
+            snprintf(value, size, "%s", line + length + 1);
+            found = true;
+        }
+    }
+    if (file) fclose(file);
+    return found;
+}
+
+int handleImageBackendUpsert(int argc, char *argv[], ImageCommand &command) {
+    const char *backend = command.backend;
+    char servicePath[PATH_MAX], logDirectory[PATH_MAX], logPath[PATH_MAX];
+    char hostServicePath[PATH_MAX], hostLogDirectory[PATH_MAX], hostLogPath[PATH_MAX], hostWorkingDirectory[PATH_MAX];
+    imageServiceName(backend, servicePath);
+    snprintf(logDirectory, sizeof(logDirectory), "%s/%s", kImageAppsDirectory, backend);
+    snprintf(logPath, sizeof(logPath), "%s/backend.log", logDirectory);
+    bool ok = recordImageCommand(command.root, backend, command.record);
+    if (ok && command.commandIndex) {
+        ok = imagePath(command.root, servicePath, hostServicePath, sizeof(hostServicePath)) &&
+             imagePath(command.root, logDirectory, hostLogDirectory, sizeof(hostLogDirectory)) &&
+             imagePath(command.root, logPath, hostLogPath, sizeof(hostLogPath)) &&
+             imagePath(command.root, command.workingDirectory, hostWorkingDirectory, sizeof(hostWorkingDirectory)) &&
+             makeDirectories(hostLogDirectory, 0755) && makeDirectories(hostWorkingDirectory, 0755);
+        if (ok) {
+            FILE *log = fopen(hostLogPath, "a");
+            ok = log && fclose(log) == 0 && chmod(hostLogPath, 0644) == 0;
+        }
+        ok = ok && writeImageService(argc, argv, command, hostServicePath, logPath);
+        RecordedCommand service, log;
+        const char *serviceArguments[] = {"backend", "upsert", "--backend", backend, "--service-file", servicePath,
+                                          "--outershell-owns", "true"};
+        const char *logArguments[] = {"log", "add", "--backend", backend, "--path", logPath};
+        for (const char *argument : serviceArguments) ok = ok && appendRecordedArgument(service, argument);
+        for (const char *argument : logArguments) ok = ok && appendRecordedArgument(log, argument);
+        ok = ok && recordImageCommand(command.root, backend, log) && recordImageCommand(command.root, backend, service);
+        clearRecordedCommand(service);
+        clearRecordedCommand(log);
+    }
+    if (!ok) {
+        fprintf(stderr, "Could not record the backend in the image: %s\n", strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
+// The --name recorded for a backend, or "" when it has none or isn't recorded.
+// Returns false when the backend isn't recorded.
+bool recordedBackendName(const char *root, const char *backend, char *name, size_t size) {
+    char relative[PATH_MAX], path[PATH_MAX];
+    snprintf(relative, sizeof(relative), "%s/%s.outerregistration", kImageRegistrationsDirectory, backend);
+    name[0] = '\0';
+    RecordedCommand *records = nullptr;
+    size_t count = 0;
+    if (!imagePath(root, relative, path, sizeof(path)) || !readRecordedCommands(path, records, count)) return false;
+    static const char *const nameOptions[] = {"--name", nullptr};
+    bool found = false;
+    for (size_t index = 0; index < count; index += 1) {
+        if (strcmp(records[index].arguments[0], "backend") != 0 || isServiceRegistration(records[index])) continue;
+        snprintf(name, size, "%s", recordedOption(records[index], nameOptions));
+        found = true;
+    }
+    freeRecordedCommands(records, count);
+    return found;
+}
+
+int handleImageEndpointUpsert(ImageCommand &command) {
+    const char *backend = command.backend;
+    char servicePath[PATH_MAX], hostServicePath[PATH_MAX], forward[108], existing[64], endpoint[112], backendName[256];
+    if (!command.request.frontendId[0]) {
+        snprintf(endpoint, sizeof(endpoint), "%s:main", backend);
+        if (!appendRecordedArgument(command.record, "--endpoint-id") || !appendRecordedArgument(command.record, endpoint)) {
+            fputs("Out of memory.\n", stderr);
+            return 1;
+        }
+    }
+    if (!command.request.displayName[0] && recordedBackendName(command.root, backend, backendName, sizeof(backendName)) &&
+        !backendName[0]) {
+        fprintf(stderr, "Give the endpoint a --name, or the backend %s a --name.\n", backend);
+        return 1;
+    }
+    imageServiceName(backend, servicePath);
+    bool hasService = imagePath(command.root, servicePath, hostServicePath, sizeof(hostServicePath)) &&
+                      access(hostServicePath, F_OK) == 0;
+    bool ok = true;
+    if (command.request.port && !command.request.host[0]) {
+        if (!hasService) {
+            fprintf(stderr, "Declare the server of %s first: outerctl image backend upsert --backend %s -- COMMAND\n", backend, backend);
+            return 1;
+        }
+        char port[16];
+        snprintf(port, sizeof(port), "%u", command.request.port);
+        if (readServiceKey(hostServicePath, "TcpPort", existing, sizeof(existing)) && strcmp(existing, port) != 0) {
+            fprintf(stderr, "The server of %s already provides port %s. A backend's server provides one port.\n", backend, existing);
+            return 1;
+        }
+        imageForwardSocket(backend, forward);
+        const char *keys[] = {"TcpPort", "ForwardSocket"};
+        const char *values[] = {port, forward};
+        ok = setServiceKeys(hostServicePath, keys, values, 2);
+        RecordedCommand record;
+        for (int index = 0; ok && index < command.record.count; index += 1) {
+            if (strcmp(command.record.arguments[index], "--port") == 0 && index + 1 < command.record.count) {
+                ok = appendRecordedArgument(record, "--socket-path") && appendRecordedArgument(record, forward);
+                index += 1;
+            } else if (strncmp(command.record.arguments[index], "--port=", 7) == 0) {
+                ok = appendRecordedArgument(record, "--socket-path") && appendRecordedArgument(record, forward);
+            } else {
+                ok = appendRecordedArgument(record, command.record.arguments[index]);
+            }
+        }
+        clearRecordedCommand(command.record);
+        command.record = record;
+    } else if (hasService && command.request.socketPath[0] &&
+               !readServiceKey(hostServicePath, "TcpPort", existing, sizeof(existing))) {
+        const char *keys[] = {"ReadySocket"};
+        const char *values[] = {command.request.socketPath};
+        ok = setServiceKeys(hostServicePath, keys, values, 1);
+    }
+    ok = ok && recordImageCommand(command.root, backend, command.record);
+    if (!ok) {
+        fprintf(stderr, "Could not record the endpoint in the image: %s\n", strerror(errno));
+        return 1;
+    }
+    return 0;
+}
+
+void printImageCommandUsage(FILE *stream) {
+    fputs("Usage: outerctl image backend upsert --backend ID [--name NAME] [server options] [-- EXECUTABLE [ARGUMENTS...]]\n"
+          "       outerctl image endpoint upsert --backend ID [endpoint options]\n"
+          "       outerctl image log add --backend ID --path PATH\n"
+          "These take the options of outerctl backend upsert, endpoint upsert, and log add,\n"
+          "and record the registration in the image. Outer Shell applies it when the\n"
+          "container starts.\n"
+          "Server options, with -- EXECUTABLE:\n"
+          "  --working-directory PATH   Server working directory (default: /root)\n"
+          "  --start manual|eager       Start when an endpoint is opened, or with the container (default: manual)\n"
+          "  --ready http|connect       When the server is ready (default: http)\n"
+          "  --needs-address            Don't start until OUTERSHELL_APP_ORIGINS is known\n"
+          "endpoint upsert --port PORT serves the server's loopback port at the endpoint's\n"
+          "Unix socket once the server is ready. --endpoint-id defaults to BACKEND:main, and\n"
+          "the endpoint's --name to its backend's.\n",
+          stream);
+}
+
+int handleImageRegistration(int argc, char *argv[]) {
+    ImageCommand command;
+    Buffer errorMessage;
+    const bool known = argc >= 4 &&
+        ((strcmp(argv[2], "backend") == 0 && strcmp(argv[3], "upsert") == 0) ||
+         ((strcmp(argv[2], "endpoint") == 0 || strcmp(argv[2], "app") == 0) && strcmp(argv[3], "upsert") == 0) ||
+         (strcmp(argv[2], "log") == 0 && strcmp(argv[3], "add") == 0));
+    if (!known || !parseImageCommand(argc, argv, command, errorMessage)) {
+        fprintf(stderr, "%s\n", known && errorMessage.data ? errorMessage.data : "Unknown outerctl image command.");
+        printImageCommandUsage(stderr);
+        freeBuffer(errorMessage);
+        clearRecordedCommand(command.record);
+        return 1;
+    }
+    int status;
+    if (strcmp(argv[2], "backend") == 0) status = handleImageBackendUpsert(argc, argv, command);
+    else if (strcmp(argv[2], "log") == 0) status = recordImageCommand(command.root, command.backend, command.record) ? 0 : 1;
+    else status = handleImageEndpointUpsert(command);
+    clearRecordedCommand(command.record);
+    freeBuffer(errorMessage);
+    return status;
+}
+
+int compareNames(const void *left, const void *right) {
+    return strcmp(*static_cast<char *const *>(left), *static_cast<char *const *>(right));
+}
+
+// Sends the image's recorded registrations to outershelld: the backends, then
+// their endpoints and logs, then their services.
+int handleImageApply(int argc, char *argv[]) {
+    const char *root = getenv("OUTERCTL_IMAGE_ROOT");
+    if (argc == 5 && strcmp(argv[3], "--root") == 0) root = argv[4];
+    else if (argc != 3) {
+        fputs("Usage: outerctl image apply [--root PATH]\n", stderr);
+        return 1;
+    }
+    char directory[PATH_MAX];
+    if (!imagePath(root && root[0] ? root : "/", kImageRegistrationsDirectory, directory, sizeof(directory))) return 1;
+    DIR *listing = opendir(directory);
+    if (!listing) return errno == ENOENT ? 0 : 1;
+    char **names = nullptr;
+    size_t count = 0;
+    for (struct dirent *entry; (entry = readdir(listing));) {
+        const size_t length = strlen(entry->d_name);
+        if (length <= 18 || strcmp(entry->d_name + length - 18, ".outerregistration") != 0) continue;
+        char **grown = static_cast<char **>(realloc(names, (count + 1) * sizeof(char *)));
+        if (!grown) break;
+        names = grown;
+        names[count++] = strdup(entry->d_name);
+    }
+    closedir(listing);
+    qsort(names, count, sizeof(char *), compareNames);
+    int status = 0;
+    for (int pass = 0; pass < 3; pass += 1) {
+        for (size_t index = 0; index < count; index += 1) {
+            char path[PATH_MAX];
+            snprintf(path, sizeof(path), "%s/%s", directory, names[index]);
+            RecordedCommand *records = nullptr;
+            size_t recordCount = 0;
+            if (!readRecordedCommands(path, records, recordCount)) {
+                if (pass == 0) fprintf(stderr, "Could not read %s.\n", path);
+                status = 1;
+                continue;
+            }
+            for (size_t record = 0; record < recordCount; record += 1) {
+                const int recordPass = isServiceRegistration(records[record]) ? 2
+                    : strcmp(records[record].arguments[0], "backend") == 0 ? 0 : 1;
+                if (recordPass != pass) continue;
+                char *arguments[260];
+                const int argumentCount = records[record].count < 256 ? records[record].count : 256;
+                arguments[0] = argv[0];
+                for (int argument = 0; argument < argumentCount; argument += 1) arguments[argument + 1] = records[record].arguments[argument];
+                arguments[argumentCount + 1] = nullptr;
+                if (runResourceCommand(argumentCount + 1, arguments) != 0) {
+                    fprintf(stderr, "Registration failed: %s, %s %s\n", names[index], records[record].arguments[0],
+                            records[record].arguments[1]);
+                    status = 1;
+                }
+            }
+            freeRecordedCommands(records, recordCount);
+        }
+    }
+    for (size_t index = 0; index < count; index += 1) free(names[index]);
+    free(names);
+    return status;
+}
+
+// add-endpoint: a backend with a server, and its one endpoint, in one line.
 int handleImageAddApp(int argc, char *argv[]) {
     ImageAppRequest request;
     Buffer errorMessage;
     if (!parseImageAddAppRequest(argc, argv, request, errorMessage)) {
-        fprintf(stderr, "%s\n", errorMessage.data ? errorMessage.data : "Invalid image app definition.");
+        fprintf(stderr, "%s\n", errorMessage.data ? errorMessage.data : "Invalid endpoint definition.");
         printImageAddEndpointUsage(stderr);
         freeBuffer(errorMessage);
         return 1;
     }
-    char serviceID[96];
-    char servicePath[PATH_MAX];
-    char registrationPath[PATH_MAX];
-    char socketPath[108];
-    char appDirectory[PATH_MAX];
-    char logPath[PATH_MAX];
-    snprintf(serviceID, sizeof(serviceID), "org.outershell.image.%s", request.id);
-    snprintf(servicePath, sizeof(servicePath), "/var/lib/outershell/services/%s.outerservice", serviceID);
-    snprintf(registrationPath, sizeof(registrationPath), "/etc/outershell/apps.d/%s.sh", serviceID);
-    snprintf(socketPath, sizeof(socketPath), "/run/user/0/%s", serviceID);
-    snprintf(appDirectory, sizeof(appDirectory), "/var/lib/outershell/apps/%s", serviceID);
-    snprintf(logPath, sizeof(logPath), "%s/backend.log", appDirectory);
-
-    char hostServicePath[PATH_MAX];
-    char hostRegistrationPath[PATH_MAX];
-    char hostAppDirectory[PATH_MAX];
-    char hostLogPath[PATH_MAX];
-    char hostWorkingDirectory[PATH_MAX];
-    bool ok = imagePath(request.root, servicePath, hostServicePath, sizeof(hostServicePath)) &&
-        imagePath(request.root, registrationPath, hostRegistrationPath, sizeof(hostRegistrationPath)) &&
-        imagePath(request.root, appDirectory, hostAppDirectory, sizeof(hostAppDirectory)) &&
-        imagePath(request.root, logPath, hostLogPath, sizeof(hostLogPath)) &&
-        imagePath(request.root,
-                  request.workingDirectory,
-                  hostWorkingDirectory,
-                  sizeof(hostWorkingDirectory)) &&
-        makeDirectories(hostAppDirectory, 0755) &&
-        makeDirectories(hostWorkingDirectory, 0755);
-    if (ok) {
-        FILE *log = fopen(hostLogPath, "a");
-        ok = log && fclose(log) == 0 && chmod(hostLogPath, 0644) == 0;
-    }
-    if (ok) ok = writeImageAppService(argc, argv, request, socketPath, logPath, hostServicePath);
-    if (ok) {
-        ok = writeImageAppRegistration(request,
-                                       serviceID,
-                                       servicePath,
-                                       socketPath,
-                                       logPath,
-                                       hostRegistrationPath);
-    }
-    if (!ok) {
-        fprintf(stderr, "Could not write the endpoint definition: %s\n", strerror(errno));
-        freeBuffer(errorMessage);
-        return 1;
-    }
-    printf("Added %s to the image.\n", request.displayName);
     freeBuffer(errorMessage);
+    char backend[96], endpoint[112], socketPath[108], socketArgument[256], port[16];
+    snprintf(backend, sizeof(backend), "org.outershell.image.%s", request.id);
+    snprintf(endpoint, sizeof(endpoint), "%s:main", backend);
+    imageForwardSocket(backend, socketPath);
+    snprintf(socketArgument, sizeof(socketArgument), "%s=%s", request.socketArgument, socketPath);
+    snprintf(port, sizeof(port), "%u", request.tcpPort);
+    const char *backendArguments[300] = {argv[0], "image", "backend", "upsert", "--backend", backend, "--name",
+                                         request.displayName, "--root", request.root, "--start", request.startMode,
+                                         "--working-directory", request.workingDirectory, "--ready", request.ready};
+    int backendCount = 16;
+    if (request.needsAddress) backendArguments[backendCount++] = "--needs-address";
+    backendArguments[backendCount++] = "--";
+    for (int index = request.commandIndex; index < argc && backendCount < 298; index += 1) backendArguments[backendCount++] = argv[index];
+    if (!request.tcpPort) backendArguments[backendCount++] = socketArgument;
+    backendArguments[backendCount] = nullptr;
+    const char *endpointArguments[24] = {argv[0], "image", "endpoint", "upsert", "--backend", backend, "--endpoint-id",
+                                         endpoint, "--name", request.displayName, "--url", request.url, "--root", request.root};
+    int endpointCount = 14;
+    if (request.iconPath[0]) {
+        endpointArguments[endpointCount++] = "--icon-path";
+        endpointArguments[endpointCount++] = request.iconPath;
+    }
+    endpointArguments[endpointCount++] = request.tcpPort ? "--port" : "--socket-path";
+    endpointArguments[endpointCount++] = request.tcpPort ? port : socketPath;
+    endpointArguments[endpointCount] = nullptr;
+    if (handleImageRegistration(backendCount, const_cast<char **>(backendArguments)) != 0 ||
+        handleImageRegistration(endpointCount, const_cast<char **>(endpointArguments)) != 0)
+        return 1;
+    printf("Added %s to the image.\n", request.displayName);
     return 0;
 }
 
@@ -3396,39 +3894,8 @@ char **utf8Arguments(int &argc) {
 }
 #endif
 
-} // namespace
-
-int main(int argc, char *argv[]) {
-#ifdef _WIN32
-    argv = utf8Arguments(argc);
-    if (!argv) {
-        fputs("Failed to read the command line.\n", stderr);
-        return 1;
-    }
-    _setmode(_fileno(stdin), _O_BINARY);
-    _setmode(_fileno(stdout), _O_BINARY);
-    if (argc >= 2 && strcmp(argv[1], "image") == 0) {
-        fputs("outerctl image commands prepare Linux container images and are not available on Windows.\n", stderr);
-        return 1;
-    }
-#else
-    if (argc >= 3 && strcmp(argv[1], "image") == 0 &&
-        (strcmp(argv[2], "add-endpoint") == 0 || strcmp(argv[2], "add-app") == 0)) {
-        return handleImageAddApp(argc, argv);
-    }
-    if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "add-command") == 0) {
-        return handleImageAddCommand(argc, argv);
-    }
-    if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "list-commands") == 0) {
-        return handleImageListCommands(argc, argv);
-    }
-#endif
-    if (argc >= 2 && strcmp(argv[1], "relay") == 0) {
-        return handleRelay(argc, argv);
-    }
-    if (argc >= 3 && strcmp(argv[1], "container") == 0 && isContainerAction(argv[2])) {
-        return handleContainerAction(argc, argv);
-    }
+// A resource command, such as backend upsert, sent to outershelld.
+int runResourceCommand(int argc, char *argv[]) {
     int apiExitStatus = 1;
     Buffer apiError;
     CommandRequest request;
@@ -3517,4 +3984,48 @@ int main(int argc, char *argv[]) {
     freeBuffer(apiError);
     freeBuffer(resourceInput);
     return 1;
+}
+
+} // namespace
+
+int main(int argc, char *argv[]) {
+#ifdef _WIN32
+    argv = utf8Arguments(argc);
+    if (!argv) {
+        fputs("Failed to read the command line.\n", stderr);
+        return 1;
+    }
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+    if (argc >= 2 && strcmp(argv[1], "image") == 0) {
+        fputs("outerctl image commands prepare Linux container images and are not available on Windows.\n", stderr);
+        return 1;
+    }
+#else
+    if (argc >= 3 && strcmp(argv[1], "image") == 0 &&
+        (strcmp(argv[2], "add-endpoint") == 0 || strcmp(argv[2], "add-app") == 0)) {
+        return handleImageAddApp(argc, argv);
+    }
+    if (argc >= 3 && strcmp(argv[1], "image") == 0 &&
+        (strcmp(argv[2], "backend") == 0 || strcmp(argv[2], "endpoint") == 0 || strcmp(argv[2], "app") == 0 ||
+         strcmp(argv[2], "log") == 0)) {
+        return handleImageRegistration(argc, argv);
+    }
+    if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "apply") == 0) {
+        return handleImageApply(argc, argv);
+    }
+    if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "add-command") == 0) {
+        return handleImageAddCommand(argc, argv);
+    }
+    if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "list-commands") == 0) {
+        return handleImageListCommands(argc, argv);
+    }
+#endif
+    if (argc >= 2 && strcmp(argv[1], "relay") == 0) {
+        return handleRelay(argc, argv);
+    }
+    if (argc >= 3 && strcmp(argv[1], "container") == 0 && isContainerAction(argv[2])) {
+        return handleContainerAction(argc, argv);
+    }
+    return runResourceCommand(argc, argv);
 }

@@ -194,6 +194,19 @@ discover its apps, and relay its sockets, but unregistering it never deletes
 the runtime or its data. This is the container equivalent of `owns_unit` on a
 backend row.
 
+An owned runtime container is named `outershell-container-<id>`, so
+`docker exec outershell-container-<id> …` keeps working across rebuilds. A
+rebuild builds the new image while the container keeps running, renames the
+container aside (`outershell-container-<id>-replaced-<milliseconds>`), creates
+and starts the replacement under the name, and then removes the previous
+container. If the replacement can't be created or started, the previous
+container gets its name back and its running or stopped state. Apple
+`container` can't rename a container, so there a rebuild removes the previous
+container before creating the replacement; if that fails, the container has no
+runtime container until it is rebuilt, and its volumes and mounts are kept.
+Containers named `outershell-<id>-<milliseconds>` by earlier versions keep that
+name, which the record holds, until their next rebuild.
+
 A build context is either Outer Shell's own folder for the container (flag
 `0x04` with an empty path) or an existing folder named by its absolute,
 canonical path. Deleting a container removes only a build context Outer Shell

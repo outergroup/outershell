@@ -103,30 +103,35 @@ static bool container_command(const ContainerHost *host, const char *verb, const
     return container_run(host, option ? with_option : plain, NULL);
 }
 
-// Builds the image and creates a container from it under a name, into
-// result->runtime_id. Returns false and sets result->error if any step fails.
-static bool container_build_and_create(const ContainerHost *host, const ContainerSubject *subject, const char *name,
-                                       const char *dockerfile, bool replacing, ContainerResult *result) {
+// Builds the image and brings the container's image volumes up to date.
+// Returns false and sets result->error if either fails.
+static bool container_build_image(const ContainerHost *host, const ContainerSubject *subject, const char *dockerfile,
+                                  bool replacing, ContainerResult *result) {
     StringBuilder output = {0};
-    ContainerArguments args = {0};
     result->error = replacing ? "The image build failed. The existing container was retained. See the container runtime log."
                               : "Could not build the container. Check the container build log.";
     bool ok = container_build(host, subject, dockerfile, &output);
     free(output.data);
-    output = (StringBuilder){0};
     const char *volumes_error = ok ? container_reconcile_image_volumes(host, subject->id, subject->image) : NULL;
     if (volumes_error) {
         result->error = volumes_error;
         ok = false;
     }
-    OrwvValue *configuration = ok ? container_load_configuration(host, subject->id) : NULL;
-    if (ok) {
-        result->error = replacing ? "Could not create the replacement container. The existing container was retained."
-                                  : "The container runtime could not create the container. Check the image name and the Outer Shell log.";
-        ok = container_create_arguments(host, subject, name, configuration, &args) &&
-             container_run(host, (const char *const *)args.values, &output) &&
-             container_created_identifier(&output, name, result->runtime_id);
-    }
+    return ok;
+}
+
+// Creates a container from the built image under a name, into
+// result->runtime_id. Returns false and sets result->error if it fails.
+static bool container_create_named(const ContainerHost *host, const ContainerSubject *subject, const char *name,
+                                   bool replacing, ContainerResult *result) {
+    StringBuilder output = {0};
+    ContainerArguments args = {0};
+    OrwvValue *configuration = container_load_configuration(host, subject->id);
+    result->error = replacing ? "Could not create the replacement container. The existing container was retained."
+                              : "The container runtime could not create the container. Check the image name and the Outer Shell log.";
+    bool ok = configuration && container_create_arguments(host, subject, name, configuration, &args) &&
+              container_run(host, (const char *const *)args.values, &output) &&
+              container_created_identifier(&output, name, result->runtime_id);
     orwv_free(configuration);
     container_arguments_free(&args);
     free(output.data);
@@ -151,13 +156,27 @@ static bool container_start_checked(const ContainerHost *host, const char *runti
     return ok;
 }
 
-// The name of a new runtime container for a container that Outer Shell owns.
-static void container_runtime_name(const ContainerHost *host, const char *id, char name[100]) {
-    snprintf(name, 100, "outershell-%s-%llu", id, (unsigned long long)host->milliseconds(host->context));
+// The name of the runtime container of a container that Outer Shell owns. It
+// stays the same across rebuilds, so `docker exec outershell-container-ID` works.
+static void container_runtime_name(const char *id, char name[100]) {
+    snprintf(name, 100, "outershell-container-%s", id);
+}
+
+static bool container_rename(const ContainerHost *host, const char *from, const char *to) {
+    const char *arguments[] = {"rename", from, to, NULL};
+    return container_run(host, arguments, NULL);
 }
 
 // Rebuilds the image of a container that Outer Shell owns and replaces its
-// runtime container. A container with no runtime container is started.
+// runtime container, the way Docker Compose recreates a service: the image is
+// built while the container keeps running, the container is renamed aside, the
+// replacement is created under the container's name and started, and the
+// previous container is removed. If the replacement can't be created or
+// started, the previous container gets its name back and runs again if it ran.
+// A runtime that can't rename removes the previous container before creating
+// the replacement under the same name; if that fails, the container has no
+// runtime container until the next rebuild, and its data is kept. A container
+// with no runtime container is started.
 static bool container_rebuild(const ContainerHost *host, const ContainerSubject *subject, ContainerResult *result) {
     char *path = container_join(host, subject->build_context, "Dockerfile");
     char *dockerfile = container_read_text(host, path);
@@ -166,27 +185,42 @@ static bool container_rebuild(const ContainerHost *host, const ContainerSubject 
     char *prepared = NULL;
     result->error = invalid ? invalid : "The container configuration is invalid.";
     if (dockerfile && *dockerfile && !invalid) prepared = container_prepared_dockerfile(host, subject, dockerfile, result);
-    char name[100];
-    container_runtime_name(host, subject->id, name);
-    bool created = prepared && container_build_and_create(host, subject, name, prepared, true, result);
-    bool ok = created, stopped = false, start = subject->running || !*subject->runtime_id;
-    if (ok && subject->running) {
+    char name[100], aside[160];
+    container_runtime_name(subject->id, name);
+    snprintf(aside, sizeof(aside), "%s-replaced-%llu", name, (unsigned long long)host->milliseconds(host->context));
+    const bool previous = *subject->runtime_id, same_name = previous && !strcmp(subject->runtime_id, name);
+    const bool start = subject->running || !previous;
+    const char *previous_name = subject->runtime_id;
+    bool ok = prepared && container_build_image(host, subject, prepared, true, result);
+    bool renamed = false, removed = false, stopped = false, created = false;
+    if (ok && same_name && host->supports_rename) {
+        result->error = "Could not rename the existing container for replacement.";
+        ok = renamed = container_rename(host, name, aside);
+        if (renamed) previous_name = aside;
+    } else if (ok && same_name) {
+        result->error = "Could not remove the existing container for replacement.";
+        ok = removed = container_command(host, host->remove_verb, "--force", name);
+    }
+    ok = ok && (created = container_create_named(host, subject, name, true, result));
+    if (ok && subject->running && !removed) {
         result->error = "Could not stop the existing container for replacement.";
-        ok = stopped = container_command(host, "stop", NULL, subject->runtime_id);
+        ok = stopped = container_command(host, "stop", NULL, previous_name);
     }
     if (ok && start) {
         ok = container_start_checked(host, result->runtime_id,
-                                     "The replacement container could not start. The previous container was retained.", result);
+                                     removed ? "The replacement container could not start."
+                                             : "The replacement container could not start. The previous container was retained.",
+                                     result);
     }
     if (ok) {
         result->error = "The replacement container could not be registered. The previous container was retained.";
         ok = host->register_replacement(host->context, subject->id, name);
     }
     if (ok) {
-        if (*subject->runtime_id && !container_command(host, host->remove_verb, "--force", subject->runtime_id)) {
+        if (previous && !removed && !container_command(host, host->remove_verb, "--force", previous_name)) {
             StringBuilder message = {0};
             sb_append(&message, "Could not remove replaced container ");
-            sb_append(&message, subject->runtime_id);
+            sb_append(&message, previous_name);
             container_log(host, message.data ? message.data : "Could not remove a replaced container");
             free(message.data);
         }
@@ -198,8 +232,11 @@ static bool container_rebuild(const ContainerHost *host, const ContainerSubject 
                             ? NULL : "The container was rebuilt, but its saved build state could not be updated.";
     } else {
         if (created) container_command(host, host->remove_verb, "--force", result->runtime_id);
-        if (stopped && !container_command(host, "start", NULL, subject->runtime_id))
+        if (renamed && !container_rename(host, aside, name))
+            result->error = "The replacement failed, and the previous container could not get its name back. Its data was retained.";
+        else if (stopped && !container_command(host, "start", NULL, renamed ? name : previous_name))
             result->error = "The replacement failed, and the previous container could not restart. Its data was retained.";
+        result->replaced = removed;
         result->runtime_id[0] = 0;
     }
     free(path); free(dockerfile); free(prepared);
@@ -260,7 +297,7 @@ static bool container_change_runtime(const ContainerHost *host, const ContainerH
         free(item); free(legacy); free(name);
     }
     char name[100];
-    container_runtime_name(host, subject->id, name);
+    container_runtime_name(subject->id, name);
     ContainerArguments args = {0};
     output.length = 0;
     if (ok) {

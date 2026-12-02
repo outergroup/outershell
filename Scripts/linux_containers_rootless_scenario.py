@@ -86,6 +86,23 @@ def echo(c):
     c.close()
 while True: threading.Thread(target=echo, args=(s.accept()[0],), daemon=True).start()
 """
+# A server that answers with its environment.
+ENVIRONMENT_SERVER = """import http.server, os
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = "".join(f"{k}={v}\\n" for k, v in sorted(os.environ.items())).encode()
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+http.server.HTTPServer(("127.0.0.1", 8004), Handler).serve_forever()
+"""
+
+def check_environment(label, body, path):
+    lines = body.decode(errors="replace").splitlines()
+    names = [line.split("=", 1)[0] for line in lines]
+    check(f"{label}: the image's ENV from before and after the declaration",
+          "BEFORE_DECLARATION=before" in lines and "AFTER_DECLARATION=after" in lines, lines)
+    check(f"{label}: Outer Shell's variables on top, and the image's PATH",
+          "HOME=/root" in lines and "USER=root" in lines and f"PATH={path}" in lines and
+          len(names) == len(set(names)), lines)
 
 def write_file_line(path, text):
     return f"RUN echo {base64.b64encode(text.encode()).decode()} | base64 -d > {path}\n"
@@ -115,14 +132,28 @@ try:
     err, _, snap = request("list")
     provider = snap["providers"][0]
     check("rootless Docker is ready", provider["status"] == "ready", provider)
-    dockerfile = ("FROM alpine:3.22\nCOPY --from=outershell/support /outershell-rootfs/ /\n"
+    dockerfile = ("FROM alpine:3.22\nCOPY --from=outershell/support /outershell-rootfs/ /\nVOLUME /data\n"
                   "RUN apk add --no-cache python3 && mkdir -p /srv/t && echo hello-from-real-docker > /srv/t/index.html\n"
                   "RUN outerctl image add-endpoint --id test --name Test --port 8000 -- /usr/bin/python3 -m http.server 8000 "
                   "--bind 127.0.0.1 --directory /srv/t\n"
                   + write_file_line("/srv/slow.py", SLOW_SERVER) + write_file_line("/srv/echo.py", ECHO_SERVER) +
                   "RUN outerctl image add-app --id slow --name Slow --tcp-port 8001 -- /usr/bin/python3 /srv/slow.py\n"
                   "RUN outerctl image add-endpoint --id raw --name Raw --port 8002 --ready connect --start eager "
-                  "-- /usr/bin/python3 /srv/echo.py\n")
+                  "-- /usr/bin/python3 /srv/echo.py\n"
+                  "RUN outerctl image endpoint upsert --backend org.example.pair --endpoint-id org.example.pair:docs "
+                  "--name 'Pair docs' --url /docs/ --socket-path /run/user/0/org.example.pair "
+                  "&& outerctl image backend upsert --backend org.example.pair --name Pair "
+                  "-- /usr/bin/python3 -m http.server 8003 --bind 127.0.0.1 --directory /srv/t "
+                  "&& outerctl image endpoint upsert --backend org.example.pair --endpoint-id org.example.pair:main "
+                  "--name Pair --port 8003 "
+                  "&& outerctl image endpoint upsert --backend org.example.pair --endpoint-id org.example.pair:docs "
+                  "--name 'Pair docs' --url /docs/ --port 8003 "
+                  "&& outerctl image log add --backend org.example.pair --path /var/log/pair-extra.log\n"
+                  + write_file_line("/srv/environment.py", ENVIRONMENT_SERVER) +
+                  "ENV BEFORE_DECLARATION=before\n"
+                  "RUN outerctl image add-endpoint --id environment --name Environment --port 8004 "
+                  "-- /usr/bin/python3 /srv/environment.py\n"
+                  "ENV AFTER_DECLARATION=after HOME=/image-home PATH=/opt/image-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n")
     err, _, snap = request("create", args={"name": "Real", "baseImage": "alpine:3.22", "dockerfile": dockerfile,
                                            "cpus": 2, "memoryInMB": 1024})
     check("create accepted", err is None, err)
@@ -176,13 +207,68 @@ try:
     check("its socket goes away, and returns when it restarts", gone and back, (gone, back))
     app = until(lambda: (lambda e: e if e and e["isRunning"] and e.get("externalSocketPath") else None)(endpoint(i, "test")), 30)
     check("HTTP through the relay after the restart", app is not None and b"hello-from-real-docker" in relay_get(app["externalSocketPath"]), app)
+    def check_pair(when):
+        pair = [a for a in (workspace(i) or {}).get("apps", []) if a["serviceID"] == "org.example.pair"]
+        check(f"backend upsert and endpoint upsert in the image register both endpoints {when}",
+              sorted((a["frontendID"], a["url"]) for a in pair) ==
+              [("org.example.pair:docs", "/docs/"), ("org.example.pair:main", "/")], pair)
+        err, _, _ = request("startApp", i, {"serviceID": "org.example.pair"})
+        main = until(lambda: next((a for a in workspace(i)["apps"] if a["frontendID"] == "org.example.pair:main"
+                                   and a["isRunning"] and a.get("externalSocketPath")), None), 30)
+        check(f"the backend's server is reached through its --port endpoint {when}",
+              err is None and main is not None and b"hello-from-real-docker" in relay_get(main["externalSocketPath"]), (err, main))
+        logs = in_container(i, "outerctl", "log", "list")
+        check(f"image log add is registered {when}", "/var/log/pair-extra.log" in logs.stdout and
+              "/var/lib/outershell/apps/org.example.pair/backend.log" in logs.stdout, logs.stdout + logs.stderr)
+    check_pair("at start")
+    err, _, _ = request("startApp", i, {"serviceID": "org.outershell.image.environment"})
+    served = until(lambda: (lambda e: e if e and e["isRunning"] and e.get("externalSocketPath") else None)(endpoint(i, "environment")), 30)
+    check_environment("a server declared in the image", relay_get(served["externalSocketPath"], "/") if served else b"",
+                      "/opt/image-bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
     err, _, _ = request("stop", i)
     check("stop", err is None and workspace(i)["state"] == "stopped", err)
     request("rebuild", i)
     w = wait(i)
-    check("rebuild keeps it stopped", w["state"] == "stopped" and not w.get("buildProgress"), w.get("buildProgress"))
+    check("rebuild keeps it stopped, and its name", w["state"] == "stopped" and not w.get("buildProgress") and
+          w["runtimeName"] == f"outershell-container-{i}", (w.get("buildProgress"), w["runtimeName"]))
     err, _, _ = request("start", i)
     check("start", err is None and workspace(i)["state"] == "running", err)
+    until(lambda: len([a for a in workspace(i)["apps"] if a["serviceID"] == "org.example.pair"]) == 2, 30)
+    check_pair("after a rebuild")
+    stable = f"outershell-container-{i}"
+    def docker_names():
+        listed = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}} {{.State}}"], capture_output=True, text=True,
+                                env=dict(os.environ, DOCKER_HOST="unix:///run/user/1000/docker.sock")).stdout
+        return sorted(line for line in listed.splitlines() if i in line)
+    check("the container keeps its stable name across rebuilds", workspace(i)["runtimeName"] == stable and
+          docker_names() == [f"{stable} running"], (workspace(i)["runtimeName"], docker_names()))
+    in_container(i, "sh", "-c", "echo kept > /data/kept")
+    legacy = f"outershell-{i}-1700000000000"
+    renamed = subprocess.run(["docker", "rename", stable, legacy], capture_output=True, text=True,
+                             env=dict(os.environ, DOCKER_HOST="unix:///run/user/1000/docker.sock"))
+    registered = subprocess.run(["/tmp/daemon/outerctl", "container", "upsert", "--container", i, "--provider", "docker",
+                                 "--runtime-name", legacy], capture_output=True, text=True, env=env)
+    check("a container with an earlier version's name", renamed.returncode == 0 and registered.returncode == 0 and
+          workspace(i)["runtimeName"] == legacy and workspace(i)["state"] == "running",
+          (renamed.stderr, registered.stdout + registered.stderr, workspace(i)["runtimeName"]))
+    request("rebuild", i)
+    w = wait(i)
+    kept = in_container(i, "cat", "/data/kept")
+    check("a rebuild moves it to the stable name, running, with its data", w["state"] == "running" and
+          w["runtimeName"] == stable and docker_names() == [f"{stable} running"] and kept.stdout == "kept\n",
+          (w["runtimeName"], docker_names(), kept.stdout, kept.stderr, w.get("buildProgress", {}).get("log", "")[-500:]))
+    held = socket.socket(); held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    held.bind(("127.0.0.1", 47123)); held.listen(1)
+    err, _, _ = request("configure", i, {"publishedPorts": [{"hostPort": 47123, "containerPort": 8000}]})
+    request("rebuild", i)
+    w = wait(i)
+    held.close()
+    check("a replacement that can't start leaves the container as it was",
+          err is None and w["buildProgress"]["phase"] == "failed" and w["state"] == "running" and w["runtimeName"] == stable and
+          docker_names() == [f"{stable} running"] and in_container(i, "cat", "/data/kept").stdout == "kept\n",
+          (err, w.get("buildProgress", {}).get("log", "")[-500:], w["runtimeName"], docker_names()))
+    err, _, _ = request("configure", i, {"publishedPorts": []})
+    check("configure", err is None, err)
     request("updateDockerfile", i, {"dockerfile": dockerfile + "RUN false\n"})
     request("rebuild", i)
     w = wait(i)

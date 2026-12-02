@@ -37,9 +37,9 @@ To make something the user can open:
    (see below), not in `/tmp`, so it survives a rebuild.
 2. Prefer a server that listens on a Unix socket; otherwise use a loopback TCP
    port.
-3. Declare it with `outerctl image add-endpoint` in the Dockerfile, then publish it
-   in the running container too, as described in
-   `/usr/local/share/outershell/OUTERCTL.md`.
+3. Declare it in the Dockerfile with `outerctl image backend upsert` and
+   `outerctl image endpoint upsert`, then publish it in the running container
+   too, as described in `/usr/local/share/outershell/OUTERCTL.md`.
 4. Tell the user the app's name, so they can open it in Outer Shell.
 
 """

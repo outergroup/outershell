@@ -62,7 +62,7 @@ Backlog=64
 | `WorkingDirectory` | Absolute child working directory | unchanged |
 | `Environment` | One `NAME=value` child environment entry | none |
 | `PassEnvironment` | Copy one named variable from `outershelld` | none |
-| `EnvironmentPolicy` | `clean` or `inherit` | `clean` |
+| `EnvironmentPolicy` | `clean` (only `PATH`, `PassEnvironment`, and `Environment`), or `inherit` (`outershelld`'s environment, with `Environment` entries in place of inherited ones of the same name) | `clean` |
 | `Start` | `manual`, `eager`, or `socket` | `manual` |
 | `Restart` | `never`, `on-failure`, or `always` | `on-failure` |
 | `RestartDelayMilliseconds` | Delay before restart, at most one hour | `1000` |
@@ -124,24 +124,36 @@ outerctl backend upsert \
   --outershell-owns true
 ```
 
-When authoring a container image, `outerctl image add-endpoint` (or its older
-name, `add-app`) writes the service file and startup registration without
-contacting a running `outershelld`:
+When authoring a container image, `outerctl image backend upsert … -- COMMAND`
+writes the service file at
+`/var/lib/outershell/services/BACKEND.outerservice` and records the
+registrations above, without contacting a running `outershelld`.
+`outerctl image endpoint upsert` records the backend's endpoints:
 
 ```dockerfile
-RUN outerctl image add-endpoint \
-    --id example \
-    --name "Example" \
-    --socket-argument=--socket \
-    -- /opt/example/bin/server
+RUN outerctl image backend upsert --backend example \
+        -- /opt/example/bin/server --port 8000 \
+    && outerctl image endpoint upsert --backend example --name "Example" --port 8000
 ```
 
-Use `--port PORT` (or its older name, `--tcp-port`) instead of
-`--socket-argument` for a loopback TCP server. The service file then has
-`TcpPort` and `ForwardSocket`, and `outershelld` serves the port at the
-endpoint's Unix socket itself; a `--socket-argument` service has `ReadySocket`.
-`--ready connect` writes `Ready=connect`.
+The records are kept in `/etc/outershell/registrations.d/BACKEND.outerregistration`,
+one `[Command]` section per command with one `Argument=` line per argument.
+`outerctl image apply`, which the container runs when it starts, sends them to
+`outershelld`: the backends, then their endpoints and logs, then their
+services.
+
+The service file has `EnvironmentPolicy=inherit`, so the server starts with the
+container's environment, which includes every `ENV` of the image. Outer Shell's
+variables (`HOME`, `USER`, `LOGNAME`, `XDG_RUNTIME_DIR`,
+`OUTERSHELLD_API_SOCKET`) replace inherited ones of the same name. Images built
+before this have `EnvironmentPolicy=clean`, and keep it until they are rebuilt.
+
+An endpoint's `--port PORT` adds `TcpPort` and `ForwardSocket` to the
+backend's service file, and `outershelld` serves the port at the endpoint's
+Unix socket, `/run/user/0/BACKEND`, itself; the endpoint is recorded with that
+`--socket-path`. An endpoint's `--socket-path` adds `ReadySocket`. The
+backend's `--ready connect` writes `Ready=connect`.
 
 The internal manager is intentionally not used on a working launchd/systemd host. The same registry remains compatible across all three managers.
 
-Image apps default to `Start=manual`: they are registered at container boot and start when opened through Outer Shell. Use `outerctl image add-endpoint --start eager` for an app that should start with the container. Rebuild existing images to regenerate their service definitions with the new default.
+Image apps default to `Start=manual`: they are registered at container boot and start when opened through Outer Shell. Use `--start eager` with `outerctl image backend upsert` for an app that should start with the container. Rebuild existing images to regenerate their service definitions with the new default.

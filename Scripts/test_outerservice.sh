@@ -129,4 +129,45 @@ essential_status=$?
 set -e
 [ "$essential_status" -eq 7 ]
 
-printf 'outerservice parser, live add/remove, socket activation, restart, readiness, forwarding, essential exit, and shutdown tests passed\n'
+# An inherited environment, with the service's own variables in place of
+# inherited ones of the same name.
+inherit_dir="$build_dir/inherit"
+mkdir -p "$inherit_dir/services"
+cat > "$inherit_dir/services/env.outerservice" <<EOF
+[Service]
+Format=1
+Executable=/bin/sh
+Argument=-c
+Argument=env > "\$ENV_OUT.tmp" && mv "\$ENV_OUT.tmp" "\$ENV_OUT"; exec sleep 30
+Environment=HOME=/service-home
+Environment=ENV_OUT=$inherit_dir/env
+EnvironmentPolicy=inherit
+Start=eager
+Restart=never
+EOF
+HOME=/inherited-home INHERITED_ONLY=kept OUTERSHELLD_API_SOCKET=/inherited.socket LISTEN_PID=1 LISTEN_FDS=1 \
+    OUTERSHELL_HOME="$home_dir" "$build_dir/outershelld" \
+    --service-manager internal \
+    --services-dir "$inherit_dir/services" \
+    --api-socket-path "$inherit_dir/api" \
+    --stay-alive >"$daemon_log.inherit" 2>&1 &
+daemon_pid=$!
+attempts=100
+while [ "$attempts" -gt 0 ] && [ ! -e "$inherit_dir/env" ]; do
+    sleep 0.05
+    attempts=$((attempts - 1))
+done
+grep -Fx 'INHERITED_ONLY=kept' "$inherit_dir/env" >/dev/null
+[ "$(grep -c '^HOME=' "$inherit_dir/env")" -eq 1 ]
+grep -Fx 'HOME=/service-home' "$inherit_dir/env" >/dev/null
+[ "$(grep -c '^OUTERSHELLD_API_SOCKET=' "$inherit_dir/env")" -eq 1 ]
+grep -Fx "OUTERSHELLD_API_SOCKET=$inherit_dir/api" "$inherit_dir/env" >/dev/null
+if grep -qx -e 'LISTEN_PID=1' -e 'LISTEN_FDS=.*' "$inherit_dir/env"; then
+    echo "the manager's socket activation variables were inherited" >&2
+    exit 1
+fi
+kill -TERM "$daemon_pid"
+wait "$daemon_pid" || true
+daemon_pid=""
+
+printf 'outerservice parser, live add/remove, socket activation, restart, readiness, forwarding, inherited environment, essential exit, and shutdown tests passed\n'

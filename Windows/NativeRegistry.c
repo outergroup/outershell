@@ -268,6 +268,14 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
                 fields[1] = malloc(size);
                 ok = fields[1] && snprintf(fields[1], size, "%s:main", fields[0]) > 0;
             }
+            if (ok && fields[0][0] && !fields[2][0]) {
+                const RegistryBackendRecord *owner = registry_store_find_backend(&store, fields[0]);
+                if (owner && owner->display_name && owner->display_name[0]) {
+                    free(fields[2]);
+                    fields[2] = _strdup(owner->display_name);
+                    ok = fields[2] != NULL;
+                }
+            }
             if (ok) {
                 uint16_t kind = read_uint16_le(request + 2), scheme = read_uint16_le(request + 4);
                 ok = fields[0][0] && fields[1][0] && fields[2][0] && registry_store_find_backend(&store, fields[0]) &&

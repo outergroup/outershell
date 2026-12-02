@@ -652,7 +652,11 @@ static void posix_assign_addresses(const ContainerRecord *record, const OrwvValu
 // Assigns addresses once a container that just started has registered the apps in its image.
 static void posix_assign_addresses_after_start(const ContainerRecord *record) {
     OrwvValue *configuration = posix_configuration(record->id);
-    const char *list[] = {"/bin/ls", "/etc/outershell/apps.d", NULL};
+    const char *list[] = {"/bin/sh", "-c",
+                          "cd /etc/outershell/apps.d 2>/dev/null && /bin/ls; "
+                          "cd /etc/outershell/registrations.d 2>/dev/null && "
+                          "grep -l -x -e Argument=endpoint -e Argument=app -- *.outerregistration 2>/dev/null; true",
+                          NULL};
     for (int attempt = 0; attempt < 20; attempt++) {
         PosixProcess process = {0};
         ContainerError error = {0};
@@ -662,8 +666,9 @@ static void posix_assign_addresses_after_start(const ContainerRecord *record) {
         bool complete = true;
         for (char *name = listed ? strtok(process.out.data, " \t\r\n") : NULL; name; name = strtok(NULL, " \t\r\n")) {
             size_t length = strlen(name);
-            if (length < 4 || strcmp(name + length - 3, ".sh")) continue;
-            name[length - 3] = 0;
+            if (length > 3 && !strcmp(name + length - 3, ".sh")) name[length - 3] = 0;
+            else if (length > 18 && !strcmp(name + length - 18, ".outerregistration")) name[length - 18] = 0;
+            else continue;
             complete = complete && apps && container_item(apps, "serviceID", name);
         }
         posix_process_free(&process);

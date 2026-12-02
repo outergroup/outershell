@@ -366,6 +366,7 @@ static ContainerHost windows_container_host(WindowsContainerHost *storage, Wsl *
         .context = storage,
         .provider_id = container_provider_id(runtime),
         .remove_verb = runtime == RUNTIME_DOCKER ? "rm" : "remove",
+        .supports_rename = runtime == RUNTIME_DOCKER,
         .supports_init = runtime == RUNTIME_DOCKER,
         .supports_stop_timeout = true,
         .supports_restart_policies = true,

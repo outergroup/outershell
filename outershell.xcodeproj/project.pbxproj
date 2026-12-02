@@ -25,11 +25,11 @@
 		AG0000000000000000000020 /* OuterShellPlatform.c in Sources */ = {isa = PBXBuildFile; fileRef = 37B4F9E22FA1B00100873894 /* OuterShellPlatform.c */; };
 		AG0000000000000000000021 /* OuterShellDownloader.c in Sources */ = {isa = PBXBuildFile; fileRef = 37B4F9F12FA1B00100873894 /* OuterShellDownloader.c */; };
 		AG0000000000000000000022 /* OuterShellDownloaderApple.m in Sources */ = {isa = PBXBuildFile; fileRef = 37B4F9F22FA1B00100873894 /* OuterShellDownloaderApple.m */; };
+		CM0000000000000000000001 /* ContainerMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = CM0000000000000000000002 /* ContainerMenu.swift */; };
 		OA0000000000000000000002 /* OffsetArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = OA0000000000000000000001 /* OffsetArchive.swift */; };
 		OA0000000000000000000003 /* OffsetArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = OA0000000000000000000001 /* OffsetArchive.swift */; };
 		OB0000000000000000000002 /* OverviewLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = OB0000000000000000000001 /* OverviewLayout.swift */; };
 		OB0000000000000000000003 /* OverviewLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = OB0000000000000000000001 /* OverviewLayout.swift */; };
-		CM0000000000000000000001 /* ContainerMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = CM0000000000000000000002 /* ContainerMenu.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -74,9 +74,9 @@
 		AG0000000000000000000001 /* Outer Shell.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Outer Shell.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		AG0000000000000000000003 /* OuterShellAgent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OuterShellAgent.swift; sourceTree = "<group>"; };
 		AG0000000000000000000023 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		CM0000000000000000000002 /* ContainerMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContainerMenu.swift; sourceTree = "<group>"; };
 		OA0000000000000000000001 /* OffsetArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OffsetArchive.swift; sourceTree = "<group>"; };
 		OB0000000000000000000001 /* OverviewLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverviewLayout.swift; sourceTree = "<group>"; };
-		CM0000000000000000000002 /* ContainerMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContainerMenu.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */

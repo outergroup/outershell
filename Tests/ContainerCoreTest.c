@@ -311,6 +311,7 @@ static ContainerHost fake_host(bool docker) {
     return (ContainerHost){
         .provider_id = docker ? "docker" : "wsl.container",
         .remove_verb = docker ? "rm" : "remove",
+        .supports_rename = docker,
         .supports_init = docker,
         .supports_stop_timeout = true,
         .supports_restart_policies = true,
@@ -535,13 +536,13 @@ static void test_rebuild(void) {
     expect_text("new identifier", "", container_copy_text(result.runtime_id),
                 "0000000000000000000000000000000000000000000000000000000000000001");
     expect_text("registered name", "", container_copy_text(fake.registered),
-                "outershell-11111111-2222-3333-4444-555555555555-42");
+                "outershell-container-11111111-2222-3333-4444-555555555555");
     expect_commands("rebuild of a running container",
         "build --progress plain --tag outershell/managed-11111111-2222-3333-4444-555555555555:latest "
         "--file /home/c/Dockerfile.outershell /home/c/BuildContext\n"
         "image inspect outershell/managed-11111111-2222-3333-4444-555555555555:latest\n"
         "volume inspect outershell-11111111-2222-3333-4444-555555555555-00000000-0000-4000-8000-000000000001\n"
-        "create --name outershell-11111111-2222-3333-4444-555555555555-42 --label org.outershell.container-id=11111111-2222-3333-4444-555555555555 "
+        "create --name outershell-container-11111111-2222-3333-4444-555555555555 --label org.outershell.container-id=11111111-2222-3333-4444-555555555555 "
         "--init --stop-timeout 30 --cpus 2 --memory 2048M "
         "--mount type=bind,source=/home/c/BuildContext,target=/var/lib/outershell/project "
         "--mount type=volume,source=outershell-11111111-2222-3333-4444-555555555555-00000000-0000-4000-8000-000000000001,target=/var/data "
@@ -585,6 +586,63 @@ static void test_rebuild(void) {
     expect(strstr(fake.commands.data, "rm --force 0000") && strstr(fake.commands.data, "start old") &&
            !strstr(fake.commands.data, "rm --force old"), "the previous container is restarted and kept");
     expect(!fake.registered[0], "a failed replacement is not registered");
+    container_result_free(&result);
+
+    const char *stable = "outershell-container-11111111-2222-3333-4444-555555555555";
+    host = fake_host(true);
+    rebuild_fixture();
+    subject = fake_subject(stable, true);
+    expect(container_rebuild(&host, &subject, &result) && result.running, "a container with its own name is rebuilt");
+    expect_commands("rebuild that renames the previous container aside",
+        "build --progress plain --tag outershell/managed-11111111-2222-3333-4444-555555555555:latest "
+        "--file /home/c/Dockerfile.outershell /home/c/BuildContext\n"
+        "image inspect outershell/managed-11111111-2222-3333-4444-555555555555:latest\n"
+        "rename outershell-container-11111111-2222-3333-4444-555555555555 "
+        "outershell-container-11111111-2222-3333-4444-555555555555-replaced-42\n"
+        "volume inspect outershell-11111111-2222-3333-4444-555555555555-00000000-0000-4000-8000-000000000001\n"
+        "create --name outershell-container-11111111-2222-3333-4444-555555555555 --label org.outershell.container-id=11111111-2222-3333-4444-555555555555 "
+        "--init --stop-timeout 30 --cpus 2 --memory 2048M "
+        "--mount type=bind,source=/home/c/BuildContext,target=/var/lib/outershell/project "
+        "--mount type=volume,source=outershell-11111111-2222-3333-4444-555555555555-00000000-0000-4000-8000-000000000001,target=/var/data "
+        "outershell/managed-11111111-2222-3333-4444-555555555555:latest\n"
+        "stop outershell-container-11111111-2222-3333-4444-555555555555-replaced-42\n"
+        "start 0000000000000000000000000000000000000000000000000000000000000001\n"
+        "rm --force outershell-container-11111111-2222-3333-4444-555555555555-replaced-42\n");
+    expect(!strcmp(fake.registered, stable), "the replacement keeps the container's name");
+    container_result_free(&result);
+
+    host = fake_host(true);
+    rebuild_fixture();
+    fake_respond("create", false, "no\n");
+    subject = fake_subject(stable, true);
+    expect(!container_rebuild(&host, &subject, &result), "a replacement that cannot be created fails");
+    expect(strstr(fake.commands.data, "\nrename outershell-container-11111111-2222-3333-4444-555555555555-replaced-42 "
+                                      "outershell-container-11111111-2222-3333-4444-555555555555\n") &&
+           !strstr(fake.commands.data, "\nstop ") && !strstr(fake.commands.data, "\nrm ") && !fake.registered[0],
+           "the previous container gets its name back, still running");
+    container_result_free(&result);
+
+    host = fake_host(true);
+    rebuild_fixture();
+    fake_respond("start 00", false, "");
+    subject = fake_subject(stable, true);
+    expect(!container_rebuild(&host, &subject, &result), "a renamed-aside replacement that cannot start fails");
+    {
+        const char *back = strstr(fake.commands.data, "\nrename outershell-container-11111111-2222-3333-4444-555555555555-replaced-42 "
+                                                      "outershell-container-11111111-2222-3333-4444-555555555555\n");
+        const char *restart = strstr(fake.commands.data, "\nstart outershell-container-11111111-2222-3333-4444-555555555555\n");
+        expect(strstr(fake.commands.data, "\nrm --force 0000") && back && restart && back < restart,
+               "the previous container gets its name back and runs again");
+    }
+    container_result_free(&result);
+
+    host = fake_host(true);
+    rebuild_fixture();
+    subject = fake_subject(stable, false);
+    expect(container_rebuild(&host, &subject, &result) && !result.running, "a stopped container with its own name stays stopped");
+    expect(!strstr(fake.commands.data, "\nstart ") && !strstr(fake.commands.data, "\nstop ") &&
+           strstr(fake.commands.data, "\nrm --force outershell-container-11111111-2222-3333-4444-555555555555-replaced-42\n"),
+           "a stopped container is replaced without starting");
     container_result_free(&result);
 
     host = fake_host(true);
@@ -660,6 +718,7 @@ static ContainerHost apple_host(void) {
     ContainerHost host = fake_host(true);
     host.provider_id = "apple.container";
     host.remove_verb = "delete";
+    host.supports_rename = false;
     host.supports_stop_timeout = host.supports_restart_policies = false;
     host.supports_host_network = host.supports_network_none = false;
     return host;
@@ -678,31 +737,54 @@ static void test_apple_runtime(void) {
     orwv_free(configuration);
 
     rebuild_fixture();
-    fake_respond("create", true, "outershell-11111111-2222-3333-4444-555555555555-42\n");
+    fake_respond("create", true, "outershell-container-11111111-2222-3333-4444-555555555555\n");
     fake_put("/home/c/Volume Archives/00000000-0000-4000-8000-000000000001.tar", "tar");
     fake_respond("volume inspect", false, "");
     ContainerSubject subject = fake_subject("old", false);
     ContainerResult result = {0};
     expect(container_rebuild(&host, &subject, &result), "an Apple container is rebuilt");
     expect_text("Apple container identifier", "", container_copy_text(result.runtime_id),
-                "outershell-11111111-2222-3333-4444-555555555555-42");
+                "outershell-container-11111111-2222-3333-4444-555555555555");
     expect(!strstr(fake.commands.data, "--stop-timeout") && !strstr(fake.commands.data, "--network") &&
            strstr(fake.commands.data, "run --rm --user 0 ") && strstr(fake.commands.data, "\ndelete --force old\n"),
            "Apple container gets only the options it knows");
+    container_result_free(&result);
+
+    host = apple_host();
+    rebuild_fixture();
+    fake_respond("create", true, "outershell-container-11111111-2222-3333-4444-555555555555\n");
+    fake_respond("volume inspect", false, "");
+    subject = fake_subject("outershell-container-11111111-2222-3333-4444-555555555555", true);
+    expect(container_rebuild(&host, &subject, &result) && result.running, "an Apple container with its own name is rebuilt");
+    {
+        const char *removed = strstr(fake.commands.data, "\ndelete --force outershell-container-11111111-2222-3333-4444-555555555555\n");
+        const char *created = strstr(fake.commands.data, "\ncreate --name outershell-container-11111111-2222-3333-4444-555555555555 ");
+        expect(removed && created && removed < created && !strstr(fake.commands.data, "\nrename ") &&
+               !strstr(fake.commands.data, "\nstop "), "a runtime that can't rename removes the container first");
+    }
+    container_result_free(&result);
+
+    host = apple_host();
+    rebuild_fixture();
+    fake_respond("create", false, "no\n");
+    fake_respond("volume inspect", false, "");
+    subject = fake_subject("outershell-container-11111111-2222-3333-4444-555555555555", true);
+    expect(!container_rebuild(&host, &subject, &result) && result.replaced,
+           "when a runtime that can't rename fails to create the replacement, the container is gone");
     container_result_free(&result);
 }
 
 static void test_change_runtime(void) {
     ContainerHost previous = fake_host(true), host = apple_host();
     rebuild_fixture();
-    fake_respond("create", true, "outershell-11111111-2222-3333-4444-555555555555-42\n");
+    fake_respond("create", true, "outershell-container-11111111-2222-3333-4444-555555555555\n");
     fake_respond("volume inspect", false, "");
     // What the export writes, which the new runtime's volume is restored from.
     fake_put("/home/c/Volume Archives/00000000-0000-4000-8000-000000000001.tar", "tar");
     ContainerSubject subject = fake_subject("old", true);
     ContainerResult result = {0};
     expect(container_change_runtime(&host, &previous, &subject, &result), "a container moves to another runtime");
-    expect(result.running && result.replaced && !strcmp(fake.registered, "outershell-11111111-2222-3333-4444-555555555555-42"),
+    expect(result.running && result.replaced && !strcmp(fake.registered, "outershell-container-11111111-2222-3333-4444-555555555555"),
            "the moved container runs and is registered");
     const char *commands = fake.commands.data;
     const char *stop = strstr(commands, "\nstop old\n"), *export = strstr(commands, " -cpf /transfer/");
@@ -717,13 +799,13 @@ static void test_change_runtime(void) {
     previous = fake_host(true);
     host = apple_host();
     rebuild_fixture();
-    fake_respond("create", true, "outershell-11111111-2222-3333-4444-555555555555-42\n");
+    fake_respond("create", true, "outershell-container-11111111-2222-3333-4444-555555555555\n");
     fake_respond("volume inspect", false, "");
     fake_respond("start outershell-", false, "");
     subject = fake_subject("old", true);
     expect(!container_change_runtime(&host, &previous, &subject, &result), "a moved container that cannot start fails");
     commands = fake.commands.data;
-    expect(strstr(commands, "\ndelete --force outershell-11111111") && strstr(commands, "\nstart old\n") &&
+    expect(strstr(commands, "\ndelete --force outershell-container-11111111") && strstr(commands, "\nstart old\n") &&
            !strstr(commands, "\nrm --force old\n") && !fake.registered[0], "the old container is restarted and kept");
     container_result_free(&result);
 }

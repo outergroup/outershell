@@ -551,7 +551,7 @@ static unsigned char *posix_environment_response(size_t *response_length) {
         pthread_t threads[8];
         bool started[8] = {false};
         for (size_t i = start; i < count && i < start + 8; i++)
-            started[i - start] = pthread_create(&threads[i - start], NULL, posix_resolve_environment, &environment[i]) == 0;
+            started[i - start] = posix_start_thread(&threads[i - start], posix_resolve_environment, &environment[i]) == 0;
         for (size_t i = start; i < count && i < start + 8; i++) {
             if (started[i - start]) pthread_join(threads[i - start], NULL);
             else posix_resolve_environment(&environment[i]);

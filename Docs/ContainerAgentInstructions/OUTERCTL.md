@@ -2,37 +2,59 @@
 
 `outerctl image` records portable declarations in an OCI image. These commands
 are intended for Dockerfile `RUN` instructions: they do not need a running
-`outershelld`, and they do not start software during the image build. When the
+`outershelld`, they never register anything with one, and they do not start
+software during the image build. When the
 container starts, Outer Shell's internal service manager reads the declarations
 and publishes them to the server-level Outer Shell.
 
 ## Publish an endpoint
 
-`outerctl image add-endpoint` declares an endpoint, and the server that
-provides it:
+An endpoint belongs to a backend: the server that provides it. In a
+Dockerfile, declare them with the same commands and options that register them
+with a running Outer Shell, preceded by `image`:
 
 ```dockerfile
-RUN outerctl image add-endpoint \
-    --id ID \
-    --name "Display Name" \
-    [--url /initial/path] \
-    [--working-directory /absolute/path] \
-    [--icon-path /absolute/path/icon.png] \
-    [--start manual|eager] \
-    [--needs-address] \
-    [--ready http|connect] \
-    (--port PORT | --socket-argument=OPTION) \
-    -- /absolute/path/to/server [ARGUMENTS...]
+RUN outerctl image backend upsert --backend my-app \
+        -- /usr/local/bin/python3 -m http.server 8000 --bind 127.0.0.1 --directory /srv \
+    && outerctl image endpoint upsert --backend my-app --name "My App" --port 8000
 ```
 
-Use exactly one transport:
+`outerctl image backend upsert` takes the options of `outerctl backend upsert`
+(`--backend ID`, and optionally `--name NAME`), and after `--`, the server that
+provides the backend's endpoints, with these options:
 
-- `--port PORT` starts the declared server, which listens on `127.0.0.1:PORT`.
-  Outer Shell serves that port at the endpoint's Unix socket,
-  `/run/user/0/org.outershell.image.ID`. The image needs nothing else.
-- `--socket-argument=OPTION` starts the executable with an additional
-  `OPTION=/run/user/0/org.outershell.image.ID` argument. Use this when the
-  server can listen directly on a Unix socket.
+- `--working-directory PATH`: where the server starts (default: `/root`).
+- `--start manual|eager`: by default (`manual`), the server starts the first
+  time the user opens one of its endpoints after the container starts. Use
+  `eager` for a service that should run whenever the container runs, such as
+  one that does work in the background. Either way, it is restarted after
+  failure.
+- `--ready http|connect`: see below.
+- `--needs-address`: see below.
+
+The server starts with the image's environment, as the container's own command
+would: every `ENV` in the Dockerfile applies, including those after the
+declaration. Outer Shell sets `HOME=/root`, `USER=root`, `LOGNAME=root`,
+`XDG_RUNTIME_DIR=/run/user/0`, and `OUTERSHELLD_API_SOCKET` on top. The server's
+output is kept as the backend's log. Backend IDs contain 1–90
+letters, digits, periods, underscores, or hyphens.
+
+`outerctl image endpoint upsert` takes the options of `outerctl endpoint
+upsert`: `--backend ID`, `--name NAME`, `--url PATH`, `--icon-path PATH`,
+`--endpoint-id ID`, and how the endpoint is reached:
+
+- `--port PORT`: the backend's server listens on `127.0.0.1:PORT`. Outer Shell
+  serves that port at the endpoint's Unix socket, `/run/user/0/BACKEND`. The
+  image needs nothing else. A backend's server provides one port; several
+  endpoints can use it, with different `--url`s.
+- `--socket-path PATH`: the server listens on this Unix socket itself.
+
+`--endpoint-id` defaults to `BACKEND:main`. Give each further endpoint of a
+backend its own `--endpoint-id`: declaring an endpoint with the same ID again
+replaces it. `--name` defaults to the backend's name, if it has one.
+
+`outerctl image log add --backend ID --path PATH` adds another log file to a
+backend.
 
 The endpoint becomes reachable once the server answers an HTTP request, with
 any status. A server that accepts connections before it can answer, as some
@@ -40,34 +62,28 @@ development servers do, is not opened until it answers. For a server that
 doesn't speak HTTP, use `--ready connect`: it is ready once it accepts a
 connection.
 
-`outerctl image add-app` and `--tcp-port` are older names for `add-endpoint`
-and `--port`, and still work.
+Declaring a backend, an endpoint, or a log again replaces it. The declarations
+are kept in `/etc/outershell/registrations.d`; Outer Shell registers them each
+time the container starts, so they are part of the image and survive rebuilds.
 
-By default (`--start manual`), the server starts the first time the user
-opens the endpoint after the container starts. Use `--start eager` for a service
-that should run whenever the container runs, such as one that does work in the
-background. Either way, it is restarted after failure.
-Its logs are exposed through Outer Shell. `--url` defaults to `/`, and
-`--working-directory` defaults to `/root`.
-
-Example:
+Example, for a server that listens on a Unix socket:
 
 ```dockerfile
-RUN outerctl image add-endpoint \
-    --id jupyter-work \
-    --name "JupyterLab: work" \
-    --url /lab \
-    --working-directory /work \
-    --socket-argument=--ServerApp.sock \
-    -- /opt/venvs/default/bin/jupyter-lab \
-        --allow-root \
-        --no-browser \
-        --ServerApp.sock_mode=0600 \
-        --IdentityProvider.token= \
-        --ServerApp.password= \
-        --ServerApp.allow_remote_access=True \
-        --ServerApp.root_dir=/work
+RUN outerctl image backend upsert --backend jupyter-work --working-directory /work \
+        -- /opt/venvs/default/bin/jupyter-lab \
+            --allow-root \
+            --no-browser \
+            --ServerApp.sock=/run/user/0/jupyter-work \
+            --ServerApp.sock_mode=0600 \
+            --IdentityProvider.token= \
+            --ServerApp.password= \
+            --ServerApp.allow_remote_access=True \
+            --ServerApp.root_dir=/work \
+    && outerctl image endpoint upsert --backend jupyter-work --name "JupyterLab: work" \
+        --url /lab --socket-path /run/user/0/jupyter-work
 ```
+
+### Host names and addresses
 
 Outer Loop passes the browser's host name through to the app, the way a reverse
 proxy would. The app sees a `Host` header like
@@ -102,16 +118,16 @@ endpoints; `OUTERSHELL_APP_ORIGIN` is set only when there is exactly one.
 ## Publish an endpoint in the running container
 
 A declaration in the Dockerfile takes effect at the next rebuild. To publish
-the same endpoint right away, run the identical `outerctl image add-endpoint` command in
-the running container, then run the registration script it writes:
+the same endpoint right away, run the identical `outerctl image` commands in
+the running container, then register what they recorded:
 
 ```sh
-sh /etc/outershell/apps.d/org.outershell.image.ID.sh
+outerctl image apply
 ```
 
 The endpoint then appears in Outer Shell and starts like an endpoint declared in
 the image. Running `outerctl image add-command` in the running container publishes
-a command-line tool the same way, without a separate script.
+a command-line tool the same way, without a separate step.
 
 ## Publish a command-line tool
 
@@ -146,7 +162,7 @@ RUN outerctl image add-command \
 
 ## Rules and inspection
 
-- IDs contain 1–48 letters, digits, periods, underscores, or hyphens.
+- Command IDs contain 1–48 letters, digits, periods, underscores, or hyphens.
 - Executables, working directories, and icon paths are absolute paths inside
   the image.
 - Icon files must already exist when `outerctl image` runs. Common bitmap

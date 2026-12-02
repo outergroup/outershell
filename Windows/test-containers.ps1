@@ -57,7 +57,7 @@ FROM $Image
 $support
 RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /srv/outershell-test && echo $marker > /srv/outershell-test/index.html
-RUN outerctl image add-endpoint --id outershell-test --name "Container test" --port 8000 -- /usr/bin/python3 -m http.server 8000 --bind 127.0.0.1 --directory /srv/outershell-test
+RUN outerctl image backend upsert --backend org.outershell.image.outershell-test -- /usr/bin/python3 -m http.server 8000 --bind 127.0.0.1 --directory /srv/outershell-test && outerctl image endpoint upsert --backend org.outershell.image.outershell-test --name "Container test" --port 8000
 "@
 
 $name = "$Provider integration test " + [guid]::NewGuid().ToString('N')
@@ -89,7 +89,7 @@ try {
         if (!$page) { Start-Sleep -Milliseconds 500 }
     }
     if (!$page -or !$page.Contains($marker)) { throw "The test app did not return its marker page: $page" }
-    Write-Output 'PASS named-pipe forwarding to an outerctl image add-endpoint server'
+    Write-Output 'PASS named-pipe forwarding to a server declared with outerctl image backend upsert'
     foreach ($verb in @('stopApp', 'startApp', 'restartApp')) {
         Operation $verb @{workspaceID=$id; serviceID=$app.serviceID} | Out-Null
         Write-Output "PASS $verb"

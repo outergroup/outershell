@@ -6,11 +6,14 @@ if [ "$(/usr/bin/id -u)" != 0 ]; then
     exit 1
 fi
 /bin/mkdir -p /run/user/0 /root/.config/outerssh /var/lib/outershell/services \
-    /var/lib/outershell/apps /etc/outershell/apps.d /root/.cache
+    /var/lib/outershell/apps /etc/outershell/apps.d \
+    /etc/outershell/registrations.d /root/.cache
 /bin/chmod 0700 /run/user/0 /root/.config/outerssh
 /usr/bin/printf '%s\n' '%t/outershelld-api' \
     >/root/.config/outerssh/http-unix.allow
 /bin/chmod 0600 /root/.config/outerssh/http-unix.allow
+# Servers declared in the image start with this environment: the image's ENV,
+# and these.
 export HOME=/root USER=root LOGNAME=root XDG_RUNTIME_DIR=/run/user/0
 export OUTERSHELL_HOME=/var/lib/outershell
 export OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api
@@ -47,6 +50,8 @@ while [ ! -S /run/user/0/outershelld-api ] && [ "${attempts}" -lt 120 ]; do
     attempts=$((attempts + 1))
     /bin/sleep 0.1
 done
+/usr/local/bin/outerctl image apply || \
+    /usr/bin/printf 'Some registrations recorded in the image failed.\n' >&2
 for registration in /etc/outershell/apps.d/*.sh; do
     [ -f "${registration}" ] || continue
     /bin/sh "${registration}" || \

@@ -22,8 +22,9 @@ For any other agent, add it to the Dockerfile:
   `VOLUME`.
 - **Runs in a terminal:** register it with `RUN outerctl image add-command`,
   and it appears among the container's terminal commands.
-- **Runs in a browser:** register it with `RUN outerctl image add-endpoint`, and it
-  appears with the container's apps; see
+- **Runs in a browser:** register it with `RUN outerctl image backend upsert`
+  and `outerctl image endpoint upsert`, and it appears with the container's
+  apps; see
   [Publish another app](#publish-another-app).
 
 These snippets are ordinary Dockerfile instructions. They can be used in Outer
@@ -167,7 +168,7 @@ VOLUME ["/var/lib/codex"]
 ```
 
 Then publish an interactive command launcher. This is distinct from
-`image add-endpoint`: the command runs only after someone copies and invokes it in a
+an endpoint: the command runs only after someone copies and invokes it in a
 terminal. Put any PNG, JPEG, GIF, TIFF, or BMP icon in the Dockerfile's build
 context, copy it into the image, and register its absolute path. The example
 asset is available at `ContainerCookbookAssets/codex-cli.png`:
@@ -272,28 +273,27 @@ Installing JupyterLab does not decide how it should appear. This separate step
 publishes one app rooted at `/work`:
 
 ```dockerfile
-RUN outerctl image add-endpoint \
-    --id jupyter-work \
-    --name "JupyterLab: work" \
-    --url /lab \
-    --working-directory /work \
-    --socket-argument=--ServerApp.sock \
-    -- /opt/venvs/default/bin/jupyter-lab \
-        --allow-root \
-        --no-browser \
-        --ServerApp.sock_mode=0600 \
-        --IdentityProvider.token= \
-        --ServerApp.password= \
-        --ServerApp.allow_remote_access=True \
-        --ServerApp.root_dir=/work
+RUN outerctl image backend upsert --backend jupyter-work --working-directory /work \
+        -- /opt/venvs/default/bin/jupyter-lab \
+            --allow-root \
+            --no-browser \
+            --ServerApp.sock=/run/user/0/jupyter-work \
+            --ServerApp.sock_mode=0600 \
+            --IdentityProvider.token= \
+            --ServerApp.password= \
+            --ServerApp.allow_remote_access=True \
+            --ServerApp.root_dir=/work \
+    && outerctl image endpoint upsert --backend jupyter-work --name "JupyterLab: work" \
+        --url /lab --socket-path /run/user/0/jupyter-work
 ```
 
 Browsers reach the socket through Outer Shell's own hostname, not
 `localhost`, so JupyterLab needs `--ServerApp.allow_remote_access=True`.
 
-`outerctl image add-endpoint` writes the portable service declaration and startup
-registration into the image. It chooses the Unix socket and log paths, and it
-does not require a running daemon during the build.
+`outerctl image backend upsert` writes the portable service declaration into
+the image, and `outerctl image endpoint upsert` the endpoint's registration
+(see [Publish another app](#publish-another-app)). Neither needs a running
+daemon during the build.
 
 Create additional JupyterLab apps by repeating the step with another ID, name,
 and working directory. They can share the same Python environment.
@@ -338,28 +338,27 @@ RUN set -eux; \
 
 ## Publish RStudio Server as an Outer Shell app
 
-RStudio Server listens on a TCP port. `--port` tells Outer Shell to serve that
-loopback port at the endpoint's Unix socket once RStudio Server answers:
+RStudio Server listens on a TCP port. The backend declares the server, and the
+endpoint's `--port` tells Outer Shell to serve that loopback port at the
+endpoint's Unix socket once RStudio Server answers:
 
 ```dockerfile
-RUN outerctl image add-endpoint \
-    --id rstudio \
-    --name "RStudio Server" \
-    --port 8787 \
-    -- /usr/lib/rstudio-server/bin/rserver \
-        --server-user=root \
-        --server-daemonize=0 \
-        --server-working-dir=/root \
-        --www-address=127.0.0.1 \
-        --www-port=8787 \
-        --www-thread-pool-size=2 \
-        --auth-none=1 \
-        --auth-minimum-user-id=0
+RUN outerctl image backend upsert --backend rstudio \
+        -- /usr/lib/rstudio-server/bin/rserver \
+            --server-user=root \
+            --server-daemonize=0 \
+            --server-working-dir=/root \
+            --www-address=127.0.0.1 \
+            --www-port=8787 \
+            --www-thread-pool-size=2 \
+            --auth-none=1 \
+            --auth-minimum-user-id=0 \
+    && outerctl image endpoint upsert --backend rstudio --name "RStudio Server" --port 8787
 ```
 
 ## Publish a TCP port to this server
 
-`outerctl image add-endpoint --port` keeps an application available to Outer
+An endpoint's `--port` keeps an application available to Outer
 Loop through its normal Unix-socket route. It does not publish that port from
 the container to the server.
 
@@ -382,20 +381,24 @@ create the server-to-container mapping by itself.
 
 ## Publish another app
 
-For another application that can listen on a Unix socket:
+Declare the application's server as a backend, and each page it serves as an
+endpoint. They take the same options as `outerctl backend upsert` and
+`outerctl endpoint upsert`:
 
 ```dockerfile
-RUN outerctl image add-endpoint \
-    --id my-app \
-    --name "My App" \
-    --url / \
-    --working-directory /srv/my-app \
-    --socket-argument=--socket \
-    -- /srv/my-app/server --no-browser
+RUN outerctl image backend upsert --backend my-app --working-directory /srv/my-app \
+        -- /srv/my-app/server --listen 127.0.0.1:4000 \
+    && outerctl image endpoint upsert --backend my-app --name "My App" --port 4000 \
+    && outerctl image endpoint upsert --backend my-app --endpoint-id my-app:admin \
+        --name "My App admin" --url /admin --port 4000
 ```
 
-Use a distinct ID for each independently launchable app. IDs contain letters,
-digits, periods, underscores, and hyphens.
+The first endpoint's ID defaults to `my-app:main`; give each further endpoint
+its own `--endpoint-id`. For an application that listens on a Unix socket,
+give the endpoint `--socket-path` instead of `--port`.
+
+Use a distinct backend ID for each independently launchable app. IDs contain
+letters, digits, periods, underscores, and hyphens.
 
 ## Add a non-root user
 
