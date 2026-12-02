@@ -1820,21 +1820,30 @@ struct ImageAppRequest {
     const char *socketArgument = "";
     const char *iconPath = "";
     const char *root = "/";
+    const char *ready = "http";
     uint32_t tcpPort = 0;
     int commandIndex = 0;
 };
 
-void printImageAddAppUsage(FILE *stream) {
+void printImageAddEndpointUsage(FILE *stream) {
     fputs(
-        "Usage: outerctl image add-app --id ID --name NAME [options] -- EXECUTABLE [ARGUMENTS...]\n"
+        "Usage: outerctl image add-endpoint --id ID --name NAME (--port PORT | --socket-argument OPTION) [options]\n"
+        "                                   -- EXECUTABLE [ARGUMENTS...]\n"
+        "Declares an endpoint, and the server that provides it. Outer Shell starts the\n"
+        "server and makes the endpoint reachable once the server answers.\n"
         "Options:\n"
-        "  --url PATH                 Initial app URL (default: /)\n"
-        "  --working-directory PATH   Service working directory (default: /root)\n"
-        "  --socket-argument OPTION   Append OPTION=<unix socket path> to the command\n"
-        "  --tcp-port PORT            Relay this loopback TCP port through a Unix socket\n"
+        "  --port PORT                The server listens on 127.0.0.1:PORT; Outer Shell serves it\n"
+        "                             at the endpoint's Unix socket (alias: --tcp-port)\n"
+        "  --socket-argument OPTION   Append OPTION=<unix socket path> to the command; the server\n"
+        "                             listens on that socket itself\n"
+        "  --ready http|connect       When the server is ready: it answers an HTTP request with any\n"
+        "                             status (default), or it accepts a connection\n"
+        "  --url PATH                 Initial endpoint URL (default: /)\n"
+        "  --working-directory PATH   Server working directory (default: /root)\n"
         "  --start manual|eager       Start when opened or at container boot (default: manual)\n"
         "  --needs-address            Don't start until OUTERSHELL_APP_ORIGINS is known\n"
-        "  --icon-path PATH           Icon path inside the image\n",
+        "  --icon-path PATH           Icon path inside the image\n"
+        "outerctl image add-app is an alias of add-endpoint.\n",
         stream
     );
 }
@@ -1914,13 +1923,20 @@ bool parseImageAddAppRequest(int argc,
                 return false;
             }
             request.startMode = value;
-        } else if (parseImageOption(index, argc, argv, "--tcp-port", value)) {
-            if (!parseUInt32(value, 65535, request.tcpPort) || request.tcpPort == 0) {
-                assignCString(errorMessage, "Invalid --tcp-port value.");
+        } else if (parseImageOption(index, argc, argv, "--port", value) ||
+                   parseImageOption(index, argc, argv, "--tcp-port", value)) {
+            if (request.tcpPort || !parseUInt32(value, 65535, request.tcpPort) || request.tcpPort == 0) {
+                assignCString(errorMessage, "Invalid --port value.");
                 return false;
             }
+        } else if (parseImageOption(index, argc, argv, "--ready", value)) {
+            if (strcmp(value, "http") != 0 && strcmp(value, "connect") != 0) {
+                assignCString(errorMessage, "--ready must be http or connect.");
+                return false;
+            }
+            request.ready = value;
         } else {
-            assignCString(errorMessage, "Unknown image add-app argument: ");
+            assignCString(errorMessage, "Unknown image add-endpoint argument: ");
             appendCString(errorMessage, argument);
             return false;
         }
@@ -1958,11 +1974,11 @@ bool parseImageAddAppRequest(int argc,
         }
     }
     if ((request.socketArgument[0] != '\0') == (request.tcpPort != 0)) {
-        assignCString(errorMessage, "Specify exactly one of --socket-argument or --tcp-port.");
+        assignCString(errorMessage, "Specify exactly one of --port or --socket-argument.");
         return false;
     }
     if (!isSingleLine(request.socketArgument) || !isSingleLine(request.iconPath)) {
-        assignCString(errorMessage, "Image app options must not contain newlines.");
+        assignCString(errorMessage, "Endpoint options must not contain newlines.");
         return false;
     }
     return true;
@@ -2061,67 +2077,30 @@ bool writeImageAppRegistration(const ImageAppRequest &request,
     return ok && finishImageFile(file, destination, 0755);
 }
 
-bool writeTcpImageAppWrapper(int argc,
-                             char *argv[],
-                             const ImageAppRequest &request,
-                             const char *socketPath,
-                             const char *destination) {
-    if (!makeParentDirectories(destination, 0755)) return false;
-    FILE *file = fopen(destination, "w");
-    if (!file) return false;
-    bool ok = fputs("#!/bin/bash\nset -eu\nsocket=", file) != EOF &&
-        shellQuote(file, socketPath);
-    if (ok) ok = fprintf(file, "\nport=%u\nrm -f \"${socket}\"\ncommand=(", request.tcpPort) >= 0;
-    for (int index = request.commandIndex; ok && index < argc; index += 1) {
-        ok = fputc(' ', file) != EOF && shellQuote(file, argv[index]);
-    }
-    if (ok) ok = fputs(
-        " )\n"
-        "\"${command[@]}\" &\n"
-        "command_pid=$!\n"
-        "proxy_pid=\n"
-        "cleanup() {\n"
-        "    trap - EXIT INT TERM HUP\n"
-        "    if [ -n \"${proxy_pid}\" ]; then kill \"${proxy_pid}\" 2>/dev/null || true; fi\n"
-        "    kill \"${command_pid}\" 2>/dev/null || true\n"
-        "    wait \"${command_pid}\" 2>/dev/null || true\n"
-        "    rm -f \"${socket}\"\n"
-        "}\n"
-        "trap cleanup EXIT\n"
-        "trap 'exit 0' INT TERM HUP\n"
-        "until curl --silent --max-time 1 --output /dev/null \"http://127.0.0.1:${port}/\"; do\n"
-        "    kill -0 \"${command_pid}\" 2>/dev/null || { wait \"${command_pid}\"; exit $?; }\n"
-        "    sleep 0.25\n"
-        "done\n"
-        "socat UNIX-LISTEN:\"${socket}\",fork,mode=0600 TCP:127.0.0.1:\"${port}\" &\n"
-        "proxy_pid=$!\n"
-        "wait -n \"${command_pid}\" \"${proxy_pid}\"\n",
-        file
-    ) != EOF;
-    return ok && finishImageFile(file, destination, 0755);
-}
-
+// The server's service. outershelld starts it, checks that it is ready, and for
+// a server on a port, serves the port at the endpoint's socket.
 bool writeImageAppService(int argc,
                           char *argv[],
                           const ImageAppRequest &request,
                           const char *socketPath,
                           const char *logPath,
-                          const char *wrapperPath,
                           const char *destination) {
     if (!makeParentDirectories(destination, 0755)) return false;
     FILE *file = fopen(destination, "w");
     if (!file) return false;
-    const char *executable = request.tcpPort ? wrapperPath : argv[request.commandIndex];
     bool ok = fprintf(file,
                       "[Service]\nFormat=1\nName=%s\nExecutable=%s\n",
                       request.displayName,
-                      executable) >= 0;
-    if (!request.tcpPort) {
-        for (int index = request.commandIndex + 1; ok && index < argc; index += 1) {
-            ok = fprintf(file, "Argument=%s\n", argv[index]) >= 0;
-        }
-        if (ok) ok = fprintf(file, "Argument=%s=%s\n", request.socketArgument, socketPath) >= 0;
+                      argv[request.commandIndex]) >= 0;
+    for (int index = request.commandIndex + 1; ok && index < argc; index += 1) {
+        ok = fprintf(file, "Argument=%s\n", argv[index]) >= 0;
     }
+    if (ok && request.tcpPort) {
+        ok = fprintf(file, "TcpPort=%u\nForwardSocket=%s\n", request.tcpPort, socketPath) >= 0;
+    } else if (ok) {
+        ok = fprintf(file, "Argument=%s=%s\nReadySocket=%s\n", request.socketArgument, socketPath, socketPath) >= 0;
+    }
+    if (ok) ok = fprintf(file, "Ready=%s\n", request.ready) >= 0;
     if (ok) {
         ok = fprintf(file,
                      "WorkingDirectory=%s\n"
@@ -2149,7 +2128,7 @@ int handleImageAddApp(int argc, char *argv[]) {
     Buffer errorMessage;
     if (!parseImageAddAppRequest(argc, argv, request, errorMessage)) {
         fprintf(stderr, "%s\n", errorMessage.data ? errorMessage.data : "Invalid image app definition.");
-        printImageAddAppUsage(stderr);
+        printImageAddEndpointUsage(stderr);
         freeBuffer(errorMessage);
         return 1;
     }
@@ -2159,26 +2138,22 @@ int handleImageAddApp(int argc, char *argv[]) {
     char socketPath[108];
     char appDirectory[PATH_MAX];
     char logPath[PATH_MAX];
-    char wrapperPath[PATH_MAX];
     snprintf(serviceID, sizeof(serviceID), "org.outershell.image.%s", request.id);
     snprintf(servicePath, sizeof(servicePath), "/var/lib/outershell/services/%s.outerservice", serviceID);
     snprintf(registrationPath, sizeof(registrationPath), "/etc/outershell/apps.d/%s.sh", serviceID);
     snprintf(socketPath, sizeof(socketPath), "/run/user/0/%s", serviceID);
     snprintf(appDirectory, sizeof(appDirectory), "/var/lib/outershell/apps/%s", serviceID);
     snprintf(logPath, sizeof(logPath), "%s/backend.log", appDirectory);
-    snprintf(wrapperPath, sizeof(wrapperPath), "/opt/outershell/image-apps/%s/start", serviceID);
 
     char hostServicePath[PATH_MAX];
     char hostRegistrationPath[PATH_MAX];
     char hostAppDirectory[PATH_MAX];
     char hostLogPath[PATH_MAX];
-    char hostWrapperPath[PATH_MAX];
     char hostWorkingDirectory[PATH_MAX];
     bool ok = imagePath(request.root, servicePath, hostServicePath, sizeof(hostServicePath)) &&
         imagePath(request.root, registrationPath, hostRegistrationPath, sizeof(hostRegistrationPath)) &&
         imagePath(request.root, appDirectory, hostAppDirectory, sizeof(hostAppDirectory)) &&
         imagePath(request.root, logPath, hostLogPath, sizeof(hostLogPath)) &&
-        imagePath(request.root, wrapperPath, hostWrapperPath, sizeof(hostWrapperPath)) &&
         imagePath(request.root,
                   request.workingDirectory,
                   hostWorkingDirectory,
@@ -2189,18 +2164,7 @@ int handleImageAddApp(int argc, char *argv[]) {
         FILE *log = fopen(hostLogPath, "a");
         ok = log && fclose(log) == 0 && chmod(hostLogPath, 0644) == 0;
     }
-    if (ok && request.tcpPort) {
-        ok = writeTcpImageAppWrapper(argc, argv, request, socketPath, hostWrapperPath);
-    }
-    if (ok) {
-        ok = writeImageAppService(argc,
-                                  argv,
-                                  request,
-                                  socketPath,
-                                  logPath,
-                                  wrapperPath,
-                                  hostServicePath);
-    }
+    if (ok) ok = writeImageAppService(argc, argv, request, socketPath, logPath, hostServicePath);
     if (ok) {
         ok = writeImageAppRegistration(request,
                                        serviceID,
@@ -2210,7 +2174,7 @@ int handleImageAddApp(int argc, char *argv[]) {
                                        hostRegistrationPath);
     }
     if (!ok) {
-        fprintf(stderr, "Could not write the image app definition: %s\n", strerror(errno));
+        fprintf(stderr, "Could not write the endpoint definition: %s\n", strerror(errno));
         freeBuffer(errorMessage);
         return 1;
     }
@@ -3448,7 +3412,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 #else
-    if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "add-app") == 0) {
+    if (argc >= 3 && strcmp(argv[1], "image") == 0 &&
+        (strcmp(argv[2], "add-endpoint") == 0 || strcmp(argv[2], "add-app") == 0)) {
         return handleImageAddApp(argc, argv);
     }
     if (argc >= 3 && strcmp(argv[1], "image") == 0 && strcmp(argv[2], "add-command") == 0) {

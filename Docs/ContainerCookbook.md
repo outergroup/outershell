@@ -22,7 +22,7 @@ For any other agent, add it to the Dockerfile:
   `VOLUME`.
 - **Runs in a terminal:** register it with `RUN outerctl image add-command`,
   and it appears among the container's terminal commands.
-- **Runs in a browser:** register it with `RUN outerctl image add-app`, and it
+- **Runs in a browser:** register it with `RUN outerctl image add-endpoint`, and it
   appears with the container's apps; see
   [Publish another app](#publish-another-app).
 
@@ -167,7 +167,7 @@ VOLUME ["/var/lib/codex"]
 ```
 
 Then publish an interactive command launcher. This is distinct from
-`image add-app`: the command runs only after someone copies and invokes it in a
+`image add-endpoint`: the command runs only after someone copies and invokes it in a
 terminal. Put any PNG, JPEG, GIF, TIFF, or BMP icon in the Dockerfile's build
 context, copy it into the image, and register its absolute path. The example
 asset is available at `ContainerCookbookAssets/codex-cli.png`:
@@ -272,7 +272,7 @@ Installing JupyterLab does not decide how it should appear. This separate step
 publishes one app rooted at `/work`:
 
 ```dockerfile
-RUN outerctl image add-app \
+RUN outerctl image add-endpoint \
     --id jupyter-work \
     --name "JupyterLab: work" \
     --url /lab \
@@ -291,7 +291,7 @@ RUN outerctl image add-app \
 Browsers reach the socket through Outer Shell's own hostname, not
 `localhost`, so JupyterLab needs `--ServerApp.allow_remote_access=True`.
 
-`outerctl image add-app` writes the portable service declaration and startup
+`outerctl image add-endpoint` writes the portable service declaration and startup
 registration into the image. It chooses the Unix socket and log paths, and it
 does not require a running daemon during the build.
 
@@ -323,7 +323,7 @@ expects R to have been installed by the preceding fragment:
 ```dockerfile
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends bash ca-certificates curl socat; \
+    apt-get install -y --no-install-recommends ca-certificates curl; \
     case "$(dpkg --print-architecture)" in \
         arm64) package_url='https://s3.amazonaws.com/rstudio-ide-build/server/jammy/arm64/rstudio-server-2026.07.0-139-arm64.deb' ;; \
         amd64) package_url='https://download2.rstudio.org/server/jammy/amd64/rstudio-server-2026.07.1-147-amd64.deb' ;; \
@@ -338,14 +338,14 @@ RUN set -eux; \
 
 ## Publish RStudio Server as an Outer Shell app
 
-RStudio Server speaks TCP. `--tcp-port` tells Outer Shell to create the
-loopback-to-Unix-socket adapter used by container apps:
+RStudio Server listens on a TCP port. `--port` tells Outer Shell to serve that
+loopback port at the endpoint's Unix socket once RStudio Server answers:
 
 ```dockerfile
-RUN outerctl image add-app \
+RUN outerctl image add-endpoint \
     --id rstudio \
     --name "RStudio Server" \
-    --tcp-port 8787 \
+    --port 8787 \
     -- /usr/lib/rstudio-server/bin/rserver \
         --server-user=root \
         --server-daemonize=0 \
@@ -357,12 +357,9 @@ RUN outerctl image add-app \
         --auth-minimum-user-id=0
 ```
 
-The TCP adapter requires `bash`, `curl`, and `socat`; the installation fragment
-above includes them.
-
 ## Publish a TCP port to this server
 
-`outerctl image add-app --tcp-port` keeps an application available to Outer
+`outerctl image add-endpoint --port` keeps an application available to Outer
 Loop through its normal Unix-socket route. It does not publish that port from
 the container to the server.
 
@@ -388,7 +385,7 @@ create the server-to-container mapping by itself.
 For another application that can listen on a Unix socket:
 
 ```dockerfile
-RUN outerctl image add-app \
+RUN outerctl image add-endpoint \
     --id my-app \
     --name "My App" \
     --url / \

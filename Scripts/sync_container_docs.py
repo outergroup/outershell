@@ -37,7 +37,7 @@ To make something the user can open:
    (see below), not in `/tmp`, so it survives a rebuild.
 2. Prefer a server that listens on a Unix socket; otherwise use a loopback TCP
    port.
-3. Declare it with `outerctl image add-app` in the Dockerfile, then publish it
+3. Declare it with `outerctl image add-endpoint` in the Dockerfile, then publish it
    in the running container too, as described in
    `/usr/local/share/outershell/OUTERCTL.md`.
 4. Tell the user the app's name, so they can open it in Outer Shell.
@@ -47,10 +47,11 @@ skill_body = agent[agent.index("## Preserve the result"):]
 (support / "skills/outer-shell/SKILL.md").write_text(skill_header + skill_body)
 if args.site is None:
     raise SystemExit(0)
-intro = """# Container apps
+intro = """# Container endpoints
 
-Use this guide to install and register apps inside an existing Outer Shell
-container, whether you edit its Dockerfile directly or use a coding agent.
+Use this guide to install software and register endpoints inside an existing
+Outer Shell container, whether you edit its Dockerfile directly or use a coding
+agent.
 
 ## Connect to the container
 
@@ -69,7 +70,7 @@ an Outer Shell-enabled image with `outerctl` installed. Host apps use the
 body = intro + agent.replace("# Outer Shell container", "## Configure the container", 1)
 body = body.replace("Read `/usr/local/share/outershell/OUTERCTL.md` before adding or changing a\npublished tool.", "Read the publishing reference below before adding or changing a published tool.")
 body += "\n---\n\n" + reference
-(args.site / "container-apps.md").write_text("---\nlayout: page\ntitle: Container apps\nparent: API\nnav_order: 1\npermalink: /api/containers/\n---\n\n[Download these instructions as Markdown](/api/containers/instructions.md)\n\n" + body)
+(args.site / "container-apps.md").write_text("---\nlayout: page\ntitle: Container endpoints\nparent: API\nnav_order: 1\npermalink: /api/containers/\n---\n\n[Download these instructions as Markdown](/api/containers/instructions.md)\n\n" + body)
 output = args.site / "api/containers"
 output.mkdir(parents=True, exist_ok=True)
 (output / "instructions.md").write_text(body)

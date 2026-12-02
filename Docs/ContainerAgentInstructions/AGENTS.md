@@ -37,7 +37,7 @@ tools, which `outerctl image` lines and the container's startup depend on. You
 may change the `FROM` image, but keep this line after it. Also keep the line
 `ENTRYPOINT ["/usr/local/bin/outershell-container-init"]`, which starts those
 tools and must run as root. `CMD` has no effect: publish servers with
-`outerctl image add-app` instead.
+`outerctl image add-endpoint` instead.
 
 After recording a durable change, prefer to mirror it in the running container
 so the user can use it immediately. For example, install the same packages,
@@ -71,8 +71,9 @@ put credentials or secret values in the Dockerfile or image.
 Outer Shell support is installed in this image. Use build-time `outerctl image`
 commands in the Dockerfile so published tools return after every rebuild:
 
-- `outerctl image add-app` publishes a browser or Outerframe app backed by a
-  managed service.
+- `outerctl image add-endpoint` publishes an endpoint, such as a browser or
+  Outerframe app, and the server that provides it. (`add-app` is an older name
+  for it.)
 - `outerctl image add-command` publishes a command-line tool whose launch
   command can be copied from Outer Shell.
 

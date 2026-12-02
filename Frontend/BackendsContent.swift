@@ -5323,7 +5323,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 [.bold("Keep its sign-in"), .plain(" across rebuilds by making its settings folder a "), .code("VOLUME"), .plain(".")],
                 [.bold("Runs in a terminal:"), .plain(" register it with "), .code("RUN outerctl image add-command"),
                  .plain(", and it appears among this container’s terminal commands.")],
-                [.bold("Runs in a browser:"), .plain(" register it with "), .code("RUN outerctl image add-app"),
+                [.bold("Runs in a browser:"), .plain(" register it with "), .code("RUN outerctl image add-endpoint"),
                  .plain(", and it appears with this container’s apps.")]
             ]
             for step in steps {

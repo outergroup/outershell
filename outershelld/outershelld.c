@@ -4738,7 +4738,8 @@ static void registered_backend_status(const RegistryBackendRecord *record,
             snprintf(status, status_size, "%s",
                      service_status.running ? "running" :
                      (service_status.available ? "available" :
-                      (service_status.failed ? "failed" : "stopped")));
+                      (service_status.failed ? "failed" :
+                       (service_status.state && !strcmp(service_status.state, "starting") ? "starting" : "stopped"))));
         }
     }
 }

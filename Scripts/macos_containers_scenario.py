@@ -123,9 +123,9 @@ def http_get(socket_path, path="/index.html"):
 
 
 DOCKERFILE = ("FROM alpine:3.22\nCOPY --from=outershell/support /outershell-rootfs/ /\n"
-              "RUN apk add --no-cache python3 bash curl socat && mkdir -p /srv/t && echo hello-from-{runtime} > /srv/t/index.html\n"
+              "RUN apk add --no-cache python3 && mkdir -p /srv/t && echo hello-from-{runtime} > /srv/t/index.html\n"
               "VOLUME /data\n"
-              "RUN outerctl image add-app --id test --name Test --tcp-port 8000 -- /usr/bin/python3 -m http.server 8000 "
+              "RUN outerctl image add-endpoint --id test --name Test --port 8000 -- /usr/bin/python3 -m http.server 8000 "
               "--bind 127.0.0.1 --directory /srv/t\n")
 
 
@@ -166,6 +166,9 @@ def scenario(runtime, others):
     if app:
         body = http_get(app["externalSocketPath"])
         check(f"{name}: HTTP through the relay reaches the app", f"hello-from-{name}".encode() in body, body[:200])
+        tools = tool(runtime, "exec", runtime_name, "sh", "-c", "command -v bash curl socat || true")
+        check(f"{name}: the image has no bash, curl or socat", tools.returncode == 0 and tools.stdout.strip() == "",
+              (tools.stdout, tools.stderr))
         allowlist = open(HOME + "/Library/Application Support/org.outerssh/http-unix.allow").read()
         check(f"{name}: relay is in the (temporary) allowlist", app["externalSocketPath"] in allowlist, allowlist)
         endpoints = open(HOME + "/Library/Application Support/org.outerssh/endpoints.d/outershell-containers").read()

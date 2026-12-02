@@ -11,7 +11,7 @@ c++ -std=c++17 -Wall -Wextra -Werror \
     "${repo_root}/Resources/outerctl.cpp"
 
 native_root="${test_root}/native"
-OUTERCTL_IMAGE_ROOT="${native_root}" "${test_root}/outerctl" image add-app \
+OUTERCTL_IMAGE_ROOT="${native_root}" "${test_root}/outerctl" image add-endpoint \
     --id jupyter-work \
     --name "JupyterLab: work" \
     --url /lab \
@@ -24,31 +24,49 @@ native_registration="${native_root}/etc/outershell/apps.d/org.outershell.image.j
 grep -Fx 'Start=manual' "${native_service}"
 grep -Fx 'Executable=/opt/venvs/default/bin/jupyter-lab' "${native_service}"
 grep -Fx 'Argument=--ServerApp.sock=/run/user/0/org.outershell.image.jupyter-work' "${native_service}"
+grep -Fx 'ReadySocket=/run/user/0/org.outershell.image.jupyter-work' "${native_service}"
+grep -Fx 'Ready=http' "${native_service}"
 grep -F -- "--url '/lab'" "${native_registration}"
 test -d "${native_root}/work"
 /bin/sh -n "${native_registration}"
 
 tcp_root="${test_root}/tcp"
-OUTERCTL_IMAGE_ROOT="${tcp_root}" "${test_root}/outerctl" image add-app \
+OUTERCTL_IMAGE_ROOT="${tcp_root}" "${test_root}/outerctl" image add-endpoint \
     --id rstudio \
     --name "RStudio Server" \
-    --tcp-port 8787 \
+    --port 8787 \
     -- /usr/lib/rstudio-server/bin/rserver --server-daemonize=0
 
 tcp_service="${tcp_root}/var/lib/outershell/services/org.outershell.image.rstudio.outerservice"
-tcp_wrapper="${tcp_root}/opt/outershell/image-apps/org.outershell.image.rstudio/start"
-grep -Fx 'Executable=/opt/outershell/image-apps/org.outershell.image.rstudio/start' "${tcp_service}"
+grep -Fx 'Executable=/usr/lib/rstudio-server/bin/rserver' "${tcp_service}"
+grep -Fx 'Argument=--server-daemonize=0' "${tcp_service}"
 grep -Fx 'Start=manual' "${tcp_service}"
-grep -F 'port=8787' "${tcp_wrapper}"
-grep -F 'UNIX-LISTEN:"${socket}"' "${tcp_wrapper}"
-/bin/bash -n "${tcp_wrapper}"
+grep -Fx 'TcpPort=8787' "${tcp_service}"
+grep -Fx 'ForwardSocket=/run/user/0/org.outershell.image.rstudio' "${tcp_service}"
+grep -Fx 'Ready=http' "${tcp_service}"
+test ! -e "${tcp_root}/opt/outershell/image-apps"
 
-if OUTERCTL_IMAGE_ROOT="${test_root}/invalid" "${test_root}/outerctl" image add-app \
-    --id invalid --name Invalid --socket-argument=--socket --tcp-port 8000 \
-    -- /bin/true >/dev/null 2>&1; then
-    echo "error: mutually exclusive endpoint options were accepted" >&2
-    exit 1
-fi
+alias_root="${test_root}/alias"
+OUTERCTL_IMAGE_ROOT="${alias_root}" "${test_root}/outerctl" image add-app \
+    --id rstudio --name "RStudio Server" --tcp-port 8787 \
+    -- /usr/lib/rstudio-server/bin/rserver --server-daemonize=0
+cmp "${alias_root}/var/lib/outershell/services/org.outershell.image.rstudio.outerservice" "${tcp_service}"
+cmp "${alias_root}/etc/outershell/apps.d/org.outershell.image.rstudio.sh" \
+    "${tcp_root}/etc/outershell/apps.d/org.outershell.image.rstudio.sh"
+
+OUTERCTL_IMAGE_ROOT="${test_root}/connect" "${test_root}/outerctl" image add-endpoint \
+    --id raw --name Raw --port 9000 --ready connect -- /bin/true
+grep -Fx 'Ready=connect' "${test_root}/connect/var/lib/outershell/services/org.outershell.image.raw.outerservice"
+for invalid in "--socket-argument=--socket --port 8000" "--port 8000 --tcp-port 8001" "--port 8000 --ready maybe" "--port 0"; do
+    # shellcheck disable=SC2086
+    if OUTERCTL_IMAGE_ROOT="${test_root}/invalid" "${test_root}/outerctl" image add-endpoint \
+        --id invalid --name Invalid ${invalid} -- /bin/true >/dev/null 2>&1; then
+        echo "error: invalid endpoint options were accepted: ${invalid}" >&2
+        exit 1
+    fi
+done
+usage="$("${test_root}/outerctl" image add-endpoint 2>&1 || true)"
+grep -F 'add-app is an alias of add-endpoint' <<<"${usage}" >/dev/null
 
 command_root="${test_root}/commands"
 mkdir -p "${command_root}/icons"

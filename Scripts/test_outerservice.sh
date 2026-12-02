@@ -33,6 +33,11 @@ mkdir -p "$services_dir"
     "$repo_root/outershelld/OuterService.c" \
     -lpthread
 "$build_dir/dynamic-test" "$build_dir/dynamic" "$build_dir/fixture"
+"$cc_command" -std=gnu17 $test_cflags -o "$build_dir/forward-test" \
+    "$repo_root/Tests/OuterServiceForwardTest.c" \
+    "$repo_root/outershelld/OuterService.c" \
+    -lpthread
+"$build_dir/forward-test" "$build_dir/forward"
 "$cc_command" -std=gnu17 $test_cflags -o "$build_dir/outershelld" \
     "$repo_root/Backend/OuterShellBuffer.c" \
     "$repo_root/Backend/OuterShellAPI.c" \
@@ -124,4 +129,4 @@ essential_status=$?
 set -e
 [ "$essential_status" -eq 7 ]
 
-printf 'outerservice parser, live add/remove, socket activation, restart, essential exit, and shutdown tests passed\n'
+printf 'outerservice parser, live add/remove, socket activation, restart, readiness, forwarding, essential exit, and shutdown tests passed\n'

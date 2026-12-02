@@ -55,9 +55,9 @@ $marker = 'outershell-container-test-' + [guid]::NewGuid().ToString('N')
 $testDockerfile = @"
 FROM $Image
 $support
-RUN apt-get update && apt-get install -y --no-install-recommends bash curl python3 socat && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /srv/outershell-test && echo $marker > /srv/outershell-test/index.html
-RUN outerctl image add-app --id outershell-test --name "Container test" --tcp-port 8000 -- /usr/bin/python3 -m http.server 8000 --bind 127.0.0.1 --directory /srv/outershell-test
+RUN outerctl image add-endpoint --id outershell-test --name "Container test" --port 8000 -- /usr/bin/python3 -m http.server 8000 --bind 127.0.0.1 --directory /srv/outershell-test
 "@
 
 $name = "$Provider integration test " + [guid]::NewGuid().ToString('N')
@@ -89,7 +89,7 @@ try {
         if (!$page) { Start-Sleep -Milliseconds 500 }
     }
     if (!$page -or !$page.Contains($marker)) { throw "The test app did not return its marker page: $page" }
-    Write-Output 'PASS named-pipe forwarding to an outerctl image add-app server'
+    Write-Output 'PASS named-pipe forwarding to an outerctl image add-endpoint server'
     foreach ($verb in @('stopApp', 'startApp', 'restartApp')) {
         Operation $verb @{workspaceID=$id; serviceID=$app.serviceID} | Out-Null
         Write-Output "PASS $verb"

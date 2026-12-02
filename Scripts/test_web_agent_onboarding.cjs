@@ -57,7 +57,7 @@ assert.match(context.codingAgentHTML("container"), /Coding agents in this contai
 assert.match(context.codingAgentHTML("server"), /Add a coding agent</);
 assert.match(context.codingAgentHTML("server"), /Runs in a terminal.*Runs in a browser.*outerctl endpoint upsert/s);
 assert.doesNotMatch(context.codingAgentHTML("server"), /like Claude Code/);
-assert.match(context.codingAgentHTML("container"), /installed in this container from Terminal.*rebuilt from their Dockerfile.*Runs in a terminal.*RUN outerctl image add-command.*Runs in a browser.*RUN outerctl image add-app/s);
+assert.match(context.codingAgentHTML("container"), /installed in this container from Terminal.*rebuilt from their Dockerfile.*Runs in a terminal.*RUN outerctl image add-command.*Runs in a browser.*RUN outerctl image add-endpoint/s);
 assert.doesNotMatch(context.codingAgentHTML("container"), /outerctl endpoint upsert/);
 assert.match(context.codingAgentHTML("container"), /Ready-made snippets.*data-action="configure-container"/s);
 assert.match(context.codingAgentHTML("container", true), /Ready-made snippets/);

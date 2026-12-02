@@ -26,11 +26,34 @@
 
 extern char **environ;
 
-enum { OUTER_SERVICE_MAX_LINE = 8192, OUTER_SERVICE_MAX_ITEMS = 128 };
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+enum {
+    OUTER_SERVICE_MAX_LINE = 8192,
+    OUTER_SERVICE_MAX_ITEMS = 128,
+    OUTER_SERVICE_PROBE_INTERVAL_MS = 250,
+    OUTER_SERVICE_PROBE_TIMEOUT_MS = 2000,
+    OUTER_SERVICE_FORWARD_BUFFER = 65536,
+    OUTER_SERVICE_MAX_FORWARDS = 128,
+};
 
 typedef enum { START_MANUAL, START_EAGER, START_SOCKET } StartMode;
 typedef enum { RESTART_NEVER, RESTART_ON_FAILURE, RESTART_ALWAYS } RestartMode;
 typedef enum { SOCKET_UNIX, SOCKET_TCP } SocketType;
+// How a service shows that it is ready: it answers an HTTP request with any
+// status, or it accepts a connection.
+typedef enum { READY_HTTP, READY_CONNECT } ReadyMode;
+typedef enum { PROBE_IDLE, PROBE_CONNECTING, PROBE_READING } ProbePhase;
+
+// A connection to a forwarded socket, and the connection to the server's port it is joined to.
+typedef struct {
+    int client, server;
+    bool connected, client_done, server_done, client_shut, server_shut, pending;
+    size_t to_server_length, to_server_sent, to_client_length, to_client_sent;
+    char to_server[OUTER_SERVICE_FORWARD_BUFFER], to_client[OUTER_SERVICE_FORWARD_BUFFER];
+} ServiceForward;
 
 typedef struct {
     char *name;
@@ -72,8 +95,23 @@ typedef struct {
     unsigned stop_timeout_ms;
     ServiceSocket *sockets;
     size_t socket_count;
+    // A server on 127.0.0.1:tcp_port that outershelld serves at forward_socket
+    // once it is ready, or a server whose own ready_socket is checked.
+    unsigned tcp_port;
+    char *forward_socket;
+    char *ready_socket;
+    ReadyMode ready_mode;
 
     pid_t pid;
+    bool ready;
+    ProbePhase probe_phase;
+    int probe_fd;
+    uint64_t probe_at_ms, probe_deadline_ms;
+    char probe_reply[64];
+    size_t probe_reply_length;
+    int forward_listener;
+    ServiceForward **forwards;
+    size_t forward_count;
     bool desired_running;
     bool stopping;
     bool restart_after_stop;
@@ -168,8 +206,38 @@ static void close_service_sockets(OuterService *service, bool unlink_paths) {
     }
 }
 
+static bool service_checks_readiness(const OuterService *service) {
+    return service->tcp_port || service->ready_socket;
+}
+
+static void close_forward(ServiceForward *forward) {
+    if (forward->client >= 0) close(forward->client);
+    if (forward->server >= 0) close(forward->server);
+    free(forward);
+}
+
+// Stops serving a service's forwarded socket and probing its readiness.
+static void stop_forwarding(OuterService *service) {
+    for (size_t index = 0; index < service->forward_count; index++) close_forward(service->forwards[index]);
+    free(service->forwards);
+    service->forwards = NULL;
+    service->forward_count = 0;
+    if (service->forward_listener >= 0) {
+        close(service->forward_listener);
+        if (service->forward_socket) unlink(service->forward_socket);
+    }
+    service->forward_listener = -1;
+    if (service->probe_fd >= 0) close(service->probe_fd);
+    service->probe_fd = -1;
+    service->probe_phase = PROBE_IDLE;
+    service->ready = false;
+}
+
 static void free_service_definition(OuterService *service, bool unlink_paths) {
     if (!service) return;
+    stop_forwarding(service);
+    free(service->forward_socket);
+    free(service->ready_socket);
     close_service_sockets(service, unlink_paths);
     free(service->id);
     free(service->source_path);
@@ -265,6 +333,8 @@ static bool parse_service_file(const char *path,
     service->start_mode = START_MANUAL;
     service->restart_mode = RESTART_ON_FAILURE;
     service->state = "stopped";
+    service->probe_fd = -1;
+    service->forward_listener = -1;
     service->id = duplicate_string(service_id);
     service->source_path = duplicate_string(path);
     if (!service->id || !service->source_path) goto allocation_error;
@@ -286,6 +356,7 @@ static bool parse_service_file(const char *path,
     bool saw_restart_delay = false;
     bool saw_stop_timeout = false;
     bool saw_essential = false;
+    bool saw_ready = false;
     char line[OUTER_SERVICE_MAX_LINE];
     unsigned line_number = 0;
     while (fgets(line, sizeof(line), file)) {
@@ -398,6 +469,23 @@ static bool parse_service_file(const char *path,
             } else if (strcmp(key, "NeedsAddress") == 0) {
                 ok = !saw_needs_address && parse_boolean(value, &service->needs_address);
                 saw_needs_address = ok;
+            } else if (strcmp(key, "TcpPort") == 0) {
+                ok = !service->tcp_port && parse_unsigned(value, 65535, &service->tcp_port) && service->tcp_port > 0;
+            } else if (strcmp(key, "ForwardSocket") == 0) {
+                ok = value[0] == '/' && strlen(value) < sizeof(((struct sockaddr_un *)0)->sun_path) &&
+                     set_once(&service->forward_socket, value);
+            } else if (strcmp(key, "ReadySocket") == 0) {
+                ok = value[0] == '/' && strlen(value) < sizeof(((struct sockaddr_un *)0)->sun_path) &&
+                     set_once(&service->ready_socket, value);
+            } else if (strcmp(key, "Ready") == 0) {
+                if (!saw_ready && strcmp(value, "http") == 0) {
+                    service->ready_mode = READY_HTTP;
+                    ok = true;
+                } else if (!saw_ready && strcmp(value, "connect") == 0) {
+                    service->ready_mode = READY_CONNECT;
+                    ok = true;
+                }
+                saw_ready = ok;
             }
         } else if (current_socket) {
             if (strcmp(key, "Type") == 0) {
@@ -447,6 +535,11 @@ static bool parse_service_file(const char *path,
     fclose(file);
     if (!saw_format || !service->executable) {
         snprintf(error, error_size, "%s: [Service] requires Format=1 and Executable", path);
+        free_service(service);
+        return false;
+    }
+    if (!service->tcp_port != !service->forward_socket || (service->tcp_port && service->ready_socket)) {
+        snprintf(error, error_size, "%s: TcpPort and ForwardSocket go together, without ReadySocket", path);
         free_service(service);
         return false;
     }
@@ -777,7 +870,9 @@ static bool spawn_service(OuterServiceManager *manager,
     service->pid = pid;
     service->stopping = false;
     service->failed = false;
-    service->state = "running";
+    stop_forwarding(service);
+    service->probe_at_ms = monotonic_ms();
+    service->state = service_checks_readiness(service) ? "starting" : "running";
     notify_service(manager, service);
     return true;
 
@@ -790,6 +885,7 @@ static void request_stop(OuterServiceManager *manager, OuterService *service, bo
     service->desired_running = restart;
     service->restart_after_stop = restart;
     if (service->pid > 0 && !service->stopping) {
+        stop_forwarding(service);
         kill(-service->pid, SIGTERM);
         service->stopping = true;
         service->stop_deadline_ms = monotonic_ms() + service->stop_timeout_ms;
@@ -802,6 +898,7 @@ static void request_stop(OuterServiceManager *manager, OuterService *service, bo
 }
 
 static void handle_exit(OuterServiceManager *manager, OuterService *service, int wait_status) {
+    stop_forwarding(service);
     bool clean = WIFEXITED(wait_status) && WEXITSTATUS(wait_status) == 0;
     service->exit_status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) :
                            (WIFSIGNALED(wait_status) ? 128 + WTERMSIG(wait_status) : 1);
@@ -838,6 +935,238 @@ static bool resolve_address(OuterServiceManager *manager, OuterService *service)
     return false;
 }
 
+// Readiness and forwarding. A service with TcpPort or ReadySocket counts as
+// running once its server answers: any HTTP status line, or with Ready=connect,
+// an accepted connection, checked every quarter second while the server runs.
+// A TcpPort service's ForwardSocket appears only then, and outershelld joins
+// each connection to it to a connection to the server's port.
+
+static int nonblocking_socket(int domain) {
+    int fd = socket(domain, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) != 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+// Starts connecting to the server: its port, or its own socket.
+static int connect_server(const OuterService *service) {
+    int fd;
+    int result;
+    if (service->tcp_port) {
+        struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)service->tcp_port)};
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        fd = nonblocking_socket(AF_INET);
+        result = fd >= 0 ? connect(fd, (struct sockaddr *)&address, sizeof(address)) : -1;
+    } else {
+        struct sockaddr_un address = {.sun_family = AF_UNIX};
+        snprintf(address.sun_path, sizeof(address.sun_path), "%s", service->ready_socket);
+        fd = nonblocking_socket(AF_UNIX);
+        result = fd >= 0 ? connect(fd, (struct sockaddr *)&address, sizeof(address)) : -1;
+    }
+    if (fd >= 0 && result != 0 && errno != EINPROGRESS) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static void probe_retry(OuterService *service, uint64_t now) {
+    if (service->probe_fd >= 0) close(service->probe_fd);
+    service->probe_fd = -1;
+    service->probe_phase = PROBE_IDLE;
+    service->probe_at_ms = now + OUTER_SERVICE_PROBE_INTERVAL_MS;
+}
+
+// Serves the forwarded socket, readable and writable only by root.
+static int make_forward_listener(const char *path) {
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    struct stat existing;
+    if (strlen(path) >= sizeof(address.sun_path)) return -1;
+    if (lstat(path, &existing) == 0 && !S_ISSOCK(existing.st_mode)) return -1;
+    unlink(path);
+    char parent[sizeof(address.sun_path)];
+    snprintf(parent, sizeof(parent), "%s", path);
+    char *slash = strrchr(parent, '/');
+    if (slash && slash != parent) {
+        *slash = '\0';
+        mkdir(parent, 0700);
+    }
+    snprintf(address.sun_path, sizeof(address.sun_path), "%s", path);
+    int fd = nonblocking_socket(AF_UNIX);
+    mode_t previous = umask(0177);
+    bool ok = fd >= 0 && bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
+    umask(previous);
+    ok = ok && chmod(path, 0600) == 0 && listen(fd, 128) == 0;
+    if (!ok && fd >= 0) {
+        close(fd);
+        unlink(path);
+        fd = -1;
+    }
+    return fd;
+}
+
+static void probe_ready(OuterServiceManager *manager, OuterService *service, uint64_t now) {
+    if (service->probe_fd >= 0) close(service->probe_fd);
+    service->probe_fd = -1;
+    service->probe_phase = PROBE_IDLE;
+    if (service->tcp_port) {
+        service->forward_listener = make_forward_listener(service->forward_socket);
+        if (service->forward_listener < 0) {
+            fprintf(stderr, "outershelld: cannot serve %s for %s: %s\n", service->forward_socket, service->id, strerror(errno));
+            service->probe_at_ms = now + 1000;
+            return;
+        }
+    }
+    service->ready = true;
+    service->state = "running";
+    notify_service(manager, service);
+}
+
+// Whether the reply so far begins with an HTTP status line.
+static bool probe_answered(const OuterService *service, bool *complete) {
+    const char *reply = service->probe_reply;
+    size_t length = service->probe_reply_length;
+    *complete = length >= 12 || memchr(reply, '\n', length);
+    if (length < 12 || memcmp(reply, "HTTP/", 5)) return false;
+    const char *space = memchr(reply, ' ', length);
+    return space && (size_t)(space - reply) + 4 <= length && isdigit((unsigned char)space[1]) &&
+           isdigit((unsigned char)space[2]) && isdigit((unsigned char)space[3]);
+}
+
+static void probe_progress(OuterServiceManager *manager, OuterService *service, short revents, uint64_t now) {
+    if (service->probe_phase == PROBE_CONNECTING && (revents & (POLLOUT | POLLERR | POLLHUP))) {
+        int problem = 0;
+        socklen_t size = sizeof(problem);
+        if (getsockopt(service->probe_fd, SOL_SOCKET, SO_ERROR, &problem, &size) != 0 || problem) {
+            probe_retry(service, now);
+        } else if (service->ready_mode == READY_CONNECT) {
+            probe_ready(manager, service, now);
+        } else {
+            char request[160];
+            int length = snprintf(request, sizeof(request), "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
+                                  service->tcp_port ? "127.0.0.1" : "localhost");
+            if (send(service->probe_fd, request, (size_t)length, MSG_NOSIGNAL) != length) {
+                probe_retry(service, now);
+            } else {
+                service->probe_phase = PROBE_READING;
+                service->probe_reply_length = 0;
+            }
+        }
+    } else if (service->probe_phase == PROBE_READING && (revents & (POLLIN | POLLERR | POLLHUP))) {
+        ssize_t count = recv(service->probe_fd, service->probe_reply + service->probe_reply_length,
+                             sizeof(service->probe_reply) - 1 - service->probe_reply_length, 0);
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
+        if (count > 0) service->probe_reply_length += (size_t)count;
+        bool complete = false;
+        if (probe_answered(service, &complete)) probe_ready(manager, service, now);
+        else if (count <= 0 || complete) probe_retry(service, now);
+    }
+}
+
+static void probe_start(OuterService *service, uint64_t now) {
+    if (service->pid <= 0 || service->stopping || service->ready || !service_checks_readiness(service) ||
+        service->probe_phase != PROBE_IDLE || now < service->probe_at_ms)
+        return;
+    service->probe_fd = connect_server(service);
+    if (service->probe_fd < 0) {
+        probe_retry(service, now);
+        return;
+    }
+    service->probe_phase = PROBE_CONNECTING;
+    service->probe_deadline_ms = now + OUTER_SERVICE_PROBE_TIMEOUT_MS;
+}
+
+static void forward_accept(OuterService *service) {
+    for (;;) {
+        int client = accept(service->forward_listener, NULL, NULL);
+        if (client < 0) return;
+        ServiceForward *forward = NULL;
+        ServiceForward **grown = NULL;
+        bool ok = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK) == 0 &&
+                  fcntl(client, F_SETFD, FD_CLOEXEC) == 0 && service->forward_count < OUTER_SERVICE_MAX_FORWARDS &&
+                  (forward = calloc(1, sizeof(*forward))) &&
+                  (grown = realloc(service->forwards, (service->forward_count + 1) * sizeof(*grown)));
+        if (grown) service->forwards = grown;
+        if (forward) {
+            forward->client = client;
+            forward->server = ok ? connect_server(service) : -1;
+            ok = ok && forward->server >= 0;
+        }
+        if (!ok) {
+            if (forward) close_forward(forward);
+            else close(client);
+            continue;
+        }
+        service->forwards[service->forward_count++] = forward;
+    }
+}
+
+// Moves what each side sent to the other. Returns false once both sides are
+// done, or on an error.
+static bool forward_pump(ServiceForward *forward) {
+    if (!forward->connected) {
+        int problem = 0;
+        socklen_t size = sizeof(problem);
+        struct pollfd check = {.fd = forward->server, .events = POLLOUT};
+        if (poll(&check, 1, 0) <= 0) return true;
+        if (getsockopt(forward->server, SOL_SOCKET, SO_ERROR, &problem, &size) != 0 || problem) return false;
+        forward->connected = true;
+    }
+    struct {
+        int from, to;
+        char *buffer;
+        size_t *length, *sent;
+        bool *done, *shut;
+    } directions[] = {
+        {forward->client, forward->server, forward->to_server, &forward->to_server_length, &forward->to_server_sent,
+         &forward->client_done, &forward->server_shut},
+        {forward->server, forward->client, forward->to_client, &forward->to_client_length, &forward->to_client_sent,
+         &forward->server_done, &forward->client_shut},
+    };
+    for (size_t index = 0; index < 2; index++) {
+        __typeof__(directions[0]) *direction = &directions[index];
+        for (;;) {
+            if (*direction->sent == *direction->length && !*direction->done) {
+                ssize_t count = recv(direction->from, direction->buffer, OUTER_SERVICE_FORWARD_BUFFER, 0);
+                if (count == 0) *direction->done = true;
+                else if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return false;
+                else if (count > 0) {
+                    *direction->length = (size_t)count;
+                    *direction->sent = 0;
+                }
+            }
+            if (*direction->sent == *direction->length) break;
+            ssize_t count = send(direction->to, direction->buffer + *direction->sent, *direction->length - *direction->sent,
+                                 MSG_NOSIGNAL);
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+            if (count <= 0) return false;
+            *direction->sent += (size_t)count;
+            if (*direction->sent == *direction->length) *direction->sent = *direction->length = 0;
+        }
+        if (*direction->done && !*direction->length && !*direction->shut) {
+            shutdown(direction->to, SHUT_WR);
+            *direction->shut = true;
+        }
+    }
+    return !(forward->client_shut && forward->server_shut);
+}
+
+static short forward_events(const ServiceForward *forward, bool client) {
+    if (!forward->connected) return client ? 0 : POLLOUT;
+    if (client)
+        return (short)((!forward->client_done && !forward->to_server_length ? POLLIN : 0) | (forward->to_client_length ? POLLOUT : 0));
+    return (short)((!forward->server_done && !forward->to_client_length ? POLLIN : 0) | (forward->to_server_length ? POLLOUT : 0));
+}
+
+typedef struct {
+    size_t service;
+    enum { WATCH_ACTIVATION, WATCH_PROBE, WATCH_LISTENER, WATCH_FORWARD } kind;
+    ServiceForward *forward;
+} SupervisorWatch;
+
 static void *supervisor_thread(void *context) {
     OuterServiceManager *manager = context;
     for (;;) {
@@ -851,21 +1180,48 @@ static void *supervisor_thread(void *context) {
                 socket_count += service->socket_count;
             }
         }
-        struct pollfd *poll_fds = calloc(socket_count + 1, sizeof(struct pollfd));
-        size_t *owners = calloc(socket_count, sizeof(size_t));
+        size_t watch_capacity = socket_count;
+        for (size_t index = 0; index < manager->service_count; index++)
+            watch_capacity += 2 + 2 * manager->services[index].forward_count;
+        struct pollfd *poll_fds = calloc(watch_capacity + 1, sizeof(struct pollfd));
+        SupervisorWatch *owners = calloc(watch_capacity + 1, sizeof(SupervisorWatch));
         poll_fds[0].fd = manager->wake_pipe[0];
         poll_fds[0].events = POLLIN;
         size_t cursor = 1;
+        uint64_t next_probe = UINT64_MAX;
         for (size_t index = 0; index < manager->service_count; index++) {
             OuterService *service = &manager->services[index];
-            if (service->desired_running || service->pid > 0 || service->start_mode != START_SOCKET) continue;
-            for (size_t socket_index = 0; socket_index < service->socket_count; socket_index++) {
-                poll_fds[cursor].fd = service->sockets[socket_index].fd;
-                poll_fds[cursor].events = POLLIN;
-                owners[cursor - 1] = index;
-                cursor++;
+            if (!service->desired_running && service->pid == 0 && service->start_mode == START_SOCKET) {
+                for (size_t socket_index = 0; socket_index < service->socket_count; socket_index++) {
+                    poll_fds[cursor] = (struct pollfd){.fd = service->sockets[socket_index].fd, .events = POLLIN};
+                    owners[cursor++] = (SupervisorWatch){index, WATCH_ACTIVATION, NULL};
+                }
+            }
+            if (service->probe_fd >= 0) {
+                poll_fds[cursor] = (struct pollfd){.fd = service->probe_fd,
+                                                   .events = service->probe_phase == PROBE_CONNECTING ? POLLOUT : POLLIN};
+                owners[cursor++] = (SupervisorWatch){index, WATCH_PROBE, NULL};
+                if (service->probe_deadline_ms < next_probe) next_probe = service->probe_deadline_ms;
+            } else if (service->pid > 0 && !service->ready && service_checks_readiness(service) &&
+                       service->probe_at_ms < next_probe) {
+                next_probe = service->probe_at_ms;
+            }
+            if (service->forward_listener >= 0) {
+                poll_fds[cursor] = (struct pollfd){.fd = service->forward_listener, .events = POLLIN};
+                owners[cursor++] = (SupervisorWatch){index, WATCH_LISTENER, NULL};
+            }
+            for (size_t forward_index = 0; forward_index < service->forward_count; forward_index++) {
+                ServiceForward *forward = service->forwards[forward_index];
+                poll_fds[cursor] = (struct pollfd){.fd = forward->client, .events = forward_events(forward, true)};
+                owners[cursor++] = (SupervisorWatch){index, WATCH_FORWARD, forward};
+                poll_fds[cursor] = (struct pollfd){.fd = forward->server, .events = forward_events(forward, false)};
+                owners[cursor++] = (SupervisorWatch){index, WATCH_FORWARD, forward};
             }
         }
+        size_t watch_count = cursor - 1;
+        uint64_t poll_now = monotonic_ms();
+        int poll_timeout = 200;
+        if (next_probe != UINT64_MAX) poll_timeout = next_probe <= poll_now ? 0 : next_probe - poll_now < 200 ? (int)(next_probe - poll_now) : 200;
         uint64_t configuration_version = manager->configuration_version;
         bool shutting_down = manager->shutting_down;
         if (shutting_down) {
@@ -881,20 +1237,20 @@ static void *supervisor_thread(void *context) {
             free(owners);
             break;
         }
-        int poll_result = poll(poll_fds, (nfds_t)(socket_count + 1), 200);
+        int poll_result = poll(poll_fds, (nfds_t)(watch_count + 1), poll_timeout);
         pthread_mutex_lock(&manager->mutex);
         if (poll_result > 0 && (poll_fds[0].revents & POLLIN)) {
             char discard[64];
             while (read(manager->wake_pipe[0], discard, sizeof(discard)) > 0) {}
         }
-        if (poll_result > 0 && !manager->shutting_down &&
-            configuration_version == manager->configuration_version) {
-            for (size_t index = 1; index <= socket_count; index++) {
-                size_t service_index = owners[index - 1];
-                if (service_index < manager->service_count &&
-                    (poll_fds[index].revents & POLLIN) &&
-                    manager->services[service_index].pid == 0) {
-                    OuterService *service = &manager->services[service_index];
+        uint64_t dispatch_now = monotonic_ms();
+        if (poll_result > 0 && configuration_version == manager->configuration_version) {
+            for (size_t index = 1; index <= watch_count; index++) {
+                SupervisorWatch watch = owners[index];
+                short revents = poll_fds[index].revents;
+                if (!revents || watch.service >= manager->service_count) continue;
+                OuterService *service = &manager->services[watch.service];
+                if (watch.kind == WATCH_ACTIVATION && !manager->shutting_down && (revents & POLLIN) && service->pid == 0) {
                     uint64_t activation_time = monotonic_ms();
                     service->desired_running = true;
                     if (service->restart_at_ms <= activation_time) {
@@ -903,7 +1259,30 @@ static void *supervisor_thread(void *context) {
                     } else {
                         service->state = "waiting-to-restart";
                     }
+                } else if (watch.kind == WATCH_PROBE && service->probe_fd == poll_fds[index].fd) {
+                    probe_progress(manager, service, revents, dispatch_now);
+                } else if (watch.kind == WATCH_LISTENER && service->forward_listener == poll_fds[index].fd) {
+                    forward_accept(service);
+                } else if (watch.kind == WATCH_FORWARD) {
+                    for (size_t forward_index = 0; forward_index < service->forward_count; forward_index++)
+                        if (service->forwards[forward_index] == watch.forward) watch.forward->pending = true;
                 }
+            }
+        }
+        if (configuration_version == manager->configuration_version) {
+            for (size_t index = 0; index < manager->service_count; index++) {
+                OuterService *service = &manager->services[index];
+                for (size_t forward_index = service->forward_count; forward_index-- > 0;) {
+                    ServiceForward *forward = service->forwards[forward_index];
+                    if (!forward->pending) continue;
+                    forward->pending = false;
+                    if (!forward_pump(forward)) {
+                        close_forward(forward);
+                        service->forwards[forward_index] = service->forwards[--service->forward_count];
+                    }
+                }
+                if (service->probe_fd >= 0 && dispatch_now >= service->probe_deadline_ms) probe_retry(service, dispatch_now);
+                probe_start(service, dispatch_now);
             }
         }
         free(poll_fds);
@@ -1255,7 +1634,7 @@ bool outer_service_manager_status(OuterServiceManager *manager,
     OuterService *service = find_service(manager, service_id);
     if (service) {
         status->available = service->socket_count > 0;
-        status->running = service->pid > 0 && !service->stopping;
+        status->running = service->pid > 0 && !service->stopping && (service->ready || !service_checks_readiness(service));
         status->failed = service->failed;
         status->exit_status = service->exit_status;
         status->state = service->state;

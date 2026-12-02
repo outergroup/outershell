@@ -69,6 +69,21 @@ Backlog=64
 | `StopTimeoutMilliseconds` | SIGTERM grace period before SIGKILL | `10000` |
 | `LogPath` | Absolute combined stdout/stderr append log | inherited |
 | `Essential` | Shut down the internal manager if this service exits permanently | `false` |
+| `NeedsAddress` | Don't start until the service's app address is known | `false` |
+| `TcpPort` | The server listens on `127.0.0.1:TcpPort`; requires `ForwardSocket` | none |
+| `ForwardSocket` | Absolute Unix socket path at which `outershelld` serves `TcpPort`, mode `0600` | none |
+| `ReadySocket` | The server's own Unix socket, checked for readiness | none |
+| `Ready` | `http` or `connect` | `http` |
+
+A service with `TcpPort` or `ReadySocket` counts as running only once its server
+is ready. With `Ready=http` (the default), `outershelld` sends `GET /` with
+`Connection: close` every quarter second while the server runs, and the server is
+ready when it answers with an HTTP status line, whatever the status. With
+`Ready=connect`, it is ready once it accepts a connection. Until then the service
+reports `starting`. Once a `TcpPort` server is ready, `outershelld` creates
+`ForwardSocket` and joins each connection to it to a new connection to the
+server's port; when the server exits or stops, it closes those connections and
+removes the socket.
 
 Every service also receives `OUTERSHELLD_API_SOCKET` and, when its backend has
 app endpoints on Unix sockets, the browser addresses Outer Loop uses for them:
@@ -109,21 +124,24 @@ outerctl backend upsert \
   --outershell-owns true
 ```
 
-When authoring a container image, `outerctl image add-app` writes the service
-file and startup registration without contacting a running `outershelld`:
+When authoring a container image, `outerctl image add-endpoint` (or its older
+name, `add-app`) writes the service file and startup registration without
+contacting a running `outershelld`:
 
 ```dockerfile
-RUN outerctl image add-app \
+RUN outerctl image add-endpoint \
     --id example \
     --name "Example" \
     --socket-argument=--socket \
     -- /opt/example/bin/server
 ```
 
-Use `--tcp-port PORT` instead of `--socket-argument` for a loopback TCP server.
-That form writes a small `bash` and `socat` adapter which publishes the app on a
-Unix socket when the container starts.
+Use `--port PORT` (or its older name, `--tcp-port`) instead of
+`--socket-argument` for a loopback TCP server. The service file then has
+`TcpPort` and `ForwardSocket`, and `outershelld` serves the port at the
+endpoint's Unix socket itself; a `--socket-argument` service has `ReadySocket`.
+`--ready connect` writes `Ready=connect`.
 
 The internal manager is intentionally not used on a working launchd/systemd host. The same registry remains compatible across all three managers.
 
-Image apps default to `Start=manual`: they are registered at container boot and start when opened through Outer Shell. Use `outerctl image add-app --start eager` for an app that should start with the container. Rebuild existing images to regenerate their service definitions with the new default.
+Image apps default to `Start=manual`: they are registered at container boot and start when opened through Outer Shell. Use `outerctl image add-endpoint --start eager` for an app that should start with the container. Rebuild existing images to regenerate their service definitions with the new default.

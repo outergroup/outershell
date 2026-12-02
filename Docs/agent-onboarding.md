@@ -43,7 +43,7 @@ the running container is lost on the next rebuild. In the container editor it
 offers ready-made Claude Code and Codex snippets; each installs the agent, keeps
 its sign-in in a volume, and registers it with `outerctl image add-command`. For
 other agents it lists the Dockerfile steps: `RUN` to install, a `VOLUME` for its
-settings, then `outerctl image add-command` or `outerctl image add-app`.
+settings, then `outerctl image add-command` or `outerctl image add-endpoint`.
 
 Container instructions for coding agents are published at
 https://outershell.org/api/containers/, generated from

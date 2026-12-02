@@ -6,10 +6,13 @@ are intended for Dockerfile `RUN` instructions: they do not need a running
 container starts, Outer Shell's internal service manager reads the declarations
 and publishes them to the server-level Outer Shell.
 
-## Publish an app
+## Publish an endpoint
+
+`outerctl image add-endpoint` declares an endpoint, and the server that
+provides it:
 
 ```dockerfile
-RUN outerctl image add-app \
+RUN outerctl image add-endpoint \
     --id ID \
     --name "Display Name" \
     [--url /initial/path] \
@@ -17,20 +20,31 @@ RUN outerctl image add-app \
     [--icon-path /absolute/path/icon.png] \
     [--start manual|eager] \
     [--needs-address] \
-    (--socket-argument=OPTION | --tcp-port PORT) \
+    [--ready http|connect] \
+    (--port PORT | --socket-argument=OPTION) \
     -- /absolute/path/to/server [ARGUMENTS...]
 ```
 
 Use exactly one transport:
 
+- `--port PORT` starts the declared server, which listens on `127.0.0.1:PORT`.
+  Outer Shell serves that port at the endpoint's Unix socket,
+  `/run/user/0/org.outershell.image.ID`. The image needs nothing else.
 - `--socket-argument=OPTION` starts the executable with an additional
   `OPTION=/run/user/0/org.outershell.image.ID` argument. Use this when the
   server can listen directly on a Unix socket.
-- `--tcp-port PORT` starts the declared server and publishes its loopback TCP
-  port through a Unix socket. The image must provide `bash`, `curl`, and `socat`.
 
-By default (`--start manual`), the service starts the first time the user
-opens the app after the container starts. Use `--start eager` for a service
+The endpoint becomes reachable once the server answers an HTTP request, with
+any status. A server that accepts connections before it can answer, as some
+development servers do, is not opened until it answers. For a server that
+doesn't speak HTTP, use `--ready connect`: it is ready once it accepts a
+connection.
+
+`outerctl image add-app` and `--tcp-port` are older names for `add-endpoint`
+and `--port`, and still work.
+
+By default (`--start manual`), the server starts the first time the user
+opens the endpoint after the container starts. Use `--start eager` for a service
 that should run whenever the container runs, such as one that does work in the
 background. Either way, it is restarted after failure.
 Its logs are exposed through Outer Shell. `--url` defaults to `/`, and
@@ -39,7 +53,7 @@ Its logs are exposed through Outer Shell. `--url` defaults to `/`, and
 Example:
 
 ```dockerfile
-RUN outerctl image add-app \
+RUN outerctl image add-endpoint \
     --id jupyter-work \
     --name "JupyterLab: work" \
     --url /lab \
@@ -85,18 +99,18 @@ RUN printf '%s\n' '#!/bin/sh' 'set -eu' \
 `OUTERSHELL_APP_ORIGINS` lists every address when one app serves several
 endpoints; `OUTERSHELL_APP_ORIGIN` is set only when there is exactly one.
 
-## Publish an app in the running container
+## Publish an endpoint in the running container
 
 A declaration in the Dockerfile takes effect at the next rebuild. To publish
-the same app right away, run the identical `outerctl image add-app` command in
+the same endpoint right away, run the identical `outerctl image add-endpoint` command in
 the running container, then run the registration script it writes:
 
 ```sh
 sh /etc/outershell/apps.d/org.outershell.image.ID.sh
 ```
 
-The app then appears in Outer Shell and starts like an app declared in the
-image. Running `outerctl image add-command` in the running container publishes
+The endpoint then appears in Outer Shell and starts like an endpoint declared in
+the image. Running `outerctl image add-command` in the running container publishes
 a command-line tool the same way, without a separate script.
 
 ## Publish a command-line tool
