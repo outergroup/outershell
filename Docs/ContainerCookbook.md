@@ -468,8 +468,13 @@ install Docker or its system prerequisites.
 Focused tests (no real container engine required):
 
 ```sh
-sh Scripts/test_container_runtime.sh
-python3 Scripts/test_container_readiness.py
-sh Scripts/test_container_provider_rootless_docker.sh
+sh Scripts/test_container_core.sh
+sh Scripts/test_linux_containers.sh
 node Scripts/test_web_runtime_readiness.cjs .
+```
+
+With this Mac's real runtimes (Docker, and Apple container when named):
+
+```sh
+sh Scripts/test_macos_containers.sh docker apple.container
 ```

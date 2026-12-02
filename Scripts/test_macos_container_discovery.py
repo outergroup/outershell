@@ -6,7 +6,6 @@ Usage: test_macos_container_discovery.py "/path/to/Outer Shell.app/Contents/MacO
 import http.client
 import os
 from pathlib import Path
-import runpy
 import socket
 import struct
 import subprocess
@@ -15,7 +14,9 @@ import tempfile
 import time
 
 repo = Path(__file__).resolve().parents[1]
-codec = runpy.run_path(str(repo / "Resources" / "outershell-container-provider"))
+sys.path.insert(0, str(repo / "Scripts"))
+import container_messages  # noqa: E402
+codec = vars(container_messages)
 list_overview = codec["api_message"](struct.pack("<HHI", 35, 0, 1), ["", b""])
 with tempfile.TemporaryDirectory(prefix="shell-discovery-", dir="/tmp") as directory:
     root = Path(directory)
@@ -45,7 +46,7 @@ esac
     cli = root / "outerctl"
     subprocess.run(["c++", "-std=c++17", "-O0", str(repo / "Resources/outerctl.cpp"),
                     "-o", str(cli)], check=True)
-    env = dict(os.environ, PATH=str(root / "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
+    env = dict(os.environ, PATH=str(root / "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(root / "home"),
                TEST_ROOT=str(root), OUTERSHELL_HOME=str(root / "home"),
                OUTERSHELLD_API_SOCKET=str(api))
 

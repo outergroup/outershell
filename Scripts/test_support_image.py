@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests `outerctl container support-image` through outershelld and the Linux provider, with a fake Docker."""
+"""Tests `outerctl container support-image` through outershelld on Linux, with a fake Docker."""
 import os
 from pathlib import Path
 import shutil
@@ -26,7 +26,8 @@ elif arguments[0] in ('version', 'buildx'):
 elif arguments[:2] == ['image', 'inspect']:
     if not (state / 'label').exists():
         sys.exit(1)
-    print((state / 'label').read_text())
+    import json
+    print(json.dumps([{'Config': {'Labels': {'org.outershell.support-context': (state / 'label').read_text()}}}]))
 elif arguments[0] == 'build':
     context = pathlib.Path(arguments[-1])
     assert arguments[arguments.index('--tag') + 1] == 'outershell/support'
@@ -38,7 +39,9 @@ elif arguments[0] == 'build':
     if (state / 'fail').exists():
         print('ERROR: no space left on device')
         sys.exit(1)
-    (state / 'label').write_text((context / 'Dockerfile').read_text().split('support-context=')[1].strip())
+    dockerfile = pathlib.Path(arguments[arguments.index('--file') + 1])
+    assert dockerfile.read_text().startswith((context / 'Dockerfile').read_text())
+    (state / 'label').write_text(dockerfile.read_text().split('support-context=')[1].strip())
 else:
     sys.exit(2)
 '''
@@ -50,7 +53,7 @@ with tempfile.TemporaryDirectory(prefix='si', dir='/tmp') as temporary:
     (build / 'run').chmod(0o700)
     (build / 'bin/docker').write_text(FAKE)
     (build / 'bin/docker').chmod(0o755)
-    resources = build / 'resources'
+    resources = build / 'container-bootstrap'
     shutil.copytree(root / 'Container/Support', resources)
     (resources / 'bin/aarch64').mkdir(parents=True)
     for name in ('outershelld', 'outerctl', 'outershell-socket-bridge'):
@@ -60,15 +63,11 @@ with tempfile.TemporaryDirectory(prefix='si', dir='/tmp') as temporary:
     subprocess.run(['cc', '-std=gnu17', '-O1', '-w', '-o', build / 'outershelld', *[root / source for source in sources],
                     '-ldl', '-lpthread', '-lm', '-lpng', '-lz'], check=True)
     subprocess.run(['c++', '-std=c++17', '-w', '-I', root / 'Resources', '-o', build / 'outerctl', root / 'Resources/outerctl.cpp'], check=True)
-    provider = build / 'provider'
-    shutil.copy2(root / 'Resources/outershell-container-provider', provider)
-    provider.chmod(0o755)
     listener = socket.socket(socket.AF_UNIX)
     listener.bind(str(build / 'run/docker.sock'))
     environment = dict(os.environ, HOME=str(build / 'home'), XDG_RUNTIME_DIR=str(build / 'run'), OUTERSHELL_HOME=str(build / 'home/state'),
                        XDG_CONFIG_HOME=str(build / 'home/config'), OUTERSHELLD_API_SOCKET=str(build / 'api'),
-                       PATH=f"{build / 'bin'}:{os.environ['PATH']}", FAKE_STATE=str(build / 'state'), OUTER_SHELL_DOCKER_HOST='',
-                       OUTER_SHELL_CONTAINER_PROVIDER=str(provider), OUTER_SHELL_CONTAINER_PROVIDER_RESOURCES=str(resources))
+                       PATH=f"{build / 'bin'}:{os.environ['PATH']}", FAKE_STATE=str(build / 'state'), OUTER_SHELL_DOCKER_HOST='')
 
     def start(api, *options):
         process = subprocess.Popen([build / 'outershelld', '--service-manager', 'internal', '--services-dir', build / 'home/services',

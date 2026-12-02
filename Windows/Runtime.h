@@ -58,6 +58,9 @@ bool win_write_outerssh_homepage(const char *pipe);
 bool win_remove_outerssh_homepage(const char *pipe);
 PipeServer *pipe_server_start(const char *name, PipeHandler handler, void *context);
 void pipe_server_stop(PipeServer *server);
+// An overlapped instance of a pipe whose connections the caller accepts itself,
+// or INVALID_HANDLE_VALUE. FIRST makes sure no other server has the name.
+HANDLE pipe_instance(const char *name, bool first);
 bool connection_read_some(Connection *connection, void *data, size_t capacity, size_t *length);
 bool connection_read(Connection *connection, void *data, size_t length);
 bool connection_write(Connection *connection, const void *data, size_t length);
@@ -86,6 +89,8 @@ uint64_t payload_read64(const void *bytes);
 bool win_set_pipe_activation(const char *pipe, const char *task);
 
 void pipe_servers_wait_idle(HANDLE stop, DWORD timeout_ms);
+// Counts work other than a pipe connection, such as watching a running container, as activity.
+void pipe_servers_hold(bool begin);
 
 bool win_publish_endpoint_names(const char *publisher, const StringBuilder *names);
 

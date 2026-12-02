@@ -47,8 +47,7 @@ down by the launcher as usual.
 
 - `outershelld/EndpointIcons.h`: macOS and Linux host apps, used when
   `outershelld` builds the `/api/backends` frontend payloads.
-- `Agent/SafeSpaceManager.swift`: macOS container apps.
-- `Resources/outershell-container-provider`: Linux container apps.
+- `outershelld/PosixContainerWorkspaces.inc`: container apps on macOS and Linux.
 - `Windows/Icons.c`: Windows host apps (`OuterShell.c`) and WSL apps (`Wsl.c`).
 
 The web and native launchers navigate straight to apps. Earlier versions wrapped
@@ -62,7 +61,7 @@ the next time Outer Loop loads them.
 
 ```sh
 cc -std=gnu11 -Wall -Wextra -Werror -o /tmp/test_endpoint_icons Scripts/test_endpoint_icons.c && /tmp/test_endpoint_icons
-python3 Scripts/test_container_endpoint_icons.py
+sh Scripts/test_linux_containers.sh apps_relays_and_addresses
 node Scripts/test_web_container_navigation.cjs
 ```
 

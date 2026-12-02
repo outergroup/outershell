@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import os
 import pathlib
-import runpy
 import shutil
 import struct
 import subprocess
@@ -9,9 +8,8 @@ import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-codec = runpy.run_path(str(ROOT / "Resources" / "outershell-container-provider"))
-encode = codec["offset_archive_encode"]
-decode = codec["offset_archive_decode"]
+sys.path.insert(0, str(ROOT / "Scripts"))
+from offset_archive import offset_archive_decode as decode, offset_archive_encode as encode  # noqa: E402
 
 VECTORS = [
     ("empty dictionary", {}, True),

@@ -226,11 +226,20 @@ For each registered Linux Unix socket, the host publishes a stable Windows pipe:
 
 The digest identifies the distribution registration, Linux UID, and socket path.
 It is a routing identifier, not an access credential. Pipes use the same protected
-Windows ACL and exact-path allowlist as native apps. Each connection launches
-`wsl.exe --distribution NAME --exec /usr/local/bin/outershell-socket-bridge bridge
---socket PATH`. The Linux bridge independently checks its Unix allowlist and socket
-ownership on every connection. No Linux SSH server, exposed port, or cross-OS
-filesystem socket access is required. The relay carries bytes in both directions;
+Windows ACL and exact-path allowlist as native apps. Each pipe has a relay, which
+launches `wsl.exe --distribution NAME --exec /usr/local/bin/outershell-socket-bridge
+bridge --socket PATH` when a connection arrives and carries every connection to the
+pipe as a stream of that one bridge. The bridge restarts after it fails and ends
+after 30 seconds without connections. The Linux bridge independently checks its
+Unix allowlist and socket ownership on every connection. No Linux SSH server,
+exposed port, or cross-OS filesystem socket access is required. The link engine
+in `ContainerCore/ContainerLink.inc`, which Linux and macOS share, speaks the
+bridge's protocol; Windows drives it on the thread pool, with no thread of its
+own: each pipe instance and each of the bridge's pipes completes its I/O there, a
+wait notices the bridge's exit, and a timer wakes the engine for pings and
+deadlines. Data the bridge sends waits for a slow client in a buffer of at most
+64 MiB per connection, and a relay stops reading its clients while 4 MiB wait for
+the bridge. The relay carries bytes in both directions;
 Linux Outer Shell registry responses have their socket addresses translated to
 Windows pipes so nested homepage links work.
 
@@ -281,8 +290,8 @@ scoped uninstall actions. Running indicators reflect the Linux service process;
 a listening socket alone does not mean the app is running.
 App controls carry service scope, and system controls use the registered systemd
 unit through `wsl --user root`, without an interactive sudo prompt.
-The adapter supports at most 256 published endpoints and 64 simultaneous relay
-connections.
+The adapter supports at most 256 published endpoints and 256 simultaneous
+connections to each.
 Discovery refreshes every five seconds while the homepage is being observed.
 It does not install support automatically or expose Linux root as Windows SYSTEM.
 Cross-app Open With and WSL recipe/mount/shell editors are not implemented.
@@ -528,18 +537,33 @@ Docker Desktop's Linux engine is also supported, alongside WSL containers. The
 host finds both per-user and all-users Docker Desktop installs and invokes the
 CLI directly. Docker's internal WSL distributions are omitted from the WSL list.
 
-Managed containers support editing their Dockerfile, rebuilding, read-only or
-writable folder mounts, environment variables, and localhost port mappings.
+For each running container whose Outer Shell support is available, Outer Shell
+long-polls the container's outershelld for app changes through its socket bridge
+and refreshes that container as soon as they change, which also gives new apps
+their addresses. Each watcher is a link of the shared link engine, with one
+socket bridge that carries its long-polls, driven on the thread pool like the
+relays. Discovery still runs every 30 seconds as a backstop, and Outer Shell
+stays running while it watches a container.
+
+Container operations are the ones Linux and macOS run, from
+`ContainerCore/ContainerOperations.inc`; `Windows/ContainerPlatform.inc` gives them
+Windows' runtimes, registry, thread pool, files and `tar.exe`. Managed containers
+support editing their Dockerfile, rebuilding, read-only or writable folder mounts
+(mountFolder/unmountFolder), environment variables, localhost port mappings,
+resource changes (applied live on Docker), duplicating with persistent data, and
+moving between Docker and WSL containers. Creating, rebuilding, duplicating, and
+moving build in the background on the thread pool, report "Step N of M" progress
+from the build's output, and keep Outer Shell running until they finish.
 Rebuilds prepare the image and replacement container before stopping the old
 container; failed builds retain the existing container. A stopped container stays
-stopped. The editor reports build
-failures and logs. Folder/port changes take effect after rebuilding. Definitions
-live in `containers/<id>/BuildContext`; runtime configuration is stored in ORWV binary
-archives outside the build context. Deletion removes the runtime container and
-registration and named persistent volumes, but retains saved definitions and legacy host-directory data on disk.
+stopped. Folder/port changes take effect after rebuilding. Definitions live in
+`containers/<id>/BuildContext`; runtime configuration and the state builds report
+are stored in ORWV binary archives outside the build context. Deletion removes the
+runtime container, its image, named persistent volumes, configuration, folder and
+registration. App logs come from the container's service manager.
 
 Sharing uses version 3 of the gzip tar `.outershell-container` format and ORWV
-manifest/configuration records. It supports optional mounted-folder and persistent-data
+manifest/configuration records, packed and unpacked by the shared operations. It supports optional mounted-folder and persistent-data
 contents, import destination selection, and the existing chunked binary transfer
 protocol, plus resumable HTTP uploads with 64 MiB segments for the native Mac
 client. Persistent data travels as opaque `Volume Archives/<id>.tar` files and is

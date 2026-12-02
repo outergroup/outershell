@@ -28,12 +28,6 @@ private func OuterShelldRequestIdleShutdown()
 private typealias MenuBarVisibilityCallback = @convention(c) (Int32) -> Void
 private typealias MenuBarVisibilityGetter = @convention(c) () -> Int32
 private typealias BackendEventChangedCallback = @convention(c) () -> Void
-private typealias SafeSpaceRequestCallback = @convention(c) (
-    UnsafePointer<UInt8>?,
-    Int,
-    UnsafeMutablePointer<Int>?,
-    UnsafeMutablePointer<Int32>?
-) -> UnsafeMutablePointer<UInt8>?
 
 @_silgen_name("OuterShelldSetMenuBarVisibilityCallbacks")
 private func OuterShelldSetMenuBarVisibilityCallbacks(_ callback: MenuBarVisibilityCallback?,
@@ -42,15 +36,8 @@ private func OuterShelldSetMenuBarVisibilityCallbacks(_ callback: MenuBarVisibil
 @_silgen_name("OuterShelldSetBackendEventChangedCallback")
 private func OuterShelldSetBackendEventChangedCallback(_ callback: BackendEventChangedCallback?)
 
-@_silgen_name("OuterShelldSetSafeSpaceRequestCallback")
-private func OuterShelldSetSafeSpaceRequestCallback(_ callback: SafeSpaceRequestCallback?)
-
 @_silgen_name("OuterShelldMarkBackendEventChanged")
 private func OuterShelldMarkBackendEventChanged()
-
-func notifyOuterShellSafeSpacesChanged() {
-    OuterShelldMarkBackendEventChanged()
-}
 
 private struct HostedFrontend: Equatable {
     let serviceID: String
@@ -422,52 +409,6 @@ private let backendEventChangedCallback: BackendEventChangedCallback = {
     }
 }
 
-private final class SafeSpaceCallbackResult: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: (status: Int, data: Data)?
-
-    func store(_ value: (status: Int, data: Data)) {
-        lock.lock()
-        self.value = value
-        lock.unlock()
-    }
-
-    func load() -> (status: Int, data: Data)? {
-        lock.lock()
-        defer {
-            lock.unlock()
-        }
-        return value
-    }
-}
-
-private let safeSpaceRequestCallback: SafeSpaceRequestCallback = {
-    body, bodyLength, responseLength, responseStatus in
-    let request = body.map {
-        Data(bytes: $0, count: max(bodyLength, 0))
-    } ?? Data()
-    let semaphore = DispatchSemaphore(value: 0)
-    let result = SafeSpaceCallbackResult()
-    Task.detached(priority: .userInitiated) {
-        result.store(await SafeSpaceManager.shared.handle(request))
-        semaphore.signal()
-    }
-    semaphore.wait()
-    guard let value = result.load() else {
-        responseLength?.pointee = 0
-        responseStatus?.pointee = 500
-        return nil
-    }
-    responseLength?.pointee = value.data.count
-    responseStatus?.pointee = Int32(value.status)
-    guard !value.data.isEmpty,
-          let allocation = malloc(value.data.count) else {
-        return nil
-    }
-    value.data.copyBytes(to: allocation.assumingMemoryBound(to: UInt8.self),
-                         count: value.data.count)
-    return allocation.assumingMemoryBound(to: UInt8.self)
-}
 
 private enum OuterShellRegistry {
     static func loadBackends() throws -> [ManagedBackend] {
@@ -868,7 +809,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
     private var statusItem: NSStatusItem?
     private let menu = NSMenu()
     private var services: [ManagedBackend] = []
-    private var runningContainers: [SafeSpaceMenuBarContainer] = []
+    private var runningContainers: [MenuBarContainer] = []
     private var lastError: String?
     private var refreshTimer: Timer?
     private var idleTimer: Timer?
@@ -889,7 +830,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
         activeOuterShellAgentDelegate = self
         OuterShelldSetMenuBarVisibilityCallbacks(menuBarVisibilityCallback, menuBarVisibilityGetter)
         OuterShelldSetBackendEventChangedCallback(backendEventChangedCallback)
-        OuterShelldSetSafeSpaceRequestCallback(safeSpaceRequestCallback)
+        ContainerMenu.installFolderPicker()
         NSApplication.shared.setActivationPolicy(.accessory)
         startBackend()
         configureStatusItem()
@@ -918,7 +859,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
         activeOuterShellAgentDelegate = nil
         OuterShelldSetMenuBarVisibilityCallbacks(nil, nil)
         OuterShelldSetBackendEventChangedCallback(nil)
-        OuterShelldSetSafeSpaceRequestCallback(nil)
+        ContainerMenu.removeFolderPicker()
         DistributedNotificationCenter.default().removeObserver(self)
         OuterShellBackendRequestShutdown()
         OuterShelldRequestShutdown()
@@ -1093,7 +1034,13 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
         guard !refreshingContainers else { return }
         refreshingContainers = true
         containerRefreshTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let containers = await SafeSpaceManager.shared.menuBarContainers()
+            let containers: [MenuBarContainer]
+            do {
+                containers = try ContainerMenu.containers()
+            } catch {
+                NSLog("Could not list containers for the menu bar: %@", error.localizedDescription)
+                containers = []
+            }
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -1204,7 +1151,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
 
     }
 
-    private func append(_ container: SafeSpaceMenuBarContainer) {
+    private func append(_ container: MenuBarContainer) {
         appendSectionHeading(container.name)
         if container.apps.isEmpty {
             let empty = NSMenuItem(title: "No apps running", action: nil, keyEquivalent: "")
@@ -1217,7 +1164,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
         }
     }
 
-    private func append(_ app: SafeSpaceMenuBarApp) {
+    private func append(_ app: MenuBarContainerApp) {
         let displayName = app.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = displayName.isEmpty ? app.serviceID : displayName
         let open = NSMenuItem(title: title,
@@ -1295,11 +1242,11 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
     }
 
     @objc private func openContainerAppMenuItemClicked(_ sender: NSMenuItem) {
-        guard let app = sender.representedObject as? SafeSpaceMenuBarApp else { return }
+        guard let app = sender.representedObject as? MenuBarContainerApp else { return }
         activeOperations += 1
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let url = try await SafeSpaceManager.shared.menuBarURL(for: app)
+                let url = try ContainerMenu.url(for: app)
                 await MainActor.run { [weak self] in
                     self?.openInOuterLoop(url)
                 }
@@ -1319,7 +1266,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
     }
 
     @objc private func copyContainerAppURLMenuItemClicked(_ sender: NSMenuItem) {
-        guard let app = sender.representedObject as? SafeSpaceMenuBarApp,
+        guard let app = sender.representedObject as? MenuBarContainerApp,
               let url = copyableURL(for: app) else {
             return
         }
@@ -1359,7 +1306,7 @@ private final class OuterShellAgentDelegate: NSObject, NSApplicationDelegate, NS
         return components.url
     }
 
-    private func copyableURL(for app: SafeSpaceMenuBarApp) -> URL? {
+    private func copyableURL(for app: MenuBarContainerApp) -> URL? {
         guard let publishedPort = app.publishedPort else { return nil }
         var components = URLComponents()
         components.scheme = "http"

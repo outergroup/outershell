@@ -4,7 +4,6 @@ import concurrent.futures
 import json
 import os
 from pathlib import Path
-import runpy
 import struct
 import subprocess
 import sys
@@ -154,8 +153,9 @@ with tempfile.TemporaryDirectory(prefix='outer-c-test-') as temporary:
         bundle = descriptor[offset:offset + length].decode()
         assert struct.unpack('<I', descriptor[data_offset:]) == (1,)
         snapshot_status, snapshot = request(pipe, '/api/container-snapshot')
-        codec = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'Resources' / 'outershell-container-provider'))
-        assert snapshot_status == 200 and codec['offset_archive_decode'](snapshot)['hostPlatform'] == 'windows'
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'Scripts'))
+        from offset_archive import offset_archive_decode
+        assert snapshot_status == 200 and offset_archive_decode(snapshot)['hostPlatform'] == 'windows'
         assert request(pipe, '/', method='HEAD', extra=native_header) == (200, b'')
         assert request(pipe, '/backends.outer') == (200, descriptor)
         assert request(pipe, bundle) == (200, b'macos-arm\nmacos-x86\n')

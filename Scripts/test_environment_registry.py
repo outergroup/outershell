@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the real daemon/provider/helper registry path and reactor responsiveness."""
+"""Exercise the real daemon/helper registry path and reactor responsiveness."""
 import concurrent.futures, os, pathlib, socket, struct, subprocess, sys, tempfile, time, uuid
 root=pathlib.Path(__file__).resolve().parents[1]
 daemon,ctl,helper=map(lambda s:str(pathlib.Path(s).resolve()),sys.argv[1:4])
@@ -7,9 +7,8 @@ sys.path.insert(0,str(root.parent/'Plaintext/Helper'))
 with tempfile.TemporaryDirectory(prefix='registry-') as temporary:
     work=pathlib.Path(temporary);home=work/'home';(home/'services').mkdir(parents=True)
     sock=work/'api'; log=(work/'daemon.log').open('w+')
-    provider=work/'provider';provider.write_bytes((root/'Resources/outershell-container-provider').read_bytes());provider.chmod(0o755)
     env=dict(os.environ,OUTERSHELL_HOME=str(home),OUTERSHELLD_API_SOCKET=str(sock),
-        OUTERSHELL_OUTERCTL=ctl,OUTER_SHELL_CONTAINER_PROVIDER=str(provider),
+        OUTERSHELL_OUTERCTL=ctl,
         OUTER_SHELL_DOCKER_HOST='unix:///run/user/'+str(os.getuid())+'/docker.sock',
         PATH=str(work)+':'+os.environ.get('PATH',''),TEST_DIRECTORY=str(work),TEST_HELPER=str(pathlib.Path(sys.argv[4]).resolve()))
     (work/'docker').write_text('#!'+sys.executable+'\n'+'''import os,pathlib,sys,time
@@ -69,7 +68,7 @@ else:raise AssertionError('Unexpected runtime command '+repr(args))
         (work/'missing').touch();data=query();assert string(data,80)=='absent';assert string(data,104)
         outer('container','remove','--container',identifier);data=query();assert struct.unpack_from('<I',data,12)[0]==0
         assert 'registered' in read(target)['error']
-        print('PASS: real registry → asynchronous provider → binary helper; friendly names, no runtime enumeration, responsive reactor, missing/rebuilt/unregistered containers')
+        print('PASS: real registry → outershelld → binary helper; friendly names, no runtime enumeration, responsive reactor, missing/rebuilt/unregistered containers')
     finally:
         process.terminate()
         try:process.wait(timeout=10)

@@ -53,18 +53,20 @@ static bool storage_saved_definitions(StringBuilder *definitions, const char *ex
                 if (container_registered(id)) {
                     append(definitions, "\noutershell/managed-"); append(definitions, id); append(definitions, ":latest\n");
                 }
-                const char *names[] = {"Dockerfile", "Dockerfile.realized"};
-                for (size_t i = 0; ok && i < 2; i++) {
-                    char *path = container_file(id, names[i]);
-                    if (!path) { ok = false; break; }
-                    if (container_path_exists(path)) {
-                        StringBuilder file = {0};
-                        ok = win_read_file(path, WSL_LIMIT, &file);
-                        if (ok && file.data) { append(definitions, "\n"); bytes(definitions, file.data, file.length); }
-                        free(file.data);
-                    }
-                    free(path);
+                char *path = container_file(id, "Dockerfile");
+                if (!path) ok = false;
+                if (ok && container_path_exists(path)) {
+                    StringBuilder file = {0};
+                    ok = win_read_file(path, WSL_LIMIT, &file);
+                    if (ok && file.data) { append(definitions, "\n"); bytes(definitions, file.data, file.length); }
+                    free(file.data);
                 }
+                free(path);
+                OrwvValue *configuration = container_read_configuration(id, "configuration");
+                char *realized = container_string(orwv_dictionary_get(configuration, "realized"), "dockerfile");
+                if (realized) { append(definitions, "\n"); append(definitions, realized); }
+                free(realized);
+                orwv_free(configuration);
             }
             free(id);
         } while (ok && FindNextFileW(search, &entry));
@@ -133,20 +135,6 @@ static bool storage_candidate(StorageImage *images, const char *reference) {
     for (; images; images = images->next)
         if (!strcmp(images->reference, reference)) return !images->protected && storage_owned_reference(reference);
     return false;
-}
-
-static bool storage_remove_container_image(Distribution *d) {
-    StorageImage *images = NULL;
-    if (!storage_inventory(d->owner, d->container, d->id, &images)) return false;
-    char reference[100]; snprintf(reference, sizeof(reference), "outershell/managed-%s:latest", d->id);
-    bool remove = storage_candidate(images, reference);
-    storage_images_free(images);
-    if (!remove) return true;
-    StringBuilder output = {0};
-    const char *args[] = {"image", d->container == RUNTIME_DOCKER ? "rm" : "delete", reference, NULL};
-    bool ok = capture_runtime(d->owner, args, &output, d->container);
-    if (!ok && output.data) fprintf(stderr, "Image deletion failed: %s\n", output.data);
-    free(output.data); return ok;
 }
 
 static bool storage_request(Wsl *w, const OrwvValue *request, const char *operation, OrwvValue *result) {

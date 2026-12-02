@@ -11,7 +11,7 @@ every two seconds while snapshot requests are active. Refreshing stops after a
 minute without readers; a later read returns the existing snapshot immediately
 and resumes background discovery. There is at most one snapshot discovery in
 flight. Cold readers wait for that shared discovery rather than spawning their
-own providers.
+own discoveries.
 
 Container operations use `POST /api/containers` and receive their own result
 (see "Container messages" below).
@@ -24,12 +24,13 @@ replace the last successful snapshot. Without any successful snapshot, readers
 receive an error and subsequent refreshes retry. No snapshot is stored in the
 browser. Running indicators may lag the live container by a refresh interval.
 
-Both the external Linux provider and the embedded macOS provider feed this cache.
+outershelld's own container provider feeds this cache, in C on the shared
+container core (`outershelld/PosixContainers.inc`): on Linux in outershelld, and
+on macOS in the agent, which runs outershelld in-process.
 
-Run `python3 Scripts/test_container_snapshot.py /path/to/outershelld` for isolated
-API coverage, or add `/path/to/OuterShellBackend` to test through HTTP. Tests cover
-shared cold discovery, immediate cached reads, background updates, retention on
-failure, and mutation/discovery races.
+On Linux, `python3 Scripts/test_container_snapshot.py` covers shared cold
+discovery, immediate cached reads, background updates, and mutation/discovery
+races, with a fake Docker.
 
 ## Container messages
 
@@ -82,8 +83,9 @@ the same names on every provider (for example `updateDockerfile` takes
 need both. Large provider payloads that are themselves binary, such as an app's
 log, are carried as base64 strings inside the result for now.
 
-`Scripts/test_container_messages.py` checks that the web UI, the native UI, and
-the Linux provider encode and decode these messages identically.
+`Scripts/test_container_messages.py` checks that the web UI and the native UI
+encode and decode these messages as `Scripts/container_messages.py` does.
+`Scripts/test_linux_containers.py` sends them to outershelld on Linux.
 
 ## Browser notifications and assets
 

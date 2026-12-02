@@ -85,29 +85,15 @@ class Bridge:
     def __enter__(self): return self
     def __exit__(self, *args): self.close()
 
-import uuid,io,tarfile,runpy
-codec=runpy.run_path(str(pathlib.Path(__file__).resolve().parents[1] / 'Resources' / 'outershell-container-provider'))
+import uuid,io,tarfile
+sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1] / 'Scripts'))
+import container_messages
+codec=vars(container_messages)
 def check_mac_archive(archive):
  with tarfile.open(fileobj=io.BytesIO(archive),mode='r:gz') as tar:
   configuration=tar.extractfile('BuildContext/configuration.orwv').read();manifest=tar.extractfile('manifest.orwv').read()
  assert {'version','baseImage'} <= codec['offset_archive_decode'](configuration).keys()
- if sys.platform != 'darwin':return
- source=(pathlib.Path(__file__).resolve().parents[1]/'Agent'/'SafeSpaceManager.swift').read_text()
- records=source[source.index('private struct SafeSpaceConfiguration: Codable'):source.index('private struct SafeSpaceCachedApp')]
- decoder=(pathlib.Path(__file__).resolve().parents[1]/'SharedSwift'/'OffsetArchive.swift').read_text().replace('import Foundation\n','',1)
- main="""do {
- let configuration = try OffsetArchive.decode(SafeSpaceConfiguration.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
- let manifest = try OffsetArchive.decode(SafeSpaceTransferManifest.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
- guard configuration.version == 1 && manifest.version == 3 else { exit(2) }
- print("PASS actual macOS configuration/manifest decoder")
-} catch { print(error); exit(1) }
-"""
- with tempfile.TemporaryDirectory(prefix='outershell-archive-test-') as directory:
-  root=pathlib.Path(directory)
-  (root/'Check.swift').write_text('import Foundation\nimport CoreFoundation\n'+records+decoder+main)
-  (root/'configuration.orwv').write_bytes(configuration);(root/'manifest.orwv').write_bytes(manifest)
-  subprocess.run(['swiftc','-module-cache-path',str(root/'cache'),str(root/'Check.swift'),'-o',str(root/'check')],check=True)
-  subprocess.run([str(root/'check'),str(root/'configuration.orwv'),str(root/'manifest.orwv')],check=True)
+ assert codec['offset_archive_decode'](manifest)['version']==3
 
 b=Bridge(shell)
 ids=[]

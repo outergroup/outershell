@@ -16,6 +16,11 @@ for the container engine's architecture placed in `bin/`. The provider appends
 rebuilds the image under the same tag whenever that hash changes, so the tools
 inside a container always match the host's Outer Shell.
 
+Tests that use a real Docker engine set `OUTER_SHELL_CONTAINER_SUPPORT_IMAGE`
+to a test-only tag. outershelld then builds that tag, and gives Docker builds
+`--build-context outershell/support=docker-image://<tag>` so the `COPY` line
+reads it, leaving the user's own `outershell/support` alone.
+
 The same two lines work whether Outer Shell or someone else runs the container.
 Providers don't override the image's entrypoint, user, or environment. The
 entrypoint must run as root.

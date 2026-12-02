@@ -5,13 +5,15 @@ container, unless another container or saved configuration still references that
 Image deletion errors are reported before the registration is removed, so deletion
 can be retried. Externally managed containers keep their images.
 
-After image builds and container creation/deletion, Outer Shell schedules a
-coalesced cache cleanup after 30 seconds. Cleanup is serialized with its image
-builds and container creation, and deferred while creation, rebuilding, or startup
-is in progress. It runs `container image prune`, without `--all`, to collect
-orphaned snapshots and blobs. If the image inventory includes untagged or digest
-references, automatic pruning is skipped rather than risking those images.
-Failures are logged and do not turn successful builds into failures.
+After each Apple container build, the support image, and container deletion,
+Outer Shell cleans the image cache. Cleanup runs with its image builds, one at a
+time. It runs `container image prune`, without `--all`, to collect orphaned
+snapshots and blobs. If the image inventory includes untagged or digest
+references, pruning is skipped rather than risking those images. Failures are
+logged and do not turn successful builds into failures.
+
+Apple container names Docker Hub images in full (`docker.io/library/alpine:3.22`);
+storage compares them by the short names that Dockerfiles use.
 
 Use **Container storage…** in the web overview or the native runtime menu for
 explicit cleanup. The native menu opens the same web screen in a new tab.
@@ -40,10 +42,9 @@ promise of additional free disk space. Unavailable estimates are omitted.
 Validation:
 
 ```sh
-sh Scripts/test_container_storage.sh
 node Scripts/test_web_container_storage.cjs
-sh Scripts/test_container_runtime.sh
 node Scripts/test_web_container_delete.cjs
+sh Scripts/test_macos_containers.sh docker apple.container
 ```
 
 ## Docker and Windows containers
@@ -80,7 +81,7 @@ no-op; Apple's orphan-cache collection described above is Apple-specific.
 Additional validation:
 
 ```sh
-python3 Scripts/test_docker_storage.py
+sh Scripts/test_linux_containers.sh storage_and_support_image
 python3 Scripts/test_windows_container_storage.py
 ```
 
@@ -90,7 +91,7 @@ Docker Desktop/WSLC validation remain separate platform checks.
 
 ### Linux Docker cache details
 
-The Linux provider reports build-cache usage and reclaimable bytes from Docker's
+On Linux, outershelld reports build-cache usage and reclaimable bytes from Docker's
 storage summary, with an explicit unavailable state when inspection fails. These
 are rounded estimates; shared layers mean they are not a free-space guarantee.
 The dialog identifies the selected engine socket and explains that other users'

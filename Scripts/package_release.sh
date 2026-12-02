@@ -54,7 +54,6 @@ require_file "${REPO_ROOT}/OuterShell.icns"
 require_file "${REPO_ROOT}/Resources/OuterShellWeb/index.html"
 require_file "${REPO_ROOT}/Resources/OuterShellWeb/style.css"
 require_file "${REPO_ROOT}/Resources/OuterShellWeb/app.js"
-require_file "${REPO_ROOT}/Resources/outershell-container-provider"
 for arch in aarch64 x86_64; do
     for tool in outershelld outerctl outershell-socket-bridge; do
         built="${PACKAGE_ROOT}/RemoteLinuxBinariesMusl/${arch}/${tool}"
@@ -156,7 +155,6 @@ stage_home_screen() {
     mkdir -p "${root}/tools" "${app_root}/bundles"
     install -m 0755 "${PACKAGE_ROOT}/RemoteLinuxBinaries/${arch}/outershelld" "${root}/tools/outershelld"
     install -m 0755 "${PACKAGE_ROOT}/RemoteLinuxBinaries/${arch}/outerctl" "${root}/tools/outerctl"
-    install -m 0755 "${REPO_ROOT}/Resources/outershell-container-provider" "${root}/tools/outershell-container-provider"
     ditto "${RUN_ROOT}/container-bootstrap" "${root}/container-bootstrap"
     install -m 0755 "${PACKAGE_ROOT}/RemoteLinuxBinaries/${arch}/OuterShellBackend" "${app_root}/OuterShellBackend"
     install -m 0644 "${REPO_ROOT}/app-icon.png" "${app_root}/app-icon.png"
@@ -175,7 +173,6 @@ stage_home_screen_musl() {
     mkdir -p "${root}/tools" "${app_root}/bundles"
     install -m 0755 "${PACKAGE_ROOT}/RemoteLinuxBinariesMusl/${arch}/outershelld" "${root}/tools/outershelld"
     install -m 0755 "${PACKAGE_ROOT}/RemoteLinuxBinariesMusl/${arch}/outerctl" "${root}/tools/outerctl"
-    install -m 0755 "${REPO_ROOT}/Resources/outershell-container-provider" "${root}/tools/outershell-container-provider"
     ditto "${RUN_ROOT}/container-bootstrap" "${root}/container-bootstrap"
     install -m 0755 "${PACKAGE_ROOT}/RemoteLinuxBinariesMusl/${arch}/OuterShellBackend" "${app_root}/OuterShellBackend"
     install -m 0644 "${REPO_ROOT}/app-icon.png" "${app_root}/app-icon.png"
@@ -886,8 +883,7 @@ configure_rootless_docker() {
 
 configure_rootless_docker
 services_dir="$outershell_home/outershelld/services"
-container_provider_path="$daemon_root/outershell-container-provider"
-container_provider_resources="$daemon_root/container-bootstrap"
+container_support_resources="$daemon_root/container-bootstrap"
 outer_shell_service_file="$services_dir/org.outershell.OuterShell.outerservice"
 outershelld_pid_path="$outershell_home/outershelld/outershelld.pid"
 printf 'Outer Shell selected service manager: %s\n' "$service_manager"
@@ -920,8 +916,6 @@ start_internal_service_manager() {
     rm -f "$api_socket_path"
     if command -v setsid >/dev/null 2>&1; then
         OUTERSHELL_HOME="$outershell_home" OUTER_SHELL_PUBLIC_BASE_URL="$public_base_url" \
-            OUTER_SHELL_CONTAINER_PROVIDER="$container_provider_path" \
-            OUTER_SHELL_CONTAINER_PROVIDER_RESOURCES="$container_provider_resources" \
             OUTER_SHELL_SERVICE_MANAGER=internal \
             nohup setsid "$outershelld_path" \
                 --service-manager internal \
@@ -931,8 +925,6 @@ start_internal_service_manager() {
                 --stay-alive >>"$broker_log_path" 2>&1 </dev/null &
     else
         OUTERSHELL_HOME="$outershell_home" OUTER_SHELL_PUBLIC_BASE_URL="$public_base_url" \
-            OUTER_SHELL_CONTAINER_PROVIDER="$container_provider_path" \
-            OUTER_SHELL_CONTAINER_PROVIDER_RESOURCES="$container_provider_resources" \
             OUTER_SHELL_SERVICE_MANAGER=internal \
             nohup "$outershelld_path" \
                 --service-manager internal \
@@ -1088,7 +1080,6 @@ remove_system_binaries_if_unused() {
     systemctl --system daemon-reload >/dev/null 2>&1 || true
     rm -f "$system_outershelld_path" "$system_outerctl_path" "$system_version_path"
     rm -f /var/log/outershell/outershelld.log /var/log/outershell/org.outershell.OuterShell.log
-    rm -f /opt/outershell/libexec/outershell-container-provider
     rm -rf /opt/outershell/libexec/container-bootstrap
     rmdir /opt/outershell/bin /opt/outershell/libexec >/dev/null 2>&1 || true
     if ! find "$system_outershell_home/apps" -mindepth 1 -print -quit 2>/dev/null | grep -q . &&
@@ -1132,7 +1123,6 @@ remove_system_binaries_if_unused() {
     systemctl --system daemon-reload >/dev/null 2>&1 || true
     rm -f "$system_outershelld_path" "$system_outerctl_path" "$system_version_path"
     rm -f /var/log/outershell/outershelld.log /var/log/outershell/org.outershell.OuterShell.log
-    rm -f /opt/outershell/libexec/outershell-container-provider
     rm -rf /opt/outershell/libexec/container-bootstrap
     rmdir /opt/outershell/bin /opt/outershell/libexec >/dev/null 2>&1 || true
     if ! find "$system_outershell_home/apps" -mindepth 1 -print -quit 2>/dev/null | grep -q . &&
@@ -1313,9 +1303,8 @@ else
 fi
 install -m 0755 "$payload/tools/outershelld" "$outershelld_path"
 install -m 0755 "$payload/tools/outerctl" "$payload_outerctl_path"
-install -m 0755 "$payload/tools/outershell-container-provider" "$container_provider_path"
-rm -rf "$container_provider_resources"
-cp -R "$payload/container-bootstrap" "$container_provider_resources"
+rm -rf "$container_support_resources"
+cp -R "$payload/container-bootstrap" "$container_support_resources"
 install -D -m 0755 "$app_payload/OuterShellBackend" "$outer_shell_binary"
 install -m 0644 "$app_payload/app-icon.png" "$install_root/app-icon.png"
 install -m 0644 "$app_payload/bundles/OuterShell.bundle.macos-arm.aar" "$install_root/bundles/OuterShell.bundle.macos-arm.aar"
@@ -1339,7 +1328,6 @@ if [ "$root_install" = true ]; then
     eval "$(linux_selinux_shell_functions)"
     restore_selinux_context "$outershelld_path"
     restore_selinux_context "$outerctl_path"
-    restore_selinux_context "$container_provider_path"
     restore_selinux_context "$outer_shell_binary"
 elif [ "$root_binaries_match" = true ]; then
     rm -f "$outershelld_path" "$outerctl_path"
@@ -1409,8 +1397,6 @@ Description=Outer Shell daemon
 [Service]
 Environment=OUTERSHELL_HOME=$outershell_home
 Environment=OUTER_SHELL_PUBLIC_BASE_URL=$public_base_url
-Environment=OUTER_SHELL_CONTAINER_PROVIDER=$container_provider_path
-Environment=OUTER_SHELL_CONTAINER_PROVIDER_RESOURCES=$container_provider_resources
 Environment=OUTER_SHELL_SERVICE_MANAGER=systemd
 ExecStart=$(systemd_quote_arg "$outershelld_path") --web-root $(systemd_quote_arg "$install_root/web")
 Restart=no

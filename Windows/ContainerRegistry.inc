@@ -43,10 +43,11 @@ static bool container_registry_command(StringBuilder *request) {
 }
 
 static bool container_registry_upsert(const char *id, const char *name, ContainerRuntime runtime,
-                                      const char *runtime_name, unsigned cpus, unsigned memory_mb,
+                                      const char *runtime_name, const char *build_context, unsigned cpus, unsigned memory_mb,
                                       uint32_t flags, uint32_t mask) {
     StringBuilder request = {0};
-    const char *refs[] = {id, name ? name : "", container_provider_id(runtime), runtime_name ? runtime_name : "", ""};
+    const char *refs[] = {id, name ? name : "", container_provider_id(runtime), runtime_name ? runtime_name : "",
+                          build_context ? build_context : ""};
     bool ok = binary_append_zero(&request, 68) && binary_write_u16_at(&request, 0, 31) &&
               binary_write_u32_at(&request, 4, flags) && binary_write_u32_at(&request, 8, mask) &&
               binary_write_u32_at(&request, 12, cpus) && binary_write_u32_at(&request, 16, memory_mb);

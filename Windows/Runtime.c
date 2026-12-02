@@ -458,6 +458,9 @@ static void pipe_activity(bool begin) {
     pipe_last_activity = GetTickCount64();
     ReleaseSRWLockExclusive(&pipe_activity_lock);
 }
+void pipe_servers_hold(bool begin) {
+    pipe_activity(begin);
+}
 struct PipeServer {
     HANDLE stop, listener, slots, first;
     wchar_t *name;
@@ -471,19 +474,22 @@ typedef struct {
 } PipeWork;
 static bool pipe_io(Connection *c, void *data, DWORD size, DWORD *count, bool write) {
     OVERLAPPED ov = {0};
-    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (!ov.hEvent)
+    HANDLE event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!event)
         return false;
+    // The low bit keeps the completion off a completion port that the pipe may
+    // be bound to, such as a relay's thread pool I/O.
+    ov.hEvent = (HANDLE)((ULONG_PTR)event | 1);
     BOOL ok = write ? WriteFile(c->pipe, data, size, count, &ov) : ReadFile(c->pipe, data, size, count, &ov);
     if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        HANDLE events[] = {c->stop, ov.hEvent, c->cancel};
+        HANDLE events[] = {c->stop, event, c->cancel};
         DWORD wait = WaitForMultipleObjects(c->cancel ? 3 : 2, events, FALSE,
                                             c->unlimited_io_wait ? INFINITE : 35000);
         if (wait != WAIT_OBJECT_0 + 1)
             CancelIoEx(c->pipe, &ov);
         ok = GetOverlappedResult(c->pipe, &ov, count, TRUE) && wait == WAIT_OBJECT_0 + 1;
     }
-    CloseHandle(ov.hEvent);
+    CloseHandle(event);
     return ok && *count;
 }
 bool connection_read_some(Connection *c, void *data, size_t capacity, size_t *length) {
@@ -544,12 +550,23 @@ static unsigned __stdcall pipe_worker(void *argument) {
     ReleaseSemaphore(s->slots, 1, NULL);
     return 0;
 }
-static HANDLE new_pipe(PipeServer *s, bool first) {
-    SECURITY_ATTRIBUTES sa = {sizeof(sa), s->sd, FALSE};
+static HANDLE create_pipe(const wchar_t *name, PSECURITY_DESCRIPTOR sd, bool first, DWORD instances) {
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), sd, FALSE};
     return CreateNamedPipeW(
-        s->name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 255, 65536, 65536, 0,
+        name, PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (first ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0),
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, instances, 65536, 65536, 0,
         &sa);
+}
+static HANDLE new_pipe(PipeServer *s, bool first) {
+    return create_pipe(s->name, s->sd, first, 255);
+}
+HANDLE pipe_instance(const char *name, bool first) {
+    wchar_t *wide = win_wide(name);
+    PSECURITY_DESCRIPTOR sd = admin_pipe_name(name) ? admin_pipe_security_descriptor() : security_descriptor(false);
+    HANDLE pipe = wide && sd ? create_pipe(wide, sd, first, PIPE_UNLIMITED_INSTANCES) : INVALID_HANDLE_VALUE;
+    LocalFree(sd);
+    free(wide);
+    return pipe;
 }
 static unsigned __stdcall pipe_listener(void *argument) {
     PipeServer *s = argument;

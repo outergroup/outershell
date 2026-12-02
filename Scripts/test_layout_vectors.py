@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Check that every implementation of the layout record and endpoint keys agrees."""
-import importlib.machinery
-import importlib.util
 import json
 from pathlib import Path
 import shutil
@@ -30,23 +28,6 @@ def check(name, output):
     values = json.loads(output)
     assert values == [HOST_KEY, CONTAINER_KEY, EXPECTED, CONTAINER_NAME], (name, values)
     print(f'PASS: {name}')
-
-
-def test_python():
-    path = str(ROOT / 'Resources/outershell-container-provider')
-    loader = importlib.machinery.SourceFileLoader('provider', path)
-    provider = importlib.util.module_from_spec(importlib.util.spec_from_loader('provider', loader))
-    loader.exec_module(provider)
-    assert provider.decode_layout_names(bytes.fromhex(EXPECTED)) == LAYOUT['names']
-    assert provider.container_endpoint_layout_key({'id': 'ABC'}, dict(APP, serviceID='svc')) == CONTAINER_KEY
-    for length in range(len(EXPECTED) // 2):
-        try:
-            provider.decode_layout_names(bytes.fromhex(EXPECTED)[:length])
-        except Exception as error:
-            assert type(error).__name__ in ('ValueError', 'error'), error
-        else:
-            raise AssertionError(length)
-    print('PASS: container provider')
 
 
 def test_javascript(node):
@@ -131,7 +112,6 @@ int main(void) {{
 
 
 with tempfile.TemporaryDirectory() as temporary:
-    test_python()
     test_c(Path(temporary))
     if shutil.which('xcrun'):
         test_swift(Path(temporary))

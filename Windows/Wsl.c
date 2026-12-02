@@ -7,6 +7,7 @@
 #include <bcrypt.h>
 #include <shlobj.h>
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,11 +22,12 @@ typedef struct {
 typedef enum { RUNTIME_WSL, RUNTIME_WSLC, RUNTIME_DOCKER, RUNTIME_TAR } ContainerRuntime;
 typedef struct Endpoint Endpoint;
 typedef struct Distribution Distribution;
+typedef struct Relay Relay;
 struct Endpoint {
     Endpoint *next;
     Distribution *distribution;
     char *socket, *pipe;
-    PipeServer *server;
+    Relay *relay;
     bool enabled, system;
     char *assigned_container;
 };
@@ -34,10 +36,10 @@ struct Distribution {
     struct Wsl *owner;
     char *id, *name, *user;
     DWORD uid;
-    bool present, running, managed, building, owns_build_context, self_modifying;
+    bool present, running, managed, owns_build_context, self_modifying;
     char *build_context;
-    HANDLE build_thread;
-    char *build_error;
+    Relay *watch;
+    volatile LONG watching;
     ContainerRuntime container;
     unsigned cpus, memory_mb;
     char *runtime_id;
@@ -54,7 +56,10 @@ struct Wsl {
     size_t endpoint_count;
     bool inspect;
     bool containers_available[3];
-    LONG active_relays;
+    volatile LONG watch_changed;
+    struct ContainerPlatform *platform;
+    SRWLOCK state_lock;
+    volatile LONG jobs;
     StringBuilder snapshot;
     uint64_t version;
     ULONGLONG last_read;
@@ -67,6 +72,13 @@ static void append(StringBuilder *b, const char *text) {
 static void bytes(StringBuilder *b, const void *text, size_t length) {
     if (!sb_append_n(b, text, length))
         ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+}
+#include "../Backend/OffsetArchive.inc"
+#include "../ContainerCore/ContainerCore.inc"
+
+static char *win_required(char *text) {
+    if (!text) ExitProcess(ERROR_NOT_ENOUGH_MEMORY);
+    return text;
 }
 static void quote_argument(StringBuilder *b, const char *value) {
     if (*value && !strpbrk(value, " \t\r\n\"")) {
@@ -275,7 +287,9 @@ static bool child_start_runtime(Wsl *w, const char *const *arguments, Child *p, 
 static bool child_start(Wsl *w, const char *const *arguments, Child *p) {
     return child_start_runtime(w, arguments, p, false);
 }
-static bool capture_runtime(Wsl *w, const char *const *arguments, StringBuilder *result, ContainerRuntime container) {
+// Runs a command and collects what it prints. PROGRESS sees the output so far as it grows.
+static bool capture_runtime_progress(Wsl *w, const char *const *arguments, StringBuilder *result, ContainerRuntime container,
+                                     void (*progress)(void *context, const StringBuilder *output), void *progress_context) {
     Child p = {0};
     if (!child_start_runtime(w, arguments, &p, container))
         return false;
@@ -295,6 +309,7 @@ static bool capture_runtime(Wsl *w, const char *const *arguments, StringBuilder 
                 break;
             }
             bytes(result, buffer, count);
+            if (progress) progress(progress_context, result);
         } else if (WaitForSingleObject(w->stop, 10) == WAIT_OBJECT_0 ||
                    GetTickCount64() > deadline) {
             ok = false;
@@ -313,75 +328,87 @@ static bool capture_runtime(Wsl *w, const char *const *arguments, StringBuilder 
     child_close(&p);
     return ok;
 }
+static bool capture_runtime(Wsl *w, const char *const *arguments, StringBuilder *result, ContainerRuntime container) {
+    return capture_runtime_progress(w, arguments, result, container, NULL, NULL);
+}
 static bool capture(Wsl *w, const char *const *arguments, StringBuilder *result) {
     return capture_runtime(w, arguments, result, false);
 }
-static bool send_frame(Child *p, uint16_t type, const void *data, size_t length) {
-    unsigned char header[16];
-    write_uint32_le(header, 0x3142524f);
-    write_uint16_le(header + 4, 1);
-    write_uint16_le(header + 6, type);
-    write_uint32_le(header + 8, 1);
-    write_uint32_le(header + 12, (uint32_t)length);
-    return connection_write(&p->input, header, sizeof(header)) &&
-           (!length || connection_write(&p->input, data, length));
-}
-static bool receive_frame(Child *p, uint16_t *type, StringBuilder *data) {
-    unsigned char header[16];
-    if (!connection_read(&p->output, header, sizeof(header)) ||
-        read_uint32_le(header) != 0x3142524f || read_uint16_le(header + 4) != 1)
-        return false;
-    uint32_t length = read_uint32_le(header + 12), stream = read_uint32_le(header + 8);
-    *type = read_uint16_le(header + 6);
-    if (length > 1024 * 1024 || stream > 1 ||
-        ((*type == 3 || *type == 4 || *type == 5 || *type == 6 || *type == 7) && stream != 1))
-        return false;
-    data->length = 0;
-    if (!sb_reserve(data, length + 1))
-        return false;
-    if (length && !connection_read(&p->output, data->data, length))
-        return false;
-    data->length = length;
-    data->data[length] = 0;
-    return true;
-}
-static bool bridge_start(Distribution *d, const char *socket, bool system, Child *p) {
-    const char *args[12] = {"--distribution", d->name};
-    size_t count = 2;
-    if (system) {
-        args[count++] = "--user";
-        args[count++] = "root";
-    }
-    args[count++] = "--exec";
-    args[count++] = WSL_BRIDGE;
-    args[count++] = "bridge";
-    args[count++] = "--socket";
-    args[count++] = socket;
+// Starts a socket bridge to SOCKET in a distribution, or in the container RUNTIME_ID.
+static bool bridge_spawn(Distribution *d, const char *socket, bool system, const char *runtime_id, Child *p) {
     if (d->container) {
-        EnterCriticalSection(&d->owner->gate);
-        char *runtime_id = win_strdup(d->runtime_id);
-        LeaveCriticalSection(&d->owner->gate);
-        const char *container_args[] = {"exec", "--interactive", "--user", "0",
+        const char *arguments[] = {"exec", "--interactive", "--user", "0",
             "--env", "HOME=/root", "--env", "XDG_RUNTIME_DIR=/run/user/0",
             runtime_id, WSL_BRIDGE, "bridge", "--socket", socket, NULL};
-        bool started = child_start_runtime(d->owner, container_args, p, d->container);
-        free(runtime_id);
-        if (!started) return false;
-    } else if (!child_start(d->owner, args, p))
-        return false;
-    StringBuilder data = {0};
-    uint16_t type = 0;
-    bool ok = receive_frame(p, &type, &data) && type == 1 && send_frame(p, 2, NULL, 0);
-    while (ok && receive_frame(p, &type, &data)) {
-        if (type == 10)
-            continue;
-        break;
+        return runtime_id && child_start_runtime(d->owner, arguments, p, d->container);
     }
-    ok = ok && type == 3;
-    free(data.data);
-    if (!ok)
-        child_close(p);
+    const char *arguments[12] = {"--distribution", d->name};
+    size_t count = 2;
+    if (system) {
+        arguments[count++] = "--user";
+        arguments[count++] = "root";
+    }
+    arguments[count++] = "--exec";
+    arguments[count++] = WSL_BRIDGE;
+    arguments[count++] = "bridge";
+    arguments[count++] = "--socket";
+    arguments[count++] = socket;
+    return child_start(d->owner, arguments, p);
+}
+// Sends REQUEST over a new socket bridge to SOCKET, and passes what comes back
+// to OUTPUT until the other end closes or OUTPUT returns false. A link of the
+// link engine speaks the bridge's protocol, driven here with blocking I/O.
+static bool bridge_exchange(Distribution *d, const char *socket, bool system, const char *request, size_t length,
+                            bool (*output)(void *context, const char *data, size_t length), void *context) {
+    char *runtime_id = NULL;
+    if (d->container) {
+        EnterCriticalSection(&d->owner->gate);
+        runtime_id = win_strdup(d->runtime_id);
+        LeaveCriticalSection(&d->owner->gate);
+    }
+    Child p = {0};
+    bool ok = bridge_spawn(d, socket, system, runtime_id, &p);
+    free(runtime_id);
+    if (!ok) return false;
+    ContainerLink link;
+    container_link_init(&link, false);
+    int64_t now = (int64_t)GetTickCount64();
+    container_link_bridge_started(&link, now);
+    ok = container_link_client_connected(&link, 1, now);
+    container_link_client_data(&link, 1, request, length);
+    bool done = false;
+    while (ok && !done) {
+        size_t pending = 0;
+        const char *data = container_link_bridge_output(&link, &pending);
+        ContainerLinkClient state = {0};
+        if (pending) {
+            ok = connection_write(&p.input, data, pending);
+            container_link_bridge_wrote(&link, pending);
+        } else if (!container_link_client_at(&link, 0, &state)) {
+            ok = false;
+        } else if (state.output_length) {
+            done = !output(context, state.output, state.output_length);
+            container_link_client_wrote(&link, 1, state.output_length);
+        } else if (state.close || state.shutdown) {
+            done = true;
+        } else if (!container_link_bridge_wanted(&link, now)) {
+            ok = false;
+        } else {
+            char buffer[65536];
+            size_t count = 0;
+            ok = connection_read_some(&p.output, buffer, sizeof(buffer), &count);
+            if (ok) container_link_bridge_data(&link, buffer, count, (int64_t)GetTickCount64());
+        }
+    }
+    container_link_free(&link);
+    child_close(&p);
     return ok;
+}
+static bool bridge_collect(void *context, const char *data, size_t length) {
+    StringBuilder *collected = context;
+    if (collected->length + length > WSL_LIMIT) return false;
+    bytes(collected, data, length);
+    return true;
 }
 static bool guest_http(Distribution *d, const char *method, const char *target,
                        StringBuilder *body) {
@@ -389,31 +416,15 @@ static bool guest_http(Distribution *d, const char *method, const char *target,
     snprintf(socket, sizeof(socket),
              d->uid ? "/run/user/%lu/org.outershell.OuterShell" : "/run/org.outershell.OuterShell",
              d->uid);
-    Child p = {0};
-    if (!bridge_start(d, socket, d->uid == 0, &p))
-        return false;
-    StringBuilder request = {0}, response = {0}, frame = {0};
+    StringBuilder request = {0}, response = {0};
     append(&request, method);
     append(&request, " ");
     append(&request, target);
     append(&request, " HTTP/1.1\r\nHost: localhost\r\nConnection: "
                      "close\r\nContent-Length: 0\r\n\r\n");
-    bool ok = send_frame(&p, 5, request.data, request.length);
-    uint16_t type = 0;
-    while (ok && receive_frame(&p, &type, &frame)) {
-        if (type == 6 || type == 7)
-            break;
-        if (type == 10)
-            continue;
-        if (type != 5 || response.length + frame.length > WSL_LIMIT) {
-            ok = false;
-            break;
-        }
-        bytes(&response, frame.data, frame.length);
-    }
-    ok = ok && (type == 6 || type == 7) && response.data &&
-         (!strncmp(response.data, "HTTP/1.1 200 ", 13) ||
-          !strncmp(response.data, "HTTP/1.0 200 ", 13));
+    bool ok = bridge_exchange(d, socket, d->uid == 0, request.data, request.length, bridge_collect, &response) &&
+              response.data && response.length < WSL_LIMIT &&
+              (!strncmp(response.data, "HTTP/1.1 200 ", 13) || !strncmp(response.data, "HTTP/1.0 200 ", 13));
     char *start = ok ? strstr(response.data, "\r\n\r\n") : NULL;
     if (start)
         bytes(body, start + 4, response.length - (size_t)(start + 4 - response.data));
@@ -421,100 +432,552 @@ static bool guest_http(Distribution *d, const char *method, const char *target,
         ok = false;
     free(request.data);
     free(response.data);
-    free(frame.data);
-    child_close(&p);
     return ok;
 }
-static bool serve_guest_backends(Endpoint *endpoint, Connection *client);
-typedef struct {
-    Child *process;
-    Connection *client;
-    CRITICAL_SECTION input_gate;
-} Relay;
-static bool relay_send(Relay *relay, uint16_t type, const void *data, size_t length) {
-    EnterCriticalSection(&relay->input_gate);
-    bool ok = send_frame(relay->process, type, data, length);
-    LeaveCriticalSection(&relay->input_gate);
-    return ok;
+static void serve_guest_backends(Distribution *d, Connection *client);
+
+// Links to running containers and distributions, driven on the Windows thread
+// pool: a relay for each published socket, which serves the socket's pipe and
+// carries all its connections over one socket bridge, and a watcher for each
+// running container, which long-polls its service manager. The link engine in
+// ContainerCore/ContainerLink.inc does the protocol. Each pipe instance and each
+// of a bridge's pipes completes its I/O on the thread pool, a wait notices the
+// bridge's exit, and a timer wakes the engine. A relay's lock serializes its
+// calls into the engine. Each connection, and each watcher, keeps Outer Shell
+// running. Lock order: a relay's lock, then gate.
+#define RELAY_SNIFF_LIMIT 8192
+#define RELAY_WRITE_LIMIT (1024u * 1024u)
+#define RELAY_LISTEN_RETRY_MS 15000
+typedef struct RelayBridge RelayBridge;
+typedef struct RelayClient RelayClient;
+struct RelayClient {
+    RelayClient *next;
+    Relay *relay;
+    HANDLE pipe;
+    PTP_IO io;
+    OVERLAPPED connecting, reading, writing;
+    bool connect_pending, read_pending, write_pending, handling, serving;
+    bool connected, registered, sniffing, closing;
+    StringBuilder sending, sniff;
+    unsigned char buffer[65536];
+};
+struct RelayBridge {
+    RelayBridge *next;
+    Relay *relay;
+    Child child;
+    PTP_IO input_io, output_io;
+    OVERLAPPED reading, writing;
+    bool read_pending, write_pending, handling, closing, draining;
+    StringBuilder sending;
+    unsigned char buffer[65536];
+};
+struct Relay {
+    Endpoint *endpoint;
+    Distribution *distribution;
+    const char *socket;
+    SRWLOCK lock;
+    TP_CALLBACK_ENVIRON environment;
+    PTP_CLEANUP_GROUP group;
+    PTP_TIMER timer;
+    PTP_WAIT exited;
+    PTP_CALLBACK_INSTANCE instance;
+    HANDLE drained;
+    ContainerLink engine;
+    RelayClient *clients, *listening;
+    RelayBridge *bridges, *bridge;
+    size_t objects;
+    bool started, stopping, sniffs, system, watching;
+    char *runtime_id;
+};
+
+static void CALLBACK relay_client_io(PTP_CALLBACK_INSTANCE instance, void *context, void *overlapped,
+                                     ULONG result, ULONG_PTR transferred, PTP_IO io);
+static void CALLBACK relay_serve(PTP_CALLBACK_INSTANCE instance, void *context);
+static bool bridge_spawn(Distribution *d, const char *socket, bool system, const char *runtime_id, Child *p);
+
+static int64_t relay_now(void) {
+    return (int64_t)GetTickCount64();
 }
-static DWORD WINAPI relay_keepalive(void *context) {
-    Relay *relay = context;
-    HANDLE events[] = {relay->client->stop, relay->process->cancel};
-    while (WaitForMultipleObjects(2, events, FALSE, 15000) == WAIT_TIMEOUT) {
-        if (!relay_send(relay, 8, NULL, 0)) {
-            SetEvent(relay->process->cancel);
+static uint64_t relay_handle(RelayClient *client) {
+    return (uint64_t)(uintptr_t)client;
+}
+// A client or bridge was freed. The last one lets a stopping relay finish, once
+// the callback that freed it returns.
+static void relay_release(Relay *relay) {
+    if (--relay->objects || !relay->stopping) return;
+    if (relay->instance) SetEventWhenCallbackReturns(relay->instance, relay->drained);
+    else SetEvent(relay->drained);
+}
+static void relay_client_settle(RelayClient *client) {
+    if (!client->closing || client->connect_pending || client->read_pending || client->write_pending ||
+        client->handling || client->serving)
+        return;
+    Relay *relay = client->relay;
+    for (RelayClient **link = &relay->clients; *link; link = &(*link)->next)
+        if (*link == client) {
+            *link = client->next;
             break;
         }
-    }
-    return 0;
+    CloseThreadpoolIo(client->io);
+    CloseHandle(client->pipe);
+    free(client->sending.data);
+    free(client->sniff.data);
+    free(client);
+    relay_release(relay);
 }
-static DWORD WINAPI relay_output(void *context) {
-    Relay *relay = context;
-    StringBuilder frame = {0};
-    uint16_t type;
-    while (receive_frame(relay->process, &type, &frame)) {
-        if (type == 9 || type == 10)
+// Closes a client, and frees it once its I/O and callbacks are done.
+static void relay_client_close(RelayClient *client) {
+    if (!client->closing) {
+        Relay *relay = client->relay;
+        client->closing = true;
+        if (relay->listening == client) relay->listening = NULL;
+        if (client->registered) container_link_client_closed(&relay->engine, relay_handle(client), relay_now());
+        client->registered = false;
+        if (client->connected) pipe_servers_hold(false);
+        CancelIoEx(client->pipe, NULL);
+    }
+    relay_client_settle(client);
+}
+static void relay_client_read(RelayClient *client) {
+    DWORD capacity = client->sniffing ? (DWORD)(RELAY_SNIFF_LIMIT - client->sniff.length) : sizeof(client->buffer);
+    memset(&client->reading, 0, sizeof(client->reading));
+    StartThreadpoolIo(client->io);
+    if (!ReadFile(client->pipe, client->buffer, capacity, NULL, &client->reading) && GetLastError() != ERROR_IO_PENDING) {
+        CancelThreadpoolIo(client->io);
+        relay_client_close(client);
+        return;
+    }
+    client->read_pending = true;
+}
+// Writes a copy of what the engine has for a client, since the engine's buffer
+// may move while the write is pending.
+static void relay_client_write(RelayClient *client, const char *data, size_t length) {
+    client->sending.length = 0;
+    bytes(&client->sending, data, length < RELAY_WRITE_LIMIT ? length : RELAY_WRITE_LIMIT);
+    memset(&client->writing, 0, sizeof(client->writing));
+    StartThreadpoolIo(client->io);
+    if (!WriteFile(client->pipe, client->sending.data, (DWORD)client->sending.length, NULL, &client->writing) &&
+        GetLastError() != ERROR_IO_PENDING) {
+        CancelThreadpoolIo(client->io);
+        relay_client_close(client);
+        return;
+    }
+    client->write_pending = true;
+}
+static void relay_bridge_settle(RelayBridge *bridge) {
+    if (!bridge->closing || bridge->read_pending || bridge->write_pending || bridge->handling) return;
+    Relay *relay = bridge->relay;
+    for (RelayBridge **link = &relay->bridges; *link; link = &(*link)->next)
+        if (*link == bridge) {
+            *link = bridge->next;
+            break;
+        }
+    if (bridge->input_io) CloseThreadpoolIo(bridge->input_io);
+    if (bridge->output_io) CloseThreadpoolIo(bridge->output_io);
+    Child *child = &bridge->child;
+    if (child->input.pipe) CloseHandle(child->input.pipe);
+    if (child->output.pipe) CloseHandle(child->output.pipe);
+    if (child->process) {
+        if (WaitForSingleObject(child->process, 0) != WAIT_OBJECT_0) TerminateProcess(child->process, 1);
+        CloseHandle(child->process);
+    }
+    if (child->cancel) CloseHandle(child->cancel);
+    free(bridge->sending.data);
+    free(bridge);
+    relay_release(relay);
+}
+static void relay_bridge_close_input(RelayBridge *bridge) {
+    if (!bridge->child.input.pipe) return;
+    CloseHandle(bridge->child.input.pipe);
+    bridge->child.input.pipe = NULL;
+}
+// Ends the bridge. GENTLY closes its input, which it reads as the end, and
+// reads its output until it exits; otherwise its I/O is cancelled.
+static void relay_bridge_end(RelayBridge *bridge, bool gently) {
+    Relay *relay = bridge->relay;
+    if (!bridge->closing) {
+        bridge->closing = true;
+        bridge->draining = gently;
+        if (relay->bridge == bridge) {
+            relay->bridge = NULL;
+            SetThreadpoolWait(relay->exited, NULL, NULL);
+            container_link_bridge_stopped(&relay->engine, relay_now());
+        }
+    }
+    if (!gently) bridge->draining = false;
+    if (bridge->write_pending && bridge->child.input.pipe) CancelIoEx(bridge->child.input.pipe, NULL);
+    else if (bridge->draining) relay_bridge_close_input(bridge);
+    if (!bridge->draining && bridge->child.output.pipe) CancelIoEx(bridge->child.output.pipe, NULL);
+    relay_bridge_settle(bridge);
+}
+static void relay_bridge_read(RelayBridge *bridge) {
+    memset(&bridge->reading, 0, sizeof(bridge->reading));
+    StartThreadpoolIo(bridge->output_io);
+    if (!ReadFile(bridge->child.output.pipe, bridge->buffer, sizeof(bridge->buffer), NULL, &bridge->reading) &&
+        GetLastError() != ERROR_IO_PENDING) {
+        CancelThreadpoolIo(bridge->output_io);
+        relay_bridge_end(bridge, false);
+        return;
+    }
+    bridge->read_pending = true;
+}
+static void relay_bridge_write(RelayBridge *bridge, const char *data, size_t length) {
+    bridge->sending.length = 0;
+    bytes(&bridge->sending, data, length < RELAY_WRITE_LIMIT ? length : RELAY_WRITE_LIMIT);
+    memset(&bridge->writing, 0, sizeof(bridge->writing));
+    StartThreadpoolIo(bridge->input_io);
+    if (!WriteFile(bridge->child.input.pipe, bridge->sending.data, (DWORD)bridge->sending.length, NULL,
+                   &bridge->writing) && GetLastError() != ERROR_IO_PENDING) {
+        CancelThreadpoolIo(bridge->input_io);
+        relay_bridge_end(bridge, false);
+        return;
+    }
+    bridge->write_pending = true;
+}
+// A watcher whose container stopped ends until the container runs again.
+static void relay_watch_end(Relay *relay) {
+    if (!relay->watching) return;
+    relay->watching = false;
+    container_link_free(&relay->engine);
+    container_link_init(&relay->engine, true);
+    InterlockedExchange(&relay->distribution->watching, 0);
+    pipe_servers_hold(false);
+}
+static void CALLBACK relay_bridge_io(PTP_CALLBACK_INSTANCE instance, void *context, void *overlapped,
+                                     ULONG result, ULONG_PTR transferred, PTP_IO io);
+static void relay_bridge_start(Relay *relay) {
+    Distribution *d = relay->distribution;
+    if (d->container) {
+        EnterCriticalSection(&d->owner->gate);
+        bool running = d->present && d->running && d->runtime_id && *d->runtime_id;
+        if (running && (!relay->runtime_id || strcmp(relay->runtime_id, d->runtime_id))) {
+            free(relay->runtime_id);
+            relay->runtime_id = win_strdup(d->runtime_id);
+        }
+        LeaveCriticalSection(&d->owner->gate);
+        if (!running) {
+            container_link_bridge_stopped(&relay->engine, relay_now());
+            if (!relay->endpoint) relay_watch_end(relay);
+            return;
+        }
+    }
+    RelayBridge *bridge = win_alloc(sizeof(*bridge));
+    bridge->relay = relay;
+    bridge->next = relay->bridges;
+    relay->bridges = bridge;
+    relay->objects++;
+    bool ok = bridge_spawn(d, relay->socket, relay->system, relay->runtime_id, &bridge->child);
+    if (ok) {
+        bridge->output_io = CreateThreadpoolIo(bridge->child.output.pipe, relay_bridge_io, bridge, &relay->environment);
+        bridge->input_io = CreateThreadpoolIo(bridge->child.input.pipe, relay_bridge_io, bridge, &relay->environment);
+        ok = bridge->output_io && bridge->input_io;
+    }
+    if (!ok) {
+        bridge->closing = true;
+        container_link_bridge_stopped(&relay->engine, relay_now());
+        relay_bridge_settle(bridge);
+        return;
+    }
+    relay->bridge = bridge;
+    SetThreadpoolWait(relay->exited, bridge->child.process, NULL);
+    container_link_bridge_started(&relay->engine, relay_now());
+    relay_bridge_read(bridge);
+}
+// Does what the engine asks for: runs or ends the bridge, writes to it and to
+// the clients, reads from them, and closes them. Then sets the timer for the
+// engine's next deadline.
+static void relay_service(Relay *relay) {
+    if (relay->stopping) return;
+    ContainerLink *engine = &relay->engine;
+    int64_t now = relay_now();
+    container_link_tick(engine, now);
+    bool wanted = (relay->endpoint || relay->watching) && container_link_bridge_wanted(engine, now);
+    if (relay->bridge && !wanted) relay_bridge_end(relay->bridge, true);
+    else if (!relay->bridge && wanted) relay_bridge_start(relay);
+    for (size_t i = container_link_stream_count(engine); i-- > 0;) {
+        ContainerLinkClient state;
+        if (!container_link_client_at(engine, i, &state)) continue;
+        RelayClient *client = (RelayClient *)(uintptr_t)state.client;
+        if (state.close || state.shutdown) {
+            relay_client_close(client);
             continue;
-        if (type != 5 || !connection_write(relay->client, frame.data, frame.length))
-            break;
-    }
-    free(frame.data);
-    SetEvent(relay->process->cancel);
-    return 0;
-}
-static void relay_client_impl(Connection *client, void *context) {
-    Endpoint *endpoint = context;
-    Wsl *w = endpoint->distribution->owner;
-    EnterCriticalSection(&w->gate);
-    bool enabled = endpoint->enabled && endpoint->distribution->present &&
-                   (!endpoint->distribution->container || endpoint->distribution->running);
-    bool system = endpoint->system;
-    LeaveCriticalSection(&w->gate);
-    if (!enabled || (!endpoint->distribution->container && serve_guest_backends(endpoint, client)))
-        return;
-    Child p = {0};
-    if (!bridge_start(endpoint->distribution, endpoint->socket, system, &p))
-        return;
-    client->cancel = p.cancel;
-    bool unlimited_io_wait = client->unlimited_io_wait;
-    client->unlimited_io_wait = true;
-    p.input.unlimited_io_wait = p.output.unlimited_io_wait = true;
-    Relay relay = {.process = &p, .client = client};
-    InitializeCriticalSection(&relay.input_gate);
-    HANDLE keepalive = CreateThread(NULL, 0, relay_keepalive, &relay, 0, NULL);
-    if (!keepalive) SetEvent(p.cancel);
-    HANDLE output = CreateThread(NULL, 0, relay_output, &relay, 0, NULL);
-    if (output) {
-        char buffer[32768];
-        size_t length;
-        while (connection_read_some(client, buffer, sizeof(buffer), &length)) {
-            if (!relay_send(&relay, 5, buffer, length))
-                break;
         }
-        if (WaitForSingleObject(p.cancel, 0) != WAIT_OBJECT_0) {
-            relay_send(&relay, 6, NULL, 0);
-            WaitForSingleObject(output, 1000);
-        }
-        SetEvent(p.cancel);
-        WaitForSingleObject(output, INFINITE);
-        CloseHandle(output);
+        if (state.output_length && !client->write_pending) relay_client_write(client, state.output, state.output_length);
+        if (!client->closing && state.read && !client->read_pending) relay_client_read(client);
     }
-    SetEvent(p.cancel);
-    if (keepalive) {
-        WaitForSingleObject(keepalive, INFINITE);
-        CloseHandle(keepalive);
+    size_t length;
+    const char *output = container_link_bridge_output(engine, &length);
+    if (relay->bridge && length && !relay->bridge->write_pending) relay_bridge_write(relay->bridge, output, length);
+    if (relay->distribution->container && !relay->endpoint && container_link_take_changed(engine)) {
+        Wsl *w = relay->distribution->owner;
+        InterlockedExchange(&w->watch_changed, 1);
+        SetEvent(w->refresh);
     }
-    DeleteCriticalSection(&relay.input_gate);
-    client->cancel = NULL;
-    client->unlimited_io_wait = unlimited_io_wait;
-    child_close(&p);
+    int64_t wake = relay->endpoint || relay->watching ? container_link_wake_at(engine) : LINK_NEVER;
+    if (relay->endpoint && !relay->listening && now + RELAY_LISTEN_RETRY_MS < wake) wake = now + RELAY_LISTEN_RETRY_MS;
+    if (wake == LINK_NEVER) {
+        SetThreadpoolTimer(relay->timer, NULL, 0, 0);
+        return;
+    }
+    ULARGE_INTEGER due;
+    due.QuadPart = (ULONGLONG)(-(wake > now ? (wake - now) * 10000 : 1));
+    FILETIME time = {due.LowPart, due.HighPart};
+    SetThreadpoolTimer(relay->timer, &time, 0, 0);
 }
-static void relay_client(Connection *client, void *context) {
-    Endpoint *endpoint = context;
-    Wsl *w = endpoint->distribution->owner;
-    if (InterlockedIncrement(&w->active_relays) <= 64)
-        relay_client_impl(client, context);
-    InterlockedDecrement(&w->active_relays);
+static void CALLBACK relay_bridge_io(PTP_CALLBACK_INSTANCE instance, void *context, void *overlapped,
+                                     ULONG result, ULONG_PTR transferred, PTP_IO io) {
+    (void)io;
+    RelayBridge *bridge = context;
+    Relay *relay = bridge->relay;
+    AcquireSRWLockExclusive(&relay->lock);
+    relay->instance = instance;
+    bridge->handling = true;
+    if (overlapped == &bridge->writing) {
+        bridge->write_pending = false;
+        if (bridge->draining) relay_bridge_close_input(bridge);
+        else if (result != NO_ERROR || transferred != bridge->sending.length) relay_bridge_end(bridge, false);
+        else if (!bridge->closing) container_link_bridge_wrote(&relay->engine, transferred);
+    } else {
+        bridge->read_pending = false;
+        if (result != NO_ERROR || !transferred) {
+            bridge->draining = false;
+            relay_bridge_end(bridge, false);
+        } else if (bridge->draining) {
+            relay_bridge_read(bridge);
+        } else if (!bridge->closing) {
+            container_link_bridge_data(&relay->engine, (const char *)bridge->buffer, transferred, relay_now());
+            relay_bridge_read(bridge);
+        }
+    }
+    bridge->handling = false;
+    relay_bridge_settle(bridge);
+    relay_service(relay);
+    relay->instance = NULL;
+    ReleaseSRWLockExclusive(&relay->lock);
+}
+static void CALLBACK relay_exited(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WAIT wait, TP_WAIT_RESULT result) {
+    (void)wait;
+    (void)result;
+    Relay *relay = context;
+    AcquireSRWLockExclusive(&relay->lock);
+    relay->instance = instance;
+    if (relay->bridge && WaitForSingleObject(relay->bridge->child.process, 0) == WAIT_OBJECT_0)
+        relay_bridge_end(relay->bridge, false);
+    relay_service(relay);
+    relay->instance = NULL;
+    ReleaseSRWLockExclusive(&relay->lock);
+}
+static void CALLBACK relay_tick(PTP_CALLBACK_INSTANCE instance, void *context, PTP_TIMER timer);
+// A client connected to the pipe.
+static void relay_accepted(RelayClient *client) {
+    Relay *relay = client->relay;
+    Endpoint *endpoint = relay->endpoint;
+    Distribution *d = relay->distribution;
+    client->connected = true;
+    pipe_servers_hold(true);
+    EnterCriticalSection(&d->owner->gate);
+    bool enabled = endpoint->enabled && d->present && (!d->container || d->running);
+    relay->system = endpoint->system;
+    LeaveCriticalSection(&d->owner->gate);
+    if (!enabled) {
+        relay_client_close(client);
+    } else if (relay->sniffs) {
+        client->sniffing = true;
+        relay_client_read(client);
+    } else {
+        client->registered = container_link_client_connected(&relay->engine, relay_handle(client), relay_now());
+        if (!client->registered) relay_client_close(client);
+    }
+}
+// A connection to a distribution's Outer Shell sent its first line. Outer Shell
+// answers a request for the distribution's apps itself, and relays the rest.
+static void relay_sniffed(RelayClient *client) {
+    static const char target[] = "GET /api/backends";
+    size_t n = sizeof(target) - 1, length = client->sniff.length;
+    const char *data = client->sniff.data;
+    if (!memchr(data, '\n', length) && length < RELAY_SNIFF_LIMIT) {
+        relay_client_read(client);
+        return;
+    }
+    client->sniffing = false;
+    Relay *relay = client->relay;
+    if (length > n && !memcmp(data, target, n) && (data[n] == ' ' || data[n] == '?')) {
+        client->serving = TrySubmitThreadpoolCallback(relay_serve, client, &relay->environment) != 0;
+        if (!client->serving) relay_client_close(client);
+        return;
+    }
+    client->registered = container_link_client_connected(&relay->engine, relay_handle(client), relay_now());
+    if (client->registered) container_link_client_data(&relay->engine, relay_handle(client), data, length);
+    else relay_client_close(client);
+}
+// Makes a pipe instance wait for the next connection, unless one already does.
+static void relay_listen(Relay *relay) {
+    for (int attempt = 0; attempt < 64 && relay->endpoint && !relay->listening && !relay->stopping; attempt++) {
+        HANDLE pipe = pipe_instance(relay->endpoint->pipe, !relay->started);
+        if (pipe == INVALID_HANDLE_VALUE) return;
+        RelayClient *client = win_alloc(sizeof(*client));
+        client->relay = relay;
+        client->pipe = pipe;
+        client->io = CreateThreadpoolIo(pipe, relay_client_io, client, &relay->environment);
+        if (!client->io) {
+            CloseHandle(pipe);
+            free(client);
+            return;
+        }
+        relay->started = true;
+        client->next = relay->clients;
+        relay->clients = client;
+        relay->objects++;
+        StartThreadpoolIo(client->io);
+        if (ConnectNamedPipe(pipe, &client->connecting) || GetLastError() == ERROR_IO_PENDING) {
+            client->connect_pending = true;
+            relay->listening = client;
+        } else {
+            DWORD error = GetLastError();
+            CancelThreadpoolIo(client->io);
+            if (error == ERROR_PIPE_CONNECTED) relay_accepted(client);
+            else relay_client_close(client);
+        }
+    }
+}
+static void CALLBACK relay_client_io(PTP_CALLBACK_INSTANCE instance, void *context, void *overlapped,
+                                     ULONG result, ULONG_PTR transferred, PTP_IO io) {
+    (void)io;
+    RelayClient *client = context;
+    Relay *relay = client->relay;
+    AcquireSRWLockExclusive(&relay->lock);
+    relay->instance = instance;
+    client->handling = true;
+    if (overlapped == &client->connecting) {
+        client->connect_pending = false;
+        if (relay->listening == client) relay->listening = NULL;
+        relay_listen(relay);
+        if (result == NO_ERROR && !client->closing) relay_accepted(client);
+        else relay_client_close(client);
+    } else if (overlapped == &client->writing) {
+        client->write_pending = false;
+        if (result != NO_ERROR || transferred != client->sending.length) relay_client_close(client);
+        else if (client->registered) container_link_client_wrote(&relay->engine, relay_handle(client), transferred);
+    } else {
+        client->read_pending = false;
+        if (result != NO_ERROR || !transferred) {
+            relay_client_close(client);
+        } else if (client->sniffing) {
+            bytes(&client->sniff, client->buffer, transferred);
+            relay_sniffed(client);
+        } else if (client->registered) {
+            container_link_client_data(&relay->engine, relay_handle(client), (const char *)client->buffer, transferred);
+        }
+    }
+    client->handling = false;
+    relay_client_settle(client);
+    relay_service(relay);
+    relay->instance = NULL;
+    ReleaseSRWLockExclusive(&relay->lock);
+}
+// Answers a request for a distribution's apps, which may take a while.
+static void CALLBACK relay_serve(PTP_CALLBACK_INSTANCE instance, void *context) {
+    RelayClient *client = context;
+    Relay *relay = client->relay;
+    Distribution *d = relay->distribution;
+    Connection connection = {.pipe = client->pipe, .stop = d->owner->stop, .length = client->sniff.length};
+    memcpy(connection.buffer, client->sniff.data, client->sniff.length);
+    serve_guest_backends(d, &connection);
+    AcquireSRWLockExclusive(&relay->lock);
+    relay->instance = instance;
+    client->serving = false;
+    relay_client_close(client);
+    relay->instance = NULL;
+    ReleaseSRWLockExclusive(&relay->lock);
+}
+static void CALLBACK relay_tick(PTP_CALLBACK_INSTANCE instance, void *context, PTP_TIMER timer) {
+    (void)timer;
+    Relay *relay = context;
+    AcquireSRWLockExclusive(&relay->lock);
+    relay->instance = instance;
+    relay_listen(relay);
+    relay_service(relay);
+    relay->instance = NULL;
+    ReleaseSRWLockExclusive(&relay->lock);
+}
+// Ends a relay or watcher: its clients, its bridges and its callbacks.
+static void relay_stop(Relay *relay) {
+    if (!relay) return;
+    if (relay->timer) {
+        SetThreadpoolTimer(relay->timer, NULL, 0, 0);
+        WaitForThreadpoolTimerCallbacks(relay->timer, TRUE);
+    }
+    AcquireSRWLockExclusive(&relay->lock);
+    relay->stopping = true;
+    for (RelayClient *client = relay->clients, *next; client; client = next) {
+        next = client->next;
+        relay_client_close(client);
+    }
+    for (RelayBridge *bridge = relay->bridges, *next; bridge; bridge = next) {
+        next = bridge->next;
+        relay_bridge_end(bridge, false);
+    }
+    relay_watch_end(relay);
+    bool drained = !relay->objects;
+    ReleaseSRWLockExclusive(&relay->lock);
+    if (!drained) WaitForSingleObject(relay->drained, INFINITE);
+    if (relay->exited) {
+        SetThreadpoolWait(relay->exited, NULL, NULL);
+        WaitForThreadpoolWaitCallbacks(relay->exited, TRUE);
+    }
+    if (relay->group) {
+        CloseThreadpoolCleanupGroupMembers(relay->group, FALSE, NULL);
+        CloseThreadpoolCleanupGroup(relay->group);
+    }
+    DestroyThreadpoolEnvironment(&relay->environment);
+    if (relay->drained) CloseHandle(relay->drained);
+    container_link_free(&relay->engine);
+    free(relay->runtime_id);
+    free(relay);
+}
+// A relay for ENDPOINT, or, without one, the watcher of a container.
+static Relay *relay_create(Distribution *d, Endpoint *endpoint) {
+    Relay *relay = win_alloc(sizeof(*relay));
+    relay->endpoint = endpoint;
+    relay->distribution = d;
+    relay->socket = endpoint ? endpoint->socket : container_link_api_socket;
+    relay->system = endpoint ? endpoint->system : true;
+    container_link_init(&relay->engine, !endpoint);
+    InitializeSRWLock(&relay->lock);
+    InitializeThreadpoolEnvironment(&relay->environment);
+    if (endpoint && !d->container) {
+        char shell_socket[160];
+        snprintf(shell_socket, sizeof(shell_socket),
+                 d->uid ? "/run/user/%lu/org.outershell.OuterShell" : "/run/org.outershell.OuterShell", d->uid);
+        relay->sniffs = !strcmp(endpoint->socket, shell_socket);
+    }
+    relay->drained = CreateEventW(NULL, TRUE, FALSE, NULL);
+    relay->group = CreateThreadpoolCleanupGroup();
+    if (relay->group) SetThreadpoolCallbackCleanupGroup(&relay->environment, relay->group, NULL);
+    if (relay->group && relay->drained) {
+        relay->timer = CreateThreadpoolTimer(relay_tick, relay, &relay->environment);
+        relay->exited = CreateThreadpoolWait(relay_exited, relay, &relay->environment);
+    }
+    if (!relay->timer || !relay->exited) {
+        relay_stop(relay);
+        return NULL;
+    }
+    return relay;
+}
+// Starts the relay of ENDPOINT, which serves its pipe.
+static Relay *relay_start(Endpoint *endpoint) {
+    Relay *relay = relay_create(endpoint->distribution, endpoint);
+    if (!relay) return NULL;
+    AcquireSRWLockExclusive(&relay->lock);
+    relay_listen(relay);
+    bool started = relay->started;
+    relay_service(relay);
+    ReleaseSRWLockExclusive(&relay->lock);
+    if (!started) {
+        relay_stop(relay);
+        return NULL;
+    }
+    return relay;
 }
 static Endpoint *publish(Distribution *d, const char *socket, bool system) {
     Wsl *w = d->owner;
@@ -526,41 +989,29 @@ static Endpoint *publish(Distribution *d, const char *socket, bool system) {
         }
     if (w->endpoint_count >= 256 || socket[0] != '/' || strlen(socket) >= 108)
         return NULL;
-    unsigned char digest[32];
-    StringBuilder identity = {0};
-    bytes(&identity, d->id, strlen(d->id) + 1);
-    bytes(&identity, &d->uid, sizeof(d->uid));
-    bytes(&identity, socket, strlen(socket));
-    BCRYPT_ALG_HANDLE algorithm = NULL;
-    bool ok = BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) == 0 &&
-              BCryptHash(algorithm, NULL, 0, (PUCHAR)identity.data, (ULONG)identity.length, digest,
-                         sizeof(digest)) == 0;
-    free(identity.data);
-    if (algorithm)
-        BCryptCloseAlgorithmProvider(algorithm, 0);
-    if (!ok)
+    char app[80];
+    if (!container_relay_pipe_name(d->container == RUNTIME_DOCKER ? "docker" : d->container ? "wslc" : "wsl", d->id,
+                                   &d->uid, sizeof(d->uid), socket, app, sizeof(app)))
         return NULL;
-    char app[80], hash[33];
-    for (size_t i = 0; i < 16; i++)
-        snprintf(hash + i * 2, 3, "%02x", digest[i]);
-    snprintf(app, sizeof(app), "%s.%s", d->container == RUNTIME_DOCKER ? "docker" : d->container ? "wslc" : "wsl", hash);
     Endpoint *e = win_alloc(sizeof(*e));
     e->distribution = d;
     e->socket = win_strdup(socket);
     e->system = system;
     e->pipe = win_pipe(app);
-    e->server = e->pipe && !w->inspect ? pipe_server_start(e->pipe, relay_client, e) : NULL;
     const char *paths[] = {e->pipe};
     StringBuilder task = {0};
     char *sid = win_sid();
     append(&task, "\\OuterShell-");
     if (sid) append(&task, sid);
-    bool registered = w->inspect || (e->pipe && e->server && sid &&
+    bool registered = w->inspect || (e->pipe && sid &&
         win_allow_pipes(paths, 1) && win_set_pipe_activation(e->pipe, task.data));
     free(sid);
     free(task.data);
+    if (registered && !w->inspect) {
+        e->relay = relay_start(e);
+        registered = e->relay != NULL;
+    }
     if (!e->pipe || !registered) {
-        pipe_server_stop(e->server);
         free(e->socket);
         free(e->pipe);
         free(e);
@@ -598,17 +1049,18 @@ static StringBuilder copy_payload(StringBuilder source) {
 static bool publish_external_endpoint(Endpoint *endpoint, const char *service, const char *frontend) {
     if (endpoint->assigned_container && !strcmp(endpoint->assigned_container, endpoint->distribution->runtime_id)) return true;
     Distribution *d = endpoint->distribution;
-    const char *args[] = {"exec", "--user", "root", d->runtime_id, "/usr/bin/env",
-        "OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api", "/usr/local/bin/outerctl",
-        "app", "upsert", "--backend", service, "--frontend-id", frontend,
-        "--external-socket-path", endpoint->pipe, NULL};
+    const char *command[] = {"/usr/local/bin/outerctl", "app", "upsert", "--backend", service, "--frontend-id", frontend,
+                             "--external-socket-path", endpoint->pipe, NULL};
+    ContainerArguments args = {0};
     StringBuilder output = {0};
-    bool ok = capture_runtime(d->owner, args, &output, d->container);
+    bool ok = container_exec_arguments(d->runtime_id, command, &args) &&
+              capture_runtime(d->owner, (const char *const *)args.values, &output, d->container);
     if (ok) {
         free(endpoint->assigned_container);
         endpoint->assigned_container = win_strdup(d->runtime_id);
     }
     else fprintf(stderr, "Could not publish external endpoint for %s: %.*s\n", service, (int)output.length, output.data ? output.data : "");
+    container_arguments_free(&args);
     free(output.data);
     return ok;
 }
@@ -663,69 +1115,67 @@ static bool rewrite_backends(Distribution *d, StringBuilder *response) {
     *response = result;
     return true;
 }
-static bool container_ui(Distribution *d, uint16_t route, const char *form, StringBuilder *body) {
-    Child p = {0};
-    if (!bridge_start(d, "/run/user/0/outershelld-api", true, &p))
-        return false;
-    size_t form_length = strlen(form);
-    StringBuilder message = payload(28 + form_length);
-    unsigned char *b = (unsigned char *)message.data;
-    write_uint32_le(b, (uint32_t)(24 + form_length));
-    write_uint16_le(b + 4, 26);
-    write_uint16_le(b + 6, route);
-    write_uint32_le(b + 12, 24);
-    write_uint32_le(b + 20, 24);
-    write_uint32_le(b + 24, (uint32_t)form_length);
-    memcpy(b + 28, form, form_length);
-    bool ok = send_frame(&p, 5, b, message.length);
-    StringBuilder response = {0}, frame = {0};
-    uint16_t type;
-    size_t expected = 0;
-    while (ok && receive_frame(&p, &type, &frame)) {
-        if (type == 10)
-            continue;
-        if (type != 5 || response.length + frame.length > WSL_LIMIT) {
-            ok = false;
-            break;
-        }
-        bytes(&response, frame.data, frame.length);
-        if (response.length >= 4) {
-            expected = (size_t)read_uint32_le((unsigned char *)response.data) + 4;
-            if (expected < 28 || expected > WSL_LIMIT) { ok = false; break; }
-            if (response.length >= expected)
-                break;
-        }
-    }
-    ok = ok && expected && response.length == expected;
-    if (ok) {
-        StringBuilder packet = {response.data + 4, response.length - 4, 0};
-        ok = read_uint16_le((unsigned char *)packet.data) == 107 &&
-             read_uint32_le((unsigned char *)packet.data + 2) == 200;
-        StringBuilder value = reference(packet, 16);
-        ok = ok && value.data;
-        if (ok)
-            bytes(body, value.data, value.length);
-    }
+// Sends a request to the service manager of Outer Shell's support in a container.
+// Collects a service manager reply until it is complete.
+static bool container_ui_collect(void *context, const char *data, size_t length) {
+    StringBuilder *reply = context;
+    bytes(reply, data, length);
+    size_t expected = container_service_reply_length(reply->data, reply->length);
+    return !expected || (expected != SIZE_MAX && reply->length < expected);
+}
+// Sends a request to the service manager of Outer Shell's support in a container,
+// and returns its reply's status and body.
+static bool container_ui_request(Distribution *d, uint16_t route, const char *query, const char *form, uint32_t *status,
+                                 StringBuilder *body) {
+    StringBuilder message = container_service_message(route, query, form), reply = {0};
+    const char *value = NULL;
+    size_t value_length = 0;
+    bool ok = message.data &&
+              bridge_exchange(d, container_link_api_socket, true, message.data, message.length, container_ui_collect, &reply) &&
+              container_service_reply(reply.data, reply.length, status, &value, &value_length);
+    if (ok) bytes(body, value, value_length);
     free(message.data);
-    free(response.data);
-    free(frame.data);
-    child_close(&p);
+    free(reply.data);
     return ok;
 }
+static bool container_ui(Distribution *d, uint16_t route, const char *form, StringBuilder *body) {
+    uint32_t status = 0;
+    StringBuilder reply = {0};
+    bool ok = container_ui_request(d, route, "", form, &status, &reply) && status == 200;
+    if (ok) bytes(body, reply.data, reply.length);
+    free(reply.data);
+    return ok;
+}
+
+// Starts a watcher for each running container that has none. A watcher whose
+// container stopped has ended, so it can start again.
+static void container_watch_running(Wsl *w) {
+    Distribution *starting[256];
+    size_t count = 0;
+    EnterCriticalSection(&w->gate);
+    for (Distribution *d = w->distributions; d && count < 256; d = d->next)
+        if (d->container && d->present && d->running && !InterlockedCompareExchange(&d->watching, 0, 0))
+            starting[count++] = d;
+    LeaveCriticalSection(&w->gate);
+    for (size_t i = 0; i < count; i++) {
+        Distribution *d = starting[i];
+        if (!d->watch) d->watch = relay_create(d, NULL);
+        Relay *relay = d->watch;
+        if (!relay) continue;
+        AcquireSRWLockExclusive(&relay->lock);
+        if (!relay->watching) {
+            relay->watching = true;
+            InterlockedExchange(&d->watching, 1);
+            pipe_servers_hold(true);
+            relay_service(relay);
+        }
+        ReleaseSRWLockExclusive(&relay->lock);
+    }
+}
+
+// Starts, stops, or restarts an app of a WSL distribution through systemd.
 static bool control_app(Distribution *d, const char *service, const char *verb, bool system) {
     StringBuilder response = {0};
-    if (d->container) {
-        StringBuilder form = {0};
-        append(&form, "serviceID=");
-        append(&form, service);
-        append(&form, "&scope=user&operation=");
-        append(&form, verb);
-        bool ok = container_ui(d, 3, form.data, &response) && response.length >= 12 &&
-                  (read_uint32_le((unsigned char *)response.data) & 1);
-        free(form.data);
-        free(response.data);
-        return ok;
-    }
     if (!guest_http(d, "GET", "/api/backends", &response) || response.length < 12) {
         free(response.data);
         return false;
@@ -783,30 +1233,8 @@ static bool control_app(Distribution *d, const char *service, const char *verb, 
     return ok;
 }
 
-static bool serve_guest_backends(Endpoint *endpoint, Connection *client) {
-    char shell_socket[160];
-    Distribution *d = endpoint->distribution;
-    snprintf(shell_socket, sizeof(shell_socket),
-             d->uid ? "/run/user/%lu/org.outershell.OuterShell" : "/run/org.outershell.OuterShell",
-             d->uid);
-    if (strcmp(endpoint->socket, shell_socket))
-        return false;
-    ULONGLONG deadline = GetTickCount64() + 10000;
-    char prefix[8193];
-    for (;;) {
-        DWORD count = 0;
-        if (!PeekNamedPipe(client->pipe, prefix, sizeof(prefix) - 1, &count, NULL, NULL))
-            return true;
-        prefix[count] = 0;
-        if (strchr(prefix, '\n') || count == sizeof(prefix) - 1)
-            break;
-        if (WaitForSingleObject(client->stop, 10) == WAIT_OBJECT_0 || GetTickCount64() > deadline)
-            return true;
-    }
-    const char *target = "GET /api/backends";
-    size_t length = strlen(target);
-    if (strncmp(prefix, target, length) || (prefix[length] != ' ' && prefix[length] != '?'))
-        return false;
+// Answers a request for a distribution's apps with their addresses on Windows.
+static void serve_guest_backends(Distribution *d, Connection *client) {
     HttpRequest request = {0};
     if (http_read(client, &request) && http_authorize(client, &request)) {
         StringBuilder body = {0};
@@ -817,7 +1245,6 @@ static bool serve_guest_backends(Endpoint *endpoint, Connection *client) {
         free(body.data);
     }
     http_free(&request);
-    return true;
 }
 #include "ContainerValue.inc"
 
@@ -927,6 +1354,7 @@ static bool contains_line(const char *list, const char *name) {
 #include "WslContainers.inc"
 #include "ContainerTransfer.inc"
 #include "ContainerStorage.inc"
+#include "ContainerPlatform.inc"
 
 static void discover_impl(Wsl *w) {
     StringBuilder running = {0};
@@ -1023,6 +1451,7 @@ static void discover_impl(Wsl *w) {
     free(running_names);
     discover_containers(w, RUNTIME_WSLC);
     discover_containers(w, RUNTIME_DOCKER);
+    container_watch_running(w);
     publish_snapshot(w);
 }
 static OrwvValue *distribution_snapshot(Distribution *d) {
@@ -1038,7 +1467,9 @@ static OrwvValue *distribution_snapshot(Distribution *d) {
     container_set_number(snapshot, "memoryInMB", 0);
     container_set_text(snapshot, "shellCommand", "");
     container_set(snapshot, "runtime", container_runtime_description("wsl", "WSL", "wsl"));
-    container_set(snapshot, "capabilities", container_capabilities(false, false));
+    OrwvValue *capabilities = orwv_dictionary();
+    container_set_flag(capabilities, "supportsApps", true);
+    container_set(snapshot, "capabilities", capabilities);
     container_set(snapshot, "outerShellSupport", container_support(
         d->apps ? "available" : "unknown",
         d->apps ? "" : d->running ? "Outer Shell support is not responding in this distribution."
@@ -1093,11 +1524,16 @@ static DWORD WINAPI discovery_thread(void *context) {
     while (WaitForSingleObject(w->stop, 0) != WAIT_OBJECT_0) {
         EnterCriticalSection(&w->gate);
         bool active = GetTickCount64() - w->last_read < 60000;
+        bool watching = false;
+        for (Distribution *d = w->distributions; d; d = d->next) watching = watching || InterlockedCompareExchange(&d->watching, 0, 0);
         LeaveCriticalSection(&w->gate);
-        if (active)
+        if (active || InterlockedExchange(&w->watch_changed, 0))
             discover(w);
-        if (WaitForMultipleObjects(2, events, FALSE, active ? 5000 : INFINITE) == WAIT_OBJECT_0)
+        DWORD wait = active ? 5000 : watching ? 30000 : INFINITE;
+        DWORD woke = WaitForMultipleObjects(2, events, FALSE, wait);
+        if (woke == WAIT_OBJECT_0)
             break;
+        if (woke == WAIT_TIMEOUT && watching) InterlockedExchange(&w->watch_changed, 1);
     }
     return 0;
 }
@@ -1110,6 +1546,9 @@ Wsl *wsl_start(HANDLE stop, WslRegistryRequest registry, void *registry_context)
     w->last_read = GetTickCount64() - 60000;
     InitializeCriticalSection(&w->gate);
     InitializeCriticalSection(&w->commands);
+    InitializeSRWLock(&w->state_lock);
+    w->platform = win_alloc(sizeof(*w->platform));
+    *w->platform = windows_container_platform(w);
     InitializeConditionVariable(&w->ready);
     w->refresh = CreateEventW(NULL, FALSE, FALSE, NULL);
     w->job = CreateJobObjectW(NULL, NULL);
@@ -1136,10 +1575,14 @@ void wsl_stop(Wsl *w) {
         WaitForSingleObject(w->thread, INFINITE);
         CloseHandle(w->thread);
     }
+    while (InterlockedCompareExchange(&w->jobs, 0, 0))
+        Sleep(50);
+    for (Distribution *d = w->distributions; d; d = d->next)
+        relay_stop(d->watch);
     while (w->endpoints) {
         Endpoint *e = w->endpoints;
         w->endpoints = e->next;
-        pipe_server_stop(e->server);
+        relay_stop(e->relay);
         free(e->socket);
         free(e->pipe);
         free(e->assigned_container);
@@ -1148,8 +1591,6 @@ void wsl_stop(Wsl *w) {
     while (w->distributions) {
         Distribution *d = w->distributions;
         w->distributions = d->next;
-        if (d->build_thread) { WaitForSingleObject(d->build_thread, INFINITE); CloseHandle(d->build_thread); }
-        free(d->build_error);
         child_close(&d->keepalive);
         free(d->runtime_id);
         free(d->id);
@@ -1166,6 +1607,7 @@ void wsl_stop(Wsl *w) {
     DeleteCriticalSection(&w->gate);
     DeleteCriticalSection(&w->commands);
     free(w->snapshot.data);
+    free(w->platform);
     free(w);
 }
 uint64_t wsl_version(Wsl *w) {
@@ -1189,44 +1631,6 @@ static void send_snapshot(Wsl *w, Connection *c, HttpRequest *r) {
         http_text(c, r, 503, "Container discovery failed. Retrying…");
     free(snapshot.data);
 }
-static const char *const container_operations[] = {
-    "list", "checkRuntimes", "containerStorage", "cleanContainerStorage", "cleanContainerBuildCache",
-    "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
-    "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
-    "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage", "configure",
-};
-static bool container_message_reference(const HttpRequest *r, size_t at, const unsigned char **data, uint32_t *length) {
-    const unsigned char *body = (const unsigned char *)r->body.data;
-    uint32_t offset = read_uint32_le(body + at);
-    *length = read_uint32_le(body + at + 4);
-    if (offset > r->body.length || *length > r->body.length - offset) return false;
-    *data = body + offset;
-    return true;
-}
-static bool container_message_request(const HttpRequest *r, const char **operation_name, char **workspace_id,
-                                      OrwvValue **arguments) {
-    const unsigned char *body = (const unsigned char *)r->body.data;
-    if (r->body.length < 24 || read_uint16_le(body) != 35) return false;
-    uint16_t operation = read_uint16_le(body + 2);
-    const unsigned char *id = NULL, *encoded = NULL;
-    uint32_t id_length = 0, encoded_length = 0;
-    if (operation >= sizeof(container_operations) / sizeof(*container_operations) ||
-        !container_message_reference(r, 8, &id, &id_length) || id_length > 64 ||
-        !container_message_reference(r, 16, &encoded, &encoded_length))
-        return false;
-    StringBuilder archive = {(char *)encoded, encoded_length, 0};
-    *arguments = encoded_length ? container_dictionary_decode(&archive) : orwv_dictionary();
-    if (!*arguments) return false;
-    *operation_name = container_operations[operation];
-    if (id_length) {
-        *workspace_id = win_alloc((size_t)id_length + 1);
-        memcpy(*workspace_id, id, id_length);
-    } else {
-        *workspace_id = container_string(*arguments, "workspaceID");
-    }
-    return true;
-}
 static void container_registry_passthrough(Wsl *w, Connection *c, HttpRequest *r) {
     StringBuilder request = {0}, response = {0};
     bytes(&request, r->body.data, r->body.length);
@@ -1240,6 +1644,11 @@ static void container_registry_passthrough(Wsl *w, Connection *c, HttpRequest *r
         SetEvent(w->refresh);
     http_send(c, r, 200, "application/octet-stream", response.data, response.length);
     free(response.data);
+}
+static bool serve_workspace_output(void *context, const char *data, size_t length) {
+    Connection *c = context;
+    c->responded = true;
+    return connection_write(c, data, length);
 }
 static void serve_workspace_api(Wsl *w, Connection *c, HttpRequest *r) {
     const char *id = r->path + strlen("/api/wsl/");
@@ -1286,12 +1695,7 @@ static void serve_workspace_api(Wsl *w, Connection *c, HttpRequest *r) {
     }
     char socket[160];
     snprintf(socket, sizeof(socket), d->uid ? "/run/user/%lu/org.outershell.OuterShell" : "/run/org.outershell.OuterShell", d->uid);
-    Child child = {0};
-    if (!bridge_start(d, socket, d->uid == 0, &child)) {
-        http_text(c, r, 502, "Could not connect to the Linux app manager.");
-        return;
-    }
-    StringBuilder request = {0}, frame = {0};
+    StringBuilder request = {0};
     append(&request, r->method);
     append(&request, " /api");
     append(&request, route);
@@ -1306,26 +1710,108 @@ static void serve_workspace_api(Wsl *w, Connection *c, HttpRequest *r) {
     char length[80];
     snprintf(length, sizeof(length), "\r\nContent-Length: %zu\r\n\r\n", r->body.length);
     append(&request, length);
-    bool ok = send_frame(&child, 5, request.data, request.length);
-    for (size_t offset = 0; ok && offset < r->body.length; offset += 32768) {
-        size_t remaining = r->body.length - offset;
-        ok = send_frame(&child, 5, r->body.data + offset, remaining < 32768 ? remaining : 32768);
-    }
-    uint16_t type = 0;
-    while (ok && receive_frame(&child, &type, &frame)) {
-        if (type == 6 || type == 7)
-            break;
-        if (type == 10)
-            continue;
-        if (type != 5)
-            break;
-        ok = connection_write(c, frame.data, frame.length);
-    }
+    bytes(&request, r->body.data, r->body.length);
+    if (!bridge_exchange(d, socket, d->uid == 0, request.data, request.length, serve_workspace_output, c) && !c->responded)
+        http_text(c, r, 502, "Could not connect to the Linux app manager.");
     free(request.data);
-    free(frame.data);
-    child_close(&child);
     if (!read)
         SetEvent(w->refresh);
+}
+
+// The operations of a WSL distribution: starting and stopping it, and its apps.
+static bool distribution_operation(Wsl *w, Distribution *d, const char *operation, const OrwvValue *arguments, ContainerError *error) {
+    if (!strcmp(operation, "start") || !strcmp(operation, "stop")) {
+        StringBuilder output = {0};
+        const char *start[] = {"--distribution", d->name, "--exec", "/bin/true", NULL};
+        const char *stop[] = {"--terminate", d->name, NULL};
+        bool ok;
+        if (!strcmp(operation, "start")) {
+            if (d->keepalive.process && WaitForSingleObject(d->keepalive.process, 0) == WAIT_OBJECT_0)
+                child_close(&d->keepalive);
+            const char *keepalive[] = {"--distribution", d->name, "--exec", "/bin/cat", NULL};
+            ok = (d->keepalive.process || child_start(w, keepalive, &d->keepalive)) && capture(w, start, &output);
+            if (!ok)
+                child_close(&d->keepalive);
+        } else {
+            child_close(&d->keepalive);
+            ok = capture(w, stop, &output);
+        }
+        free(output.data);
+        return ok || container_fail(error, "WSL could not change the distribution state.");
+    }
+    if (!strcmp(operation, "startApp") || !strcmp(operation, "stopApp") || !strcmp(operation, "restartApp")) {
+        char *scope = container_string(arguments, "serviceScope"), *service = container_string(arguments, "serviceID");
+        bool ok = container_service_id_valid(service) &&
+                  control_app(d, service, !strcmp(operation, "startApp") ? "start" : !strcmp(operation, "stopApp") ? "stop" : "restart",
+                              scope && !strcmp(scope, "system"));
+        free(scope);
+        free(service);
+        return ok || container_fail(error, "The Linux app could not complete this operation.");
+    }
+    return container_fail(error, "This container operation is not supported.");
+}
+
+// The operations that only Windows runs: the snapshot, runtime checks, and image storage.
+static bool windows_operation(Wsl *w, const ContainerRequest *request, OrwvValue *result, ContainerError *error) {
+    const char *operation = request->operation;
+    if (!strcmp(operation, "list")) return true;
+    if (!strcmp(operation, "checkRuntimes")) {
+        SetEvent(w->refresh);
+        return true;
+    }
+    if (!strcmp(operation, "containerStorage") || !strcmp(operation, "cleanContainerStorage") ||
+        !strcmp(operation, "cleanContainerBuildCache"))
+        return storage_request(w, request->arguments, operation, result) ||
+               container_fail(error, "Storage inventory changed or cleanup failed. Refresh storage and check the runtime log before retrying.");
+    return container_fail(error, "This container operation is not supported.");
+}
+
+static void container_request(Wsl *w, Connection *c, HttpRequest *r) {
+    ContainerRequest request;
+    ContainerError error = {0};
+    OrwvValue *result = orwv_dictionary(), *snapshot = NULL;
+    bool ok = container_request_decode((const unsigned char *)r->body.data, r->body.length, &request, &error);
+    const char *operation = ok ? request.operation : "";
+    Distribution *distribution = NULL;
+    if (ok && request.has_workspace) {
+        EnterCriticalSection(&w->gate);
+        for (Distribution *d = w->distributions; d && !distribution; d = d->next)
+            if (!d->container && d->present && !_stricmp(d->id, request.workspace)) distribution = d;
+        LeaveCriticalSection(&w->gate);
+    }
+    bool locked = ok && strcmp(operation, "list") && strcmp(operation, "checkRuntimes");
+    if (locked) EnterCriticalSection(&w->commands);
+    if (ok && distribution) {
+        ok = distribution_operation(w, distribution, operation, request.arguments, &error);
+    } else if (ok) {
+        bool handled = false;
+        ok = container_operate(w->platform, &request, result, &error, &handled);
+        if (!handled) ok = windows_operation(w, &request, result, &error);
+    }
+    if (locked) LeaveCriticalSection(&w->commands);
+    bool include_state = strcmp(operation, "publishSocket") && strcmp(operation, "appLogs") && strcmp(operation, "supportImage") &&
+                         strcmp(operation, "configure");
+    if (ok && !strcmp(operation, "list") && container_flag(request.arguments, "configurationOnly")) {
+        snapshot = orwv_dictionary();
+        include_state = false;
+        ok = container_configuration_workspace(w->platform, request.has_workspace ? request.workspace : NULL, snapshot, &error);
+    }
+    if (ok && strcmp(operation, "list")) {
+        SetEvent(w->refresh);
+        wsl_version(w);
+    }
+    StringBuilder current = {0}, message = {0};
+    if (ok && include_state && container_current_snapshot(w, &current)) {
+        orwv_free(snapshot);
+        snapshot = container_dictionary_decode(&current);
+    }
+    if (container_response(ok ? NULL : error.text.data ? error.text.data : "The container operation failed.", ok ? result : NULL,
+                           snapshot, &message))
+        http_send(c, r, 200, "application/octet-stream", message.data, message.length);
+    else
+        http_text(c, r, 500, "Outer Shell could not encode the container response.");
+    orwv_free(request.arguments); orwv_free(result); orwv_free(snapshot);
+    free(error.text.data); free(current.data); free(message.data);
 }
 
 void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
@@ -1350,7 +1836,10 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         return;
     }
     if (r->body.length >= 4 && !memcmp(r->body.data, "OSCT", 4) && !strcmp(r->method, "POST")) {
-        container_transfer(w, c, r);
+        StringBuilder reply = {0};
+        container_transfer_chunk(w->platform, (const unsigned char *)r->body.data, r->body.length, &reply);
+        http_send(c, r, 200, "application/vnd.outershell.container-transfer", reply.data, reply.length);
+        free(reply.data);
         return;
     }
     if (strcmp(r->method, "POST") || r->body.length < 2) {
@@ -1362,192 +1851,7 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         container_registry_passthrough(w, c, r);
         return;
     }
-    const char *operation = NULL;
-    char *id = NULL;
-    OrwvValue *arguments = NULL;
-    if (!container_message_request(r, &operation, &id, &arguments)) {
-        container_send_reply(w, c, r, "The container request is invalid.", NULL, false);
-        return;
-    }
-    const char *error = "This container operation is not supported.";
-    bool ok = false, locked = false;
-    if (!strcmp(operation, "list") || !strcmp(operation, "checkRuntimes")) {
-        ok = true;
-        goto done;
-    }
-    EnterCriticalSection(&w->commands);
-    locked = true;
-    if (!strcmp(operation, "containerStorage") || !strcmp(operation, "cleanContainerStorage") || !strcmp(operation, "cleanContainerBuildCache")) {
-        OrwvValue *result = orwv_dictionary();
-        ok = storage_request(w, arguments, operation, result);
-        container_send_reply(w, c, r, ok ? NULL : "Storage inventory changed or cleanup failed. Refresh storage and check the runtime log before retrying.", ok ? result : NULL, ok);
-        orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
-    }
-    if (!strcmp(operation, "supportImage")) {
-        OrwvValue *result = orwv_dictionary();
-        char *failure = container_support_operation(w, arguments, result);
-        container_send_reply(w, c, r, failure, failure ? NULL : result, false);
-        free(failure);
-        orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
-    }
-    if (!strcmp(operation, "configure")) {
-        const char *failure = container_configure(id, arguments);
-        if (!failure) publish_snapshot(w);
-        container_send_reply(w, c, r, failure, NULL, false);
-        LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
-    }
-    if (!strcmp(operation, "beginImport") || !strcmp(operation, "cancelImport") || !strcmp(operation, "finishImport")) {
-        container_transfer_operation(w, c, r, arguments, operation);
-        LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
-    }
-    if (!strcmp(operation, "create")) {
-        ok = create_container(w, arguments, &error);
-        goto done;
-    }
-    EnterCriticalSection(&w->gate);
-    Distribution *d;
-    for (d = w->distributions; d; d = d->next)
-        if (id && d->present && !_stricmp(d->id, id))
-            break;
-    LeaveCriticalSection(&w->gate);
-    if (!d) {
-        error = "The Linux environment is no longer registered.";
-        goto done;
-    }
-    if (d->container && !strcmp(operation, "prepareShare")) {
-        OrwvValue *result = orwv_dictionary();
-        ok = container_share(d, arguments, result);
-        container_send_reply(w, c, r, ok ? NULL : "Could not share the container. Linked folders and files cannot be included.", ok ? result : NULL, ok);
-        orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
-    }
-    if (d->container && !strcmp(operation, "appLogs")) {
-        container_logs(d, c, r, arguments);
-        LeaveCriticalSection(&w->commands);
-        orwv_free(arguments);
-        free(id);
-        return;
-    }
-    if (d->container && (!strcmp(operation, "updateDockerfile") || !strcmp(operation, "updateContainerConfiguration"))) {
-        ok = container_definition_update(d, arguments, !strcmp(operation, "updateContainerConfiguration"));
-        error = "Could not save the definition. Check the Dockerfile, folder paths, environment, and ports.";
-        if (ok) publish_snapshot(w);
-    } else if (d->container && !strcmp(operation, "rebuild")) {
-        ok = container_rebuild(d);
-        error = "A rebuild is already running or this container is not managed by Outer Shell.";
-    } else if (d->container && !strcmp(operation, "rename")) {
-        char *name = container_string(arguments, "name");
-        if (valid_container_name(name)) {
-            ok = container_registry_upsert(d->id, name, d->container, "", 0, 0, 0, CONTAINER_SET_NAME);
-            if (ok) {
-                EnterCriticalSection(&w->gate);
-                free(d->name);
-                d->name = win_strdup(name);
-                LeaveCriticalSection(&w->gate);
-            }
-        }
-        free(name);
-        error = "The container name could not be saved.";
-    } else if (d->container && !strcmp(operation, "delete")) {
-        if (d->managed) {
-            StringBuilder output = {0};
-            const char *args[] = {d->container == RUNTIME_DOCKER ? "rm" : "remove", "--force", d->runtime_id, NULL};
-            ok = !*d->runtime_id || capture_runtime(w, args, &output, d->container);
-            free(output.data);
-            if (ok) {
-                EnterCriticalSection(&w->gate);
-                free(d->runtime_id); d->runtime_id = win_strdup(""); d->running = false;
-                LeaveCriticalSection(&w->gate);
-            }
-            OrwvValue *config = container_current_configuration(d->id);
-            if (ok) ok = container_volumes_remove(w, d->container, d->id, config);
-            orwv_free(config);
-            if (ok) ok = storage_remove_container_image(d);
-            if (ok) {
-                EnterCriticalSection(&w->gate);
-                for (Endpoint *endpoint = w->endpoints; endpoint; endpoint = endpoint->next) {
-                    if (endpoint->distribution != d) continue;
-                    endpoint->enabled = false;
-                    win_set_pipe_activation(endpoint->pipe, NULL);
-                    win_disallow_pipe(endpoint->pipe);
-                }
-                LeaveCriticalSection(&w->gate);
-                container_resource_remove(d->id, "configuration");
-                container_resource_remove(d->id, "configuration.realized");
-                container_registry_remove(d->id);
-                if (!container_remove_directory(d->id))
-                    fprintf(stderr, "Could not remove the folder of container %s: %lu\n", d->id, GetLastError());
-                d->present = false;
-            }
-        } else {
-            ok = container_registry_remove(d->id);
-            if (ok) d->present = false;
-        }
-        error = d->managed ? "Container deletion or image cleanup failed. The registration was retained; check the runtime log and retry." : "The container could not be removed from Outer Shell.";
-    } else if (d->container && d->managed && !strcmp(operation, "start") && !*d->runtime_id) {
-        ok = container_rebuild(d);
-        error = "A build of this container is already running.";
-    } else if (d->container && (!strcmp(operation, "start") || !strcmp(operation, "stop") ||
-                         !strcmp(operation, "restart"))) {
-        StringBuilder output = {0};
-        const char *args[] = {operation, d->runtime_id, NULL};
-        ok = capture_runtime(w, args, &output, d->container);
-        free(output.data);
-        if (ok) {
-            EnterCriticalSection(&w->gate);
-            d->running = strcmp(operation, "stop") != 0;
-            LeaveCriticalSection(&w->gate);
-        }
-        error = "The container runtime could not change the container state. See the Outer Shell log for details.";
-    } else if (!strcmp(operation, "start") || !strcmp(operation, "stop")) {
-        StringBuilder output = {0};
-        const char *start[] = {"--distribution", d->name, "--exec", "/bin/true", NULL};
-        const char *stop[] = {"--terminate", d->name, NULL};
-        if (!strcmp(operation, "start")) {
-            if (d->keepalive.process &&
-                WaitForSingleObject(d->keepalive.process, 0) == WAIT_OBJECT_0)
-                child_close(&d->keepalive);
-            const char *keepalive[] = {"--distribution", d->name, "--exec", "/bin/cat", NULL};
-            ok = (d->keepalive.process || child_start(w, keepalive, &d->keepalive)) &&
-                 capture(w, start, &output);
-            if (!ok)
-                child_close(&d->keepalive);
-        } else {
-            child_close(&d->keepalive);
-            ok = capture(w, stop, &output);
-        }
-        free(output.data);
-        error = "WSL could not change the distribution state.";
-    } else if (!strcmp(operation, "startApp") || !strcmp(operation, "stopApp") ||
-               !strcmp(operation, "restartApp")) {
-        char *scope = container_string(arguments, "serviceScope");
-        char *service = container_string(arguments, "serviceID");
-        bool valid = service && service[0] && strlen(service) < 256;
-        if (service)
-            for (const char *p = service; *p; p++)
-                if (!isalnum((unsigned char)*p) && *p != '.' && *p != '-' && *p != '_')
-                    valid = false;
-        if (valid) {
-            const char *verb = !strcmp(operation, "startApp")  ? "start"
-                               : !strcmp(operation, "stopApp") ? "stop"
-                                                               : "restart";
-            ok = control_app(d, service, verb, scope && !strcmp(scope, "system"));
-        }
-        free(scope);
-        free(service);
-        error = "The Linux app could not complete this operation.";
-    }
-done:
-    if (locked)
-        LeaveCriticalSection(&w->commands);
-    orwv_free(arguments);
-    free(id);
-    if (ok) {
-        SetEvent(w->refresh);
-        wsl_version(w);
-        container_send_reply(w, c, r, NULL, NULL, true);
-    } else {
-        container_send_reply(w, c, r, error, NULL, false);
-    }
+    container_request(w, c, r);
 }
 
 bool wsl_container_message(Wsl *w, const unsigned char *message, uint32_t length, StringBuilder *reply) {

@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Unchanged overview watches wait; layout/container changes wake them."""
+"""Unchanged overview watches wait; layout and container changes wake them. Runs on Linux, with a fake Docker."""
 import concurrent.futures
-import json
-import os
 from pathlib import Path
 import socket
 import struct
-import subprocess
 import sys
-import tempfile
 import time
+import uuid
 sys.dont_write_bytecode = True
-from test_layout_storage import exact, request, layout_document
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from linux_container_fixture import LinuxContainers  # noqa: E402
+from offset_archive import offset_archive_decode  # noqa: E402
+from test_layout_storage import exact, request, layout_document  # noqa: E402
 
 def events(path, versions=(0, 0, 0)):
     query = f'sinceBackends={versions[0]}&sinceLog={versions[1]}&sinceOverview={versions[2]}'.encode()
@@ -30,45 +30,31 @@ def events(path, versions=(0, 0, 0)):
     assert bool(layout) == bool(flags & 8), 'Layout must accompany exactly the overview notifications'
     return flags, struct.unpack_from('<QQQ', body, 8), layout
 
-with tempfile.TemporaryDirectory(prefix='shell-events-') as directory:
-    root = Path(directory)
-    (root / 'services').mkdir()
-    (root / 'version').write_text('1')
-    provider = root / 'provider'
-    provider.write_text('#!' + sys.executable + '''
-import json, os
-from pathlib import Path
-print(json.dumps({'workspaces':[{'id':(Path(os.environ['TEST_ROOT'])/'version').read_text()}]}))
-''')
-    provider.chmod(0o700)
-    api = root / 'api'
-    env = dict(os.environ, OUTERSHELL_HOME=str(root), TEST_ROOT=str(root), OUTER_SHELL_CONTAINER_PROVIDER=str(provider))
-    with (root / 'log').open('wb') as log:
-        daemon = subprocess.Popen([sys.argv[1], '--api-socket-path', str(api), '--service-manager', 'internal', '--services-dir', str(root/'services'), '--stay-alive'], env=env, stdout=log, stderr=log)
-        try:
-            for _ in range(100):
-                try:
-                    request(api, 13)
-                    break
-                except (OSError, RuntimeError): time.sleep(.02)
-            flags, versions, layout = events(api)
-            assert flags & 8
-            assert layout.startswith(b'OSLAY002') and struct.unpack_from('<Q', layout, 8)[0] == 0
-            with concurrent.futures.ThreadPoolExecutor() as pool:
-                pending = pool.submit(events, api, versions)
-                time.sleep(3)
-                assert not pending.done(), 'Unchanged snapshot generated a notification'
-                assert request(api, 12, layout_document(0))[0] == 200
-                flags, versions, layout = pending.result()
-                assert flags & 8
-                assert struct.unpack_from('<Q', layout, 8)[0] == 1
-                assert layout == layout_document(1)
-                pending = pool.submit(events, api, versions)
-                (root / 'version').write_text('2')
-                flags, versions, layout = pending.result()
-                assert flags & 8
-                assert json.loads(request(api, 13)[1])['workspaces'][0]['id'] == '2'
-            print('PASS: unchanged discovery stays quiet; layout and container changes notify with the layout attached')
-        finally:
-            daemon.terminate()
-            daemon.wait(timeout=5)
+with LinuxContainers() as shell:
+    api = shell.root / 'api'
+    identifier = str(uuid.uuid4())
+    assert shell.ctl('container', 'upsert', '--container', identifier, '--name', 'One', '--provider', 'docker',
+                     '--runtime-name', 'one')[0] == 0
+    deadline = time.monotonic() + 15
+    while [w['name'] for w in offset_archive_decode(request(api, 13)[1])['workspaces']] != ['One']:
+        assert time.monotonic() < deadline, 'the snapshot never listed the container'
+        time.sleep(.05)
+    flags, versions, layout = events(api)
+    assert flags & 8
+    assert layout.startswith(b'OSLAY002') and struct.unpack_from('<Q', layout, 8)[0] == 0
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        pending = pool.submit(events, api, versions)
+        time.sleep(3)
+        assert not pending.done(), 'Unchanged snapshot generated a notification'
+        assert request(api, 12, layout_document(0))[0] == 200
+        flags, versions, layout = pending.result()
+        assert flags & 8
+        assert struct.unpack_from('<Q', layout, 8)[0] == 1
+        assert layout == layout_document(1)
+        pending = pool.submit(events, api, versions)
+        assert shell.ctl('container', 'upsert', '--container', identifier, '--name', 'Two')[0] == 0
+        flags, versions, layout = pending.result()
+        while not flags & 8:
+            flags, versions, layout = events(api, versions)
+        assert offset_archive_decode(request(api, 13)[1])['workspaces'][0]['name'] == 'Two'
+    print('PASS: unchanged discovery stays quiet; layout and container changes notify with the layout attached')

@@ -50,8 +50,8 @@ https://outershell.org/api/containers/, generated from
 `Docs/ContainerAgentInstructions` by `Scripts/sync_container_docs.py`.
 
 Run `Scripts/test_web_agent_onboarding.cjs` and
-`Scripts/test_container_initial_dockerfile.py` for card and initial-create
-regressions.
+`Scripts/test_linux_containers.sh create_builds_and_starts_with_the_shared_arguments`
+for card and initial-create regressions.
 
 ## Native frontend parity
 

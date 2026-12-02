@@ -3,6 +3,12 @@
 #endif
 #define _GNU_SOURCE
 
+// outershelld manages containers itself on Linux, and in the macOS agent, which
+// runs it in-process.
+#if defined(__linux__) || (defined(__APPLE__) && defined(OUTER_SHELL_BACKEND_LIBRARY))
+#define OUTERSHELLD_CONTAINERS 1
+#endif
+
 #include "../Resources/OuterShellIdle.h"
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -1177,7 +1183,10 @@ static atomic_size_t g_active_container_callbacks;
 static bool g_require_socket_activation;
 void OuterShelldRequireSocketActivation(void) { g_require_socket_activation = true; }
 static OuterShellIdleState g_idle_state = {.mutex = PTHREAD_MUTEX_INITIALIZER};
-double OuterShelldIdleSeconds(void) { return outer_shell_idle_seconds(&g_idle_state); }
+static bool reactor_links_active(void);
+// Seconds since outershelld last did anything; never idle while it watches or
+// relays for a running container.
+double OuterShelldIdleSeconds(void) { return reactor_links_active() ? 0 : outer_shell_idle_seconds(&g_idle_state); }
 void OuterShelldRequestIdleShutdown(void) { outer_shell_idle_stop(&g_idle_state); }
 static bool g_stay_alive_when_socket_idle = false;
 static bool g_container_guest = false;
@@ -1448,6 +1457,9 @@ static OuterShelldMenuBarVisibilityCallback g_menu_bar_visibility_callback = NUL
 static OuterShelldMenuBarVisibilityGetter g_menu_bar_visibility_getter = NULL;
 static OuterShelldBackendEventChangedCallback g_backend_event_changed_callback = NULL;
 static OuterShelldSafeSpaceRequestCallback g_safe_space_request_callback = NULL;
+// Shows the native folder picker and returns the chosen folder (malloc'd), or NULL.
+typedef char *(*OuterShelldChooseFolderCallback)(void);
+static OuterShelldChooseFolderCallback g_choose_folder_callback = NULL;
 
 void OuterShelldSetMenuBarVisibilityCallbacks(OuterShelldMenuBarVisibilityCallback callback,
                                               OuterShelldMenuBarVisibilityGetter getter) {
@@ -1461,6 +1473,10 @@ void OuterShelldSetBackendEventChangedCallback(OuterShelldBackendEventChangedCal
 
 void OuterShelldSetSafeSpaceRequestCallback(OuterShelldSafeSpaceRequestCallback callback) {
     g_safe_space_request_callback = callback;
+}
+
+void OuterShelldSetChooseFolderCallback(OuterShelldChooseFolderCallback callback) {
+    g_choose_folder_callback = callback;
 }
 
 void OuterShelldMarkBackendEventChanged(void) {
@@ -5517,9 +5533,6 @@ static void send_action_response(int fd, int status, bool ok_value, const char *
     send_action_response_ex(fd, status, ok_value, message, false);
 }
 
-static bool run_safe_space_provider(const char *body, size_t body_length,
-                                    StringBuilder *output, int *exit_status);
-
 static bool install_bundled_app(const BundledAppDefinition *app,
                                 const char *scope,
                                 const char *stage_root,
@@ -7403,7 +7416,6 @@ static void write_system_binary_cleanup_shell(FILE *script) {
             "  systemctl --system daemon-reload >/dev/null 2>&1 || true\n"
             "  rm -f \"$system_outershelld_path\" \"$system_outerctl_path\" \"$system_version_path\"\n"
             "  rm -f /var/log/outershell/outershelld.log /var/log/outershell/org.outershell.OuterShell.log\n"
-            "  rm -f /opt/outershell/libexec/outershell-container-provider\n"
             "  rm -rf /opt/outershell/libexec/container-bootstrap\n"
             "  rmdir /opt/outershell/bin /opt/outershell/libexec >/dev/null 2>&1 || true\n"
             "  if ! find \"$system_outershell_home/apps\" -mindepth 1 -print -quit 2>/dev/null | grep -q . &&\n"
@@ -12264,178 +12276,6 @@ static bool api_request_is_complete(const char *request, size_t length, size_t *
     return true;
 }
 
-static bool process_provider_api_connection(int listener_fd) {
-    int client_fd = accept(listener_fd, NULL, NULL);
-    if (client_fd < 0) return errno == EINTR;
-
-    StringBuilder request = {0};
-    bool ok = true;
-    size_t complete_length = 0;
-    while (ok && complete_length == 0) {
-        char buffer[8192];
-        ssize_t count = read(client_fd, buffer, sizeof(buffer));
-        if (count < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        if (count == 0 ||
-            request.length + (size_t)count > OUTERSHELL_API_MAX_FRAME_SIZE + 4u ||
-            !sb_append_n(&request, buffer, (size_t)count)) {
-            ok = false;
-            break;
-        }
-        if (api_request_is_complete(request.data, request.length, &complete_length) &&
-            complete_length != request.length) {
-            ok = false;
-        }
-    }
-
-    if (ok && complete_length == request.length) {
-        ReactorClient client = {
-            .fd = client_fd,
-            .is_api = true,
-            .peer_uid = geteuid(),
-            .has_peer_uid = true,
-        };
-        (void)process_api_client_request(&client, request.data, request.length);
-    }
-    free(request.data);
-    close(client_fd);
-    return ok;
-}
-
-static bool run_safe_space_provider(const char *body,
-                                    size_t body_length,
-                                    StringBuilder *output,
-                                    int *exit_status) {
-    const char *provider = getenv("OUTER_SHELL_CONTAINER_PROVIDER");
-    if (!provider || !provider[0] || access(provider, X_OK) != 0) return false;
-
-    int input_pipe[2] = {-1, -1};
-    int output_pipe[2] = {-1, -1};
-    int provider_api_listener = -1;
-    char provider_api_socket_path[sizeof(((struct sockaddr_un *)0)->sun_path)] = "";
-    if (pipe(input_pipe) != 0 || pipe(output_pipe) != 0) {
-        if (input_pipe[0] >= 0) close(input_pipe[0]);
-        if (input_pipe[1] >= 0) close(input_pipe[1]);
-        if (output_pipe[0] >= 0) close(output_pipe[0]);
-        if (output_pipe[1] >= 0) close(output_pipe[1]);
-        return false;
-    }
-
-    provider_api_listener = socket(AF_UNIX, SOCK_STREAM, 0);
-    struct sockaddr_un provider_api_address = {0};
-    provider_api_address.sun_family = AF_UNIX;
-    const char *runtime_directory = getenv("XDG_RUNTIME_DIR");
-    if (!runtime_directory || !runtime_directory[0]) runtime_directory = "/tmp";
-    int provider_path_length = snprintf(provider_api_socket_path,
-                                        sizeof(provider_api_socket_path),
-                                        "%s/outershelld-provider-%ld.sock",
-                                        runtime_directory,
-                                        (long)getpid());
-    if (provider_api_listener < 0 ||
-        provider_path_length <= 0 ||
-        (size_t)provider_path_length >= sizeof(provider_api_socket_path)) {
-        if (provider_api_listener >= 0) close(provider_api_listener);
-        close(input_pipe[0]);
-        close(input_pipe[1]);
-        close(output_pipe[0]);
-        close(output_pipe[1]);
-        return false;
-    }
-    snprintf(provider_api_address.sun_path,
-             sizeof(provider_api_address.sun_path),
-             "%s",
-             provider_api_socket_path);
-    unlink(provider_api_socket_path);
-    mode_t previous_umask = umask(0077);
-    bool provider_api_ready = bind(provider_api_listener,
-                                   (struct sockaddr *)&provider_api_address,
-                                   sizeof(provider_api_address)) == 0 &&
-                              listen(provider_api_listener, 8) == 0;
-    umask(previous_umask);
-    if (!provider_api_ready) {
-        close(provider_api_listener);
-        unlink(provider_api_socket_path);
-        close(input_pipe[0]);
-        close(input_pipe[1]);
-        close(output_pipe[0]);
-        close(output_pipe[1]);
-        return false;
-    }
-
-    pid_t child = fork();
-    if (child < 0) {
-        close(provider_api_listener);
-        unlink(provider_api_socket_path);
-        close(input_pipe[0]);
-        close(input_pipe[1]);
-        close(output_pipe[0]);
-        close(output_pipe[1]);
-        return false;
-    }
-    if (child == 0) {
-        dup2(input_pipe[0], STDIN_FILENO);
-        dup2(output_pipe[1], STDOUT_FILENO);
-        close(input_pipe[0]);
-        close(input_pipe[1]);
-        close(output_pipe[0]);
-        close(output_pipe[1]);
-        close(provider_api_listener);
-        setenv("OUTERSHELLD_API_SOCKET", provider_api_socket_path, 1);
-        execl(provider, provider, "request", (char *)NULL);
-        _exit(127);
-    }
-
-    close(input_pipe[0]);
-    close(output_pipe[1]);
-    bool ok = queue_all(input_pipe[1], body ? body : "", body_length);
-    close(input_pipe[1]);
-
-    bool output_open = true;
-    while (ok && output_open) {
-        struct pollfd descriptors[2] = {
-            {.fd = output_pipe[0], .events = POLLIN},
-            {.fd = provider_api_listener, .events = POLLIN},
-        };
-        int ready = poll(descriptors, 2, -1);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            ok = false;
-            break;
-        }
-        if (descriptors[1].revents & POLLIN) {
-            ok = process_provider_api_connection(provider_api_listener);
-        }
-        if (descriptors[0].revents & (POLLIN | POLLHUP)) {
-            char buffer[8192];
-            ssize_t count = read(output_pipe[0], buffer, sizeof(buffer));
-            if (count < 0) {
-                if (errno != EINTR) ok = false;
-            } else if (count == 0) {
-                output_open = false;
-            } else if (output->length + (size_t)count > 16u * 1024u * 1024u ||
-                       !sb_append_n(output, buffer, (size_t)count)) {
-                ok = false;
-            }
-        }
-        if (descriptors[0].revents & (POLLERR | POLLNVAL)) {
-            ok = false;
-        }
-    }
-    close(output_pipe[0]);
-    close(provider_api_listener);
-    unlink(provider_api_socket_path);
-
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-    if (exit_status) {
-        *exit_status = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
-    }
-    return ok;
-}
-
 #include "../Backend/OuterShellLayoutLegacy.h"
 
 static bool layout_storage_paths(char *path, size_t path_size, char *lock_path, size_t lock_path_size) {
@@ -12605,20 +12445,7 @@ static void process_ui_route_request(uint16_t route, const char *query, const ch
         break;
     case OUTERSHELLD_UI_ROUTE_SAFE_SPACES: {
         if (!g_safe_space_request_callback) {
-            StringBuilder provider_output = {0};
-            int provider_status = -1;
-            if (!run_safe_space_provider(body,
-                                         body_length,
-                                         &provider_output,
-                                         &provider_status)) {
-                free(provider_output.data);
-                send_text_response(-1, 503, "Containers are unavailable on this platform.\n");
-                break;
-            }
-            free(response->body.data);
-            response->body = provider_output;
-            response->status = provider_status == 0 ? 200 : 500;
-            response->content_kind = UI_API_CONTENT_BINARY;
+            send_text_response(-1, 503, "Containers are unavailable on this platform.\n");
             break;
         }
         size_t result_length = 0;
@@ -12654,6 +12481,17 @@ static void process_ui_route_request(uint16_t route, const char *query, const ch
     g_captured_ui_response = previous_capture;
     if (response->status == 0) response->status = 500;
 }
+
+#ifdef OUTERSHELLD_CONTAINERS
+#include "PosixContainers.inc"
+
+// Runs a container request in the calling thread, for the agent's own menu.
+// Free the response with free().
+unsigned char *OuterShelldPerformContainerRequest(const unsigned char *body, size_t length, size_t *response_length) {
+    int status = 0;
+    return posix_container_request(body, length, response_length, &status);
+}
+#endif
 
 // A shared in-memory snapshot serves all browsers. Discovery runs at most once
 // at a time, while readers keep using the last successful result.
@@ -12733,51 +12571,7 @@ static bool start_container_callback(ReactorClient *client, const char *body, si
 }
 
 static bool start_provider_request(ReactorClient *client, const char *body, size_t length) {
-    if (g_safe_space_request_callback) return start_container_callback(client, body, length);
-    const char *provider = getenv("OUTER_SHELL_CONTAINER_PROVIDER");
-    if (!provider || !provider[0] || access(provider, X_OK) != 0) return false;
-    FILE *input = tmpfile();
-    if (!input) return false;
-    if (fwrite(body, 1, length, input) != length || fflush(input) != 0 || fseek(input, 0, SEEK_SET) != 0) {
-        fclose(input);
-        return false;
-    }
-    int output[2];
-    if (pipe(output) != 0) { fclose(input); return false; }
-    fcntl(output[0], F_SETFD, FD_CLOEXEC);
-    fcntl(output[1], F_SETFD, FD_CLOEXEC);
-    size_t environment_count = 0;
-    while (environ[environment_count]) environment_count++;
-    char **environment = calloc(environment_count + 2, sizeof(char *));
-    char api_environment[PATH_MAX + 32];
-    snprintf(api_environment, sizeof(api_environment), "OUTERSHELLD_API_SOCKET=%s", g_api_socket_path);
-    size_t copied = 0;
-    if (environment) {
-        for (size_t i = 0; i < environment_count; i++) {
-            if (strncmp(environ[i], "OUTERSHELLD_API_SOCKET=", sizeof("OUTERSHELLD_API_SOCKET=") - 1) != 0) environment[copied++] = environ[i];
-        }
-        environment[copied] = api_environment;
-    }
-    posix_spawn_file_actions_t actions;
-    int error = environment ? posix_spawn_file_actions_init(&actions) : ENOMEM;
-    bool initialized = error == 0;
-    if (!error) error = posix_spawn_file_actions_adddup2(&actions, fileno(input), STDIN_FILENO);
-    if (!error) error = posix_spawn_file_actions_adddup2(&actions, output[1], STDOUT_FILENO);
-    if (!error) error = posix_spawn_file_actions_addclose(&actions, fileno(input));
-    if (!error) error = posix_spawn_file_actions_addclose(&actions, output[0]);
-    if (!error) error = posix_spawn_file_actions_addclose(&actions, output[1]);
-    pid_t child = -1;
-    char *arguments[] = {(char *)provider, "request", NULL};
-    if (!error) error = posix_spawn(&child, provider, &actions, NULL, arguments, environment);
-    if (initialized) posix_spawn_file_actions_destroy(&actions);
-    free(environment);
-    fclose(input);
-    close(output[1]);
-    if (error) { close(output[0]); return false; }
-    set_fd_nonblocking(output[0], true);
-    client->provider_pid = child;
-    client->provider_output_fd = output[0];
-    return true;
+    return g_safe_space_request_callback && start_container_callback(client, body, length);
 }
 
 static bool container_snapshot_extract(const StringBuilder *reply, StringBuilder *snapshot) {
@@ -14759,8 +14553,7 @@ static void maintain_container_snapshot(ReactorClient *clients, size_t *count) {
     if (busy || *count >= MAX_REACTOR_CLIENTS ||
         (g_snapshot_requested_ms && now - g_snapshot_requested_ms > 60000) ||
         (g_snapshot_refresh_ms && now - g_snapshot_refresh_ms < 2000)) return;
-    const char *provider = getenv("OUTER_SHELL_CONTAINER_PROVIDER");
-    if (!g_safe_space_request_callback && (!provider || !provider[0])) { g_snapshot_refresh_failed = true; return; }
+    if (!g_safe_space_request_callback) { g_snapshot_refresh_failed = true; return; }
     ReactorClient job = {.fd = -1, .api_response_fd = -1, .provider_output_fd = -1,
                          .provider_snapshot = true, .snapshot_generation = g_snapshot_generation};
     unsigned char request[24] = {OUTERSHELLD_API_CONTAINER_REQUEST, 0, 0, 0, OUTERSHELLD_CONTAINER_REQUEST_OVERVIEW};
@@ -14946,6 +14739,28 @@ static void flush_ready_event_clients(ReactorClient *clients, size_t *client_cou
     }
 }
 
+#ifdef OUTERSHELLD_CONTAINERS
+enum { REACTOR_LINK_CAPACITY = LINK_POLL_CAPACITY };
+static bool reactor_links_active(void) { return container_links_active(); }
+static size_t reactor_links_fill(struct pollfd *descriptors, size_t capacity, int *timeout_ms) {
+    return container_links_fill(descriptors, capacity, timeout_ms);
+}
+static bool reactor_links_dispatch(const struct pollfd *descriptors, size_t count) {
+    return container_links_dispatch(descriptors, count);
+}
+#else
+enum { REACTOR_LINK_CAPACITY = 1 };
+static bool reactor_links_active(void) { return false; }
+static size_t reactor_links_fill(struct pollfd *descriptors, size_t capacity, int *timeout_ms) {
+    (void)descriptors; (void)capacity; (void)timeout_ms;
+    return 0;
+}
+static bool reactor_links_dispatch(const struct pollfd *descriptors, size_t count) {
+    (void)descriptors; (void)count;
+    return false;
+}
+#endif
+
 static void run_api_reactor(int api_listener) {
     ReactorClient *clients = calloc(MAX_REACTOR_CLIENTS, sizeof(ReactorClient));
     if (!clients) {
@@ -14972,23 +14787,30 @@ static void run_api_reactor(int api_listener) {
         maintain_launchd_status();
 #endif
         maintain_container_snapshot(clients, &client_count);
-        struct pollfd poll_fds[MAX_REACTOR_CLIENTS + 1];
+        static struct pollfd poll_fds[MAX_REACTOR_CLIENTS + 1 + REACTOR_LINK_CAPACITY];
         size_t polled_client_count = client_count;
         poll_fds[0] = (struct pollfd){.fd = api_listener, .events = POLLIN, .revents = 0};
         for (size_t i = 0; i < polled_client_count; i++) {
             poll_fds[i + 1] = (struct pollfd){.fd = clients[i].provider_pid != 0 ? clients[i].provider_output_fd : clients[i].fd, .events = POLLIN, .revents = 0};
         }
 
-        int timeout_ms = socket_activation_enabled() && !g_stay_alive_when_socket_idle && polled_client_count == 0 ? 60000 : 1000;
+        bool links = reactor_links_active();
+        int timeout_ms = socket_activation_enabled() && !g_stay_alive_when_socket_idle && polled_client_count == 0 && !links ? 60000 : 1000;
         if (monotonic_milliseconds() - g_snapshot_requested_ms <= 60000) timeout_ms = 1000;
         for (size_t i = 0; i < client_count; i++) {
             if (clients[i].provider_pid != 0 && clients[i].provider_output_closed) timeout_ms = 10;
         }
-        if (outer_shell_idle_poll(&g_idle_state, g_launchd_socket_activation && !g_internal_service_manager && client_count == 0 && atomic_load(&g_active_container_callbacks) == 0)) break;
-        int poll_result = poll(poll_fds, (nfds_t)(polled_client_count + 1), timeout_ms);
+        size_t link_count = reactor_links_fill(poll_fds + polled_client_count + 1, REACTOR_LINK_CAPACITY, &timeout_ms);
+        if (outer_shell_idle_poll(&g_idle_state, g_launchd_socket_activation && !g_internal_service_manager && client_count == 0 && atomic_load(&g_active_container_callbacks) == 0 && !links)) break;
+        int poll_result = poll(poll_fds, (nfds_t)(polled_client_count + 1 + link_count), timeout_ms);
         outer_shell_idle_activity(&g_idle_state, poll_result > 0);
+        if (reactor_links_dispatch(poll_fds + polled_client_count + 1, link_count)) {
+            g_snapshot_generation++;
+            g_snapshot_refresh_ms = 0;
+            g_snapshot_requested_ms = monotonic_milliseconds();
+        }
         if (poll_result == 0) {
-            if (socket_activation_enabled() && !g_stay_alive_when_socket_idle && client_count == 0 && timeout_ms == 60000) break;
+            if (socket_activation_enabled() && !g_stay_alive_when_socket_idle && client_count == 0 && timeout_ms == 60000 && !links) break;
             continue;
         }
         if (poll_result < 0) {
@@ -15224,6 +15046,9 @@ int OuterShelldMain(int argc, char **argv) {
     signal(SIGINT, handle_shutdown_signal);
     signal(SIGTERM, handle_shutdown_signal);
     signal(SIGPIPE, SIG_IGN);
+#ifdef OUTERSHELLD_CONTAINERS
+    if (!g_container_guest) OuterShelldSetSafeSpaceRequestCallback(posix_container_request);
+#endif
 
     int api_listener = systemd_activated_listener_named("api", &g_api_systemd_socket_activation);
     clear_systemd_activation_environment();

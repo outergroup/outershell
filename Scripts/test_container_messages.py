@@ -1,18 +1,15 @@
 #!/usr/bin/env python3
-"""Check that the web, native, and Linux provider container messages agree."""
+"""Check that the web and native container messages agree with the message format."""
 import json
 import pathlib
-import runpy
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
-from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-provider = runpy.run_path(str(ROOT / "Resources" / "outershell-container-provider"))
-globals_ = provider["handle_container_message"].__globals__
+sys.path.insert(0, str(ROOT / "Scripts"))
+from container_messages import container_request, container_response_message, decode_container_request  # noqa: E402
 ARGUMENTS = {"dockerfile": "FROM debian:bookworm\n", "mounts": [{"id": "m", "isReadOnly": True}], "cpus": 4}
 WORKSPACE = "54a0a9ae-71f2-4dfa-a69e-3b875ca20a0f"
 
@@ -73,30 +70,19 @@ guard failure.error == "No such container." else { print("FAIL swift error", fai
 """
 
 
-def decoded_request(message):
-    seen = {}
-
-    def handle(request):
-        seen.update(request)
-        return {"requestID": "x", "providers": [], "workspaces": [{"id": WORKSPACE, "name": "Science"}], "transferID": "t"}
-
-    with patch.dict(globals_, handle_request=handle):
-        reply = provider["handle_container_message"](message)
-    return seen, reply
+REPLY = container_response_message(result={"transferID": "t"},
+                                   snapshot={"providers": [], "workspaces": [{"id": WORKSPACE, "name": "Science"}]})
 
 
 def main():
     failures = 0
-    message = provider["api_message"](
-        struct.pack("<HHI", 35, provider["CONTAINER_OPERATIONS"].index("updateDockerfile"), 0),
-        [WORKSPACE, provider["offset_archive_encode"](ARGUMENTS)],
-    )
-    seen, reply = decoded_request(message)
     expected = dict(ARGUMENTS, operation="updateDockerfile", workspaceID=WORKSPACE)
+    seen = decode_container_request(container_request("updateDockerfile", WORKSPACE, ARGUMENTS))
     if seen != expected:
         print("FAIL python request", seen)
         failures += 1
-    error_reply = provider["container_response_message"](error="No such container.")
+    reply = REPLY
+    error_reply = container_response_message(error="No such container.")
     with tempfile.TemporaryDirectory(prefix="container-messages-") as temporary:
         directory = pathlib.Path(temporary)
         (directory / "reply.bin").write_bytes(reply)
@@ -118,7 +104,7 @@ def main():
                 print("FAIL javascript", result.stdout, result.stderr[-800:])
                 failures += 1
             else:
-                seen, _ = decoded_request((directory / "web-request.bin").read_bytes())
+                seen = decode_container_request((directory / "web-request.bin").read_bytes())
                 if seen != expected:
                     print("FAIL javascript request", seen)
                     failures += 1
@@ -143,7 +129,7 @@ def main():
                 print("FAIL swift", result.stdout, result.stderr[-800:])
                 failures += 1
             else:
-                seen, _ = decoded_request((directory / "swift-request.bin").read_bytes())
+                seen = decode_container_request((directory / "swift-request.bin").read_bytes())
                 if seen != expected:
                     print("FAIL swift request", seen)
                     failures += 1
@@ -153,7 +139,7 @@ def main():
     if failures:
         print(f"FAIL {failures} container message check(s)")
         return 1
-    print("PASS container requests and replies agree across the web UI, the native UI, and the Linux provider")
+    print("PASS container requests and replies agree across the web UI, the native UI, and the message format")
     return 0
 
 
