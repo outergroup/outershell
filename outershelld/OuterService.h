@@ -13,6 +13,10 @@ typedef void (*OuterServiceEventCallback)(void *context, const char *service_id)
  * service's own Environment lines define take precedence. */
 typedef char **(*OuterServiceEnvironmentCallback)(void *context, const char *service_id);
 
+/* Returns the addresses a service's endpoints have been given as a string that
+ * the manager frees, or NULL if any of them doesn't have one yet. */
+typedef char *(*OuterServiceAddressCallback)(void *context, const char *service_id);
+
 typedef struct {
     const char *services_directory;
     const char *launcher_path;
@@ -21,6 +25,8 @@ typedef struct {
     void *event_context;
     OuterServiceEnvironmentCallback environment_callback;
     void *environment_context;
+    OuterServiceAddressCallback address_callback;
+    void *address_context;
 } OuterServiceManagerOptions;
 
 typedef struct {
@@ -56,6 +62,10 @@ bool outer_service_manager_operate(OuterServiceManager *manager,
                                    const char *operation,
                                    char *error,
                                    size_t error_size);
+
+/* Starts a service that was waiting for its address, or restarts a running one
+ * whose address changed. Services without NeedsAddress are unaffected. */
+void outer_service_manager_address_changed(OuterServiceManager *manager, const char *service_id);
 
 /* Stops every child process and waits for the supervisor thread to finish. */
 void outer_service_manager_shutdown(OuterServiceManager *manager);

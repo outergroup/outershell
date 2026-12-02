@@ -6,6 +6,7 @@ image named `outershell/support`. Dockerfiles copy it in right after `FROM`:
 ```dockerfile
 FROM debian:bookworm
 COPY --from=outershell/support /outershell-rootfs/ /
+ENTRYPOINT ["/usr/local/bin/outershell-container-init"]
 ```
 
 Each container provider builds the image on its own machine from this folder,
@@ -15,7 +16,12 @@ for the container engine's architecture placed in `bin/`. The provider appends
 rebuilds the image under the same tag whenever that hash changes, so the tools
 inside a container always match the host's Outer Shell.
 
-Providers also supply what a base image would otherwise provide, when they
-create the container: the entrypoint `/usr/local/bin/outershell-container-init`,
-user `0`, and the environment variables `XDG_RUNTIME_DIR=/run/user/0` and
-`OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api`.
+The same two lines work whether Outer Shell or someone else runs the container.
+Providers don't override the image's entrypoint, user, or environment. The
+entrypoint must run as root.
+
+A Dockerfile in Outer Shell's own folder that has the `COPY` line and no
+`ENTRYPOINT` gets one added to its end when it is built, along with `USER root`
+if it needs it. For a folder the user registered, the build fails with a message
+that gives the lines to add. A Dockerfile without the `COPY` line runs as it is,
+without Outer Shell's tools.

@@ -79,10 +79,15 @@ app endpoints on Unix sockets, the browser addresses Outer Loop uses for them:
 - `OUTERSHELL_APP_ORIGIN`: the same origin, set only when there is exactly one.
 
 Apps that check the `Origin` or `Host` header can trust these. Inside a
-container, the origin is that of the host-side relay socket, which the
-container's `outershelld` works out from `OUTERSHELL_RELAY_DIRECTORY`. The
-values are fixed when the service starts; an endpoint registered later appears
-after the service restarts. An `Environment` line with the same name replaces
+container, an endpoint's address is assigned by the Outer Shell that displays it,
+with `outerctl app upsert --external-socket-path`: a host-side socket, a Windows
+pipe, or `tcp://127.0.0.1:PORT` for a published port. Until then the endpoint has
+no origin, and neither variable is set if none of them do. The values are fixed
+when the service starts; an endpoint registered later appears after the service
+restarts.
+
+A service with `NeedsAddress=true` isn't started until all its Unix-socket
+endpoints have an address, and is restarted if an address changes. An `Environment` line with the same name replaces
 the computed value. TCP and named-pipe endpoints are not included.
 
 A socket section is named `[Socket.<descriptor-name>]`. Unix sockets use `Type=unix` and an absolute `Path`. IPv4 TCP sockets use `Type=tcp`, `Address` (default `127.0.0.1`), and `Port`. `Mode` applies to Unix sockets; `Backlog` defaults to 64.

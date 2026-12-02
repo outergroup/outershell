@@ -64,6 +64,8 @@ typedef struct {
     size_t pass_environment_count;
     bool inherit_environment;
     bool essential;
+    bool needs_address;
+    char *address;
     StartMode start_mode;
     RestartMode restart_mode;
     unsigned restart_delay_ms;
@@ -90,6 +92,8 @@ struct OuterServiceManager {
     void *event_context;
     OuterServiceEnvironmentCallback environment_callback;
     void *environment_context;
+    OuterServiceAddressCallback address_callback;
+    void *address_context;
     OuterService *services;
     size_t service_count;
     pthread_mutex_t mutex;
@@ -173,6 +177,7 @@ static void free_service_definition(OuterService *service, bool unlink_paths) {
     free(service->executable);
     free(service->working_directory);
     free(service->log_path);
+    free(service->address);
     free_strings(service->arguments, service->argument_count);
     free_strings(service->environment, service->environment_count);
     free_strings(service->pass_environment, service->pass_environment_count);
@@ -274,6 +279,7 @@ static bool parse_service_file(const char *path,
     enum { SECTION_NONE, SECTION_SERVICE, SECTION_SOCKET } section = SECTION_NONE;
     ServiceSocket *current_socket = NULL;
     bool saw_format = false;
+    bool saw_needs_address = false;
     bool saw_environment_policy = false;
     bool saw_start = false;
     bool saw_restart = false;
@@ -389,6 +395,9 @@ static bool parse_service_file(const char *path,
             } else if (strcmp(key, "Essential") == 0) {
                 ok = !saw_essential && parse_boolean(value, &service->essential);
                 saw_essential = ok;
+            } else if (strcmp(key, "NeedsAddress") == 0) {
+                ok = !saw_needs_address && parse_boolean(value, &service->needs_address);
+                saw_needs_address = ok;
             }
         } else if (current_socket) {
             if (strcmp(key, "Type") == 0) {
@@ -816,6 +825,19 @@ static void handle_exit(OuterServiceManager *manager, OuterService *service, int
     }
 }
 
+/* Returns whether a service may start now. One that needs an address it doesn't
+ * have waits for outer_service_manager_address_changed. */
+static bool resolve_address(OuterServiceManager *manager, OuterService *service) {
+    if (!service->needs_address || !manager->address_callback) return true;
+    free(service->address);
+    service->address = manager->address_callback(manager->address_context, service->id);
+    if (service->address) return true;
+    service->restart_at_ms = UINT64_MAX;
+    service->state = "waiting-for-address";
+    notify_service(manager, service);
+    return false;
+}
+
 static void *supervisor_thread(void *context) {
     OuterServiceManager *manager = context;
     for (;;) {
@@ -899,7 +921,8 @@ static void *supervisor_thread(void *context) {
                     service->stop_deadline_ms = UINT64_MAX;
                 }
             }
-            if (!manager->shutting_down && service->desired_running && service->pid == 0 && now >= service->restart_at_ms) {
+            if (!manager->shutting_down && service->desired_running && service->pid == 0 && now >= service->restart_at_ms &&
+                resolve_address(manager, service)) {
                 char error[512] = {0};
                 if (!spawn_service(manager, service, error, sizeof(error))) {
                     fprintf(stderr, "outershelld: %s\n", error);
@@ -1010,6 +1033,8 @@ OuterServiceManager *outer_service_manager_create(const OuterServiceManagerOptio
     manager->event_callback = options->event_callback;
     manager->event_context = options->event_context;
     manager->environment_callback = options->environment_callback;
+    manager->address_callback = options->address_callback;
+    manager->address_context = options->address_context;
     manager->environment_context = options->environment_context;
     manager->wake_pipe[0] = manager->wake_pipe[1] = -1;
     pthread_mutex_init(&manager->mutex, NULL);
@@ -1276,6 +1301,26 @@ bool outer_service_manager_operate(OuterServiceManager *manager,
     pthread_mutex_unlock(&manager->mutex);
     (void)write(manager->wake_pipe[1], "x", 1);
     return true;
+}
+
+void outer_service_manager_address_changed(OuterServiceManager *manager, const char *service_id) {
+    if (!manager || !service_id) return;
+    pthread_mutex_lock(&manager->mutex);
+    OuterService *service = find_service(manager, service_id);
+    if (service && service->needs_address && service->desired_running && manager->address_callback) {
+        if (service->pid == 0 && service->restart_at_ms == UINT64_MAX) {
+            service->restart_at_ms = monotonic_ms();
+            service->state = "starting";
+        } else if (service->pid > 0 && !service->stopping) {
+            char *address = manager->address_callback(manager->address_context, service_id);
+            if (address && (!service->address || strcmp(address, service->address) != 0)) {
+                request_stop(manager, service, true);
+            }
+            free(address);
+        }
+    }
+    pthread_mutex_unlock(&manager->mutex);
+    (void)write(manager->wake_pipe[1], "x", 1);
 }
 
 int outer_service_exec_child(int argc, char **argv) {

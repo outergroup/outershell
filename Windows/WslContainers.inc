@@ -65,6 +65,12 @@ static bool create_container(Wsl *w, const OrwvValue *request, const char **erro
         goto done;
     if (!dockerfile) dockerfile = container_default_dockerfile(image);
     if (!dockerfile) goto done;
+    StringBuilder missing_error = {0};
+    char *completed = container_completed_dockerfile(dockerfile, false, &missing_error);
+    free(missing_error.data);
+    *error = "Add 'USER root' to the end of the Dockerfile. Outer Shell's support must start as root.";
+    if (!completed) goto done;
+    free(dockerfile); dockerfile = completed;
     GUID guid;
     wchar_t guid_text[40];
     if (FAILED(CoCreateGuid(&guid)) || !StringFromGUID2(&guid, guid_text, 40)) goto done;
@@ -98,8 +104,6 @@ static bool create_container(Wsl *w, const OrwvValue *request, const char **erro
     ok = context && container_image_volumes(w, runtime, id, run_image);
     OrwvValue *config = container_current_configuration(id);
     for (size_t i = 0; ok && i < sizeof(prefix) / sizeof(*prefix); i++) ok = container_argument(&args, prefix[i]);
-    for (size_t i = 0; ok && i < sizeof(container_runtime_arguments) / sizeof(*container_runtime_arguments); i++)
-        ok = container_argument(&args, container_runtime_arguments[i]);
     ok = ok && container_persistent_arguments(w, runtime, id, config, &args) && container_argument(&args, run_image);
     *error = "The container runtime could not create the container. Check the image name and the Outer Shell log.";
     ok = ok && capture_runtime(w, (const char *const *)args.values, &output, runtime);

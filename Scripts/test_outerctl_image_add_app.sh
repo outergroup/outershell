@@ -89,6 +89,10 @@ fi
 
 OUTERCTL_IMAGE_ROOT="${test_root}/eager" "${test_root}/outerctl" image add-app \
     --id background --name Background --tcp-port 8080 --start eager -- /bin/true
+test -z "$(grep NeedsAddress "${test_root}/eager/var/lib/outershell/services/org.outershell.image.background.outerservice")"
+OUTERCTL_IMAGE_ROOT="${test_root}/needs" "${test_root}/outerctl" image add-app \
+    --needs-address --id needy --name Needy --tcp-port 8080 -- /bin/true
+grep -Fx 'NeedsAddress=true' "${test_root}/needs/var/lib/outershell/services/org.outershell.image.needy.outerservice"
 grep -Fx 'Start=eager' "${test_root}/eager/var/lib/outershell/services/org.outershell.image.background.outerservice"
 if OUTERCTL_IMAGE_ROOT="${test_root}/invalid-start" "${test_root}/outerctl" image add-app \
     --id invalid --name Invalid --tcp-port 8080 --start invalid -- /bin/true; then

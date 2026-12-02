@@ -18777,7 +18777,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         divider.backgroundColor = resolvedCGColor(.separatorColor)
         workspacePanelLayer.addSublayer(divider)
 
-        agentText("Rebuilding restarts the container. Changes outside its Dockerfile, persistent data, and mounted folders are not retained.", in: workspacePanelLayer, left: 24, top: 90, width: panelWidth - 48, size: 11)
+        agentText("Rebuilding replaces the container. Changes outside its Dockerfile, persistent data, and mounted folders are not retained.", in: workspacePanelLayer, left: 24, top: 90, width: panelWidth - 48, size: 11)
         var buttonX = panelWidth - 24
         let rebuildWidth: CGFloat = 140
         buttonX -= rebuildWidth

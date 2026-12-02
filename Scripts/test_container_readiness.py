@@ -11,6 +11,20 @@ provider = runpy.run_path(str(Path(__file__).resolve().parents[1] / "Resources/o
 g = provider["probe_docker_readiness"].__globals__
 ROOTLESS = '{"securityOptions":["name=rootless"],"cpus":2,"memoryBytes":4109926400}'
 
+def DOCKERFILES(copy, entry):
+    return [
+        ("FROM a\n" + copy, [entry]), ("FROM a\n" + copy + entry + "\n", []), ("FROM a\nRUN x\n", []), ("", []),
+        ("FROM a\n" + copy + "ENTRYPOINT [\"/mine\"]\n", []), ("FROM a\n" + copy + "USER app\n", ["USER root", entry]),
+        ("FROM a\n" + copy + entry + "\nUSER app:staff\n", ["USER root"]), ("FROM a\n" + copy + entry + "\nUSER app\nUSER 0:0\n", []),
+        ("FROM a\nUSER $NAME\n" + copy + entry, []), ("FROM a AS b\n" + copy + "FROM c\n", []), ("FROM a AS b\n" + copy + "FROM --platform=x B\n", [entry]),
+        ("FROM a AS b\n" + copy + entry + "\nFROM b as c\nFROM c\n", []), ("FROM a\nCOPY --chmod=1 --from=outershell/support:latest /x /\n", [entry]),
+        ("FROM a\nCOPY --from=outershell/supports /x /\n", []), ("FROM a\n" + copy + "RUN python <<'EOF'\nfrom x import y\nENTRYPOINT z\nEOF\n", [entry]),
+        ("FROM a\n" + copy + "RUN cat <<-A <<B\nUSER q\nA\nUSER q\nB\n", [entry]), ("FROM a\n" + copy + "RUN x \\\n  # note\n  USER q\n", [entry]),
+        ("FROM a\n" + copy + "RUN cat <<<word\nUSER q\n", ["USER root", entry]), ("from a\n  " + copy.replace("COPY", "copy") + "\tentrypoint exec /usr/local/bin/outershell-container-init\n", []),
+        ("FROM a\r\n" + copy.strip() + "\r\nUSER root\r\n", [entry]), ("# syntax=x\nFROM a\n# ENTRYPOINT [\"z\"]\n" + copy, [entry]),
+    ]
+
+
 class ReadinessTests(unittest.TestCase):
     def probe(self, executable="/fake/docker", host="unix:///custom/docker.sock", socket=True, code=0, output=ROOTLESS, error=""):
         with patch.dict(g, docker_path=lambda: executable, docker_host=lambda: host), \
@@ -99,6 +113,23 @@ class ReadinessTests(unittest.TestCase):
                          "COPY --from=outershell/support /outershell-rootfs/ /\nRUN true\n")
         current = "FROM debian:bookworm\nCOPY --from=outershell/support /outershell-rootfs/ /\n"
         self.assertEqual(g["upgraded_dockerfile"](current), current)
+
+    def test_support_lines_that_dockerfiles_need(self):
+        copy = "COPY --from=outershell/support /outershell-rootfs/ /\n"
+        entry = 'ENTRYPOINT ["/usr/local/bin/outershell-container-init"]'
+        for contents, expected in DOCKERFILES(copy, entry):
+            self.assertEqual(g["missing_support_lines"](contents), expected, contents)
+
+    def test_dockerfiles_are_completed_only_in_outer_shells_folder(self):
+        copy = "FROM a\nCOPY --from=outershell/support /outershell-rootfs/ /"
+        entry = 'ENTRYPOINT ["/usr/local/bin/outershell-container-init"]'
+        written = []
+        with patch.dict(g, read_dockerfile=lambda _: copy, write_dockerfile=lambda _, text: written.append(text)):
+            g["upgrade_definition"]("x", {})
+            self.assertEqual(written, [copy + "\n" + entry + "\n"])
+            with patch.dict(g, CONTAINER_BUILD_CONTEXTS={"x": "/elsewhere"}), self.assertRaisesRegex(ValueError, "ENTRYPOINT"):
+                g["upgrade_definition"]("x", {})
+        self.assertEqual(len(written), 1)
 
     def test_timeout(self):
         def timeout(*args, **kwargs):

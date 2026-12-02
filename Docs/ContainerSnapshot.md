@@ -36,7 +36,8 @@ failure, and mutation/discovery races.
 Every container request is a binary message; no part of the container API uses
 JSON. `POST /api/containers` carries one message as its body, and its reply body
 is the matching reply message. The same messages work directly on the API socket
-(`outerctl container rebuild` and the other action commands use them).
+(`outerctl container start`, `stop`, `rebuild`, `delete`, `describe`, and
+`support-image` use them).
 
 - `containerUpsertRequest` (31), `containerRemoveRequest` (32), and
   `containerListRequest` (33) change and read registry rows; see
@@ -70,8 +71,11 @@ Operation codes, in order from 0: `list`, `checkRuntimes`, `containerStorage`,
 `unmountFolder`, `chooseFolder`, `updateDockerfile`, `updateContainerConfiguration`,
 `updateResources`, `rebuild`, `startApp`, `stopApp`, `restartApp`, `appLogs`,
 `publishSocket`, `prepareShare`, `beginImport`, `cancelImport`, `finishImport`,
-`supportImage`. `supportImage` takes `runtimeProviderID` and returns the Boolean
+`supportImage`, `configure`. `supportImage` takes `runtimeProviderID` and returns the Boolean
 `built` and no snapshot. It answers when the image is ready.
+`configure` takes any of `mounts` (`hostPath`, `guestPath`, `isReadOnly`),
+`publishedPorts` (`hostPort`, `containerPort`), and `environment` (`name`, `value`),
+replaces the lists it is given, keeps the others, and returns no snapshot.
 A provider answers an operation it does not support with an error. Arguments use
 the same names on every provider (for example `updateDockerfile` takes
 `dockerfile`). Clients merge the result and snapshot dictionaries when they

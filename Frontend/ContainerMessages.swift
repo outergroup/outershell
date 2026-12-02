@@ -21,7 +21,7 @@ enum ContainerMessage {
         "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
         "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
         "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-        "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
+        "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage", "configure",
     ]
 
     static func request(operation: String, workspaceID: String?, arguments: [String: Any]) throws -> Data {

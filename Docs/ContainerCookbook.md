@@ -33,14 +33,14 @@ Shell, `docker build`, or any OCI builder that supports Dockerfile syntax.
 
 A container's build context does not have to live in Outer Shell's folder. Any
 folder with a Dockerfile can be one, such as a folder in a project you keep
-under version control. Build or create the container however you like, then
-register it from a terminal on the server:
+under version control. Register it from a terminal on the server:
 
 ```sh
-outerctl container upsert --container "$(uuidgen | tr A-Z a-z)" \
-  --name Science --provider docker --runtime-name science \
-  --build-context ~/projects/science-env --outershell-owns-runtime true
-outerctl container rebuild --container ID --wait
+ID=$(uuidgen | tr A-Z a-z)
+outerctl container upsert --container $ID --name Science --provider docker \
+  --build-context ~/projects/science-env --outershell-owns-runtime true \
+  --cpus 4 --memory-mb 8192
+outerctl container rebuild --container $ID --wait
 ```
 
 Outer Shell then builds, runs, and rebuilds it from that folder, the same as
@@ -56,8 +56,13 @@ this off or on in the container's Runtime settings.
 
 `outerctl container list` shows every registered container with its build
 context, and `outerctl container describe --container ID` shows one
-container's state. Registration commands work only on the host; inside a
-container, `outerctl` cannot register or change containers.
+container's state. For a container that Outer Shell runs,
+`outerctl container start`, `stop`, `rebuild`, and `delete` control it. `delete`
+needs `--delete-data`, because it also deletes the container's volumes and
+settings. `rebuild` leaves a stopped container stopped. `outerctl` never operates a container that you run yourself: use its
+container runtime. `outerctl container remove` only forgets a registration. Registration commands
+work only on the host; inside a container, `outerctl` cannot register or change
+containers.
 
 ## Persistent storage and sharing
 
@@ -85,20 +90,23 @@ persistent volume may need to be reinstalled.
 
 ## Choose a base image
 
-New containers start from an ordinary Linux image, followed by one line that
-adds Outer Shell's in-container tools:
+New containers start from an ordinary Linux image, followed by two lines that
+add and start Outer Shell's in-container tools:
 
 ```dockerfile
 FROM debian:bookworm
 COPY --from=outershell/support /outershell-rootfs/ /
+ENTRYPOINT ["/usr/local/bin/outershell-container-init"]
 ```
 
 `outershell/support` is a small local image that Outer Shell builds on each
 machine from its own `outershelld`, `outerctl`, socket bridge, and container
 init script, so the tools in a container always match the host. Keep the
 `COPY` line right after the final `FROM`: later `RUN outerctl image ...` lines
-need `outerctl`, and Outer Shell starts every managed container with its init
-script as the entrypoint. Any Linux image works, because the tools are static
+need `outerctl`. The entrypoint must run as root, so a Dockerfile that uses `USER`
+needs `USER root` at the end. The same Dockerfile works whether Outer Shell runs the
+container or you do. Without the two lines, Outer Shell still runs the image, but
+can't show its apps. Any Linux image works, because the tools are static
 binaries that need only `/bin/sh` and standard file utilities.
 
 Outer Shell builds that image when it builds a container. To build one yourself,
@@ -419,8 +427,20 @@ docker run --mount \
 Outer Shell stores the equivalent mapping in its own registry, outside the
 Dockerfile's build context, and reconnects it when creating the container.
 Because it is not in `/var/lib/outershell/project`, tools inside the container
-cannot change their own mounts. Moving the project to another server requires
-choosing the corresponding folder on that server.
+cannot change their own mounts. Set them in the UI, or on the server:
+
+```sh
+outerctl container upsert --container ID --mount ~/data:/data:ro \
+  --publish 8080:80 --env API_TOKEN
+outerctl container rebuild --container ID --wait
+```
+
+Each kind of option replaces that whole list. `--env NAME` without a value copies
+the variable from your shell, which keeps secrets out of its history.
+Published ports listen only on the server's `127.0.0.1`.
+
+Moving the project to another server requires choosing the corresponding folder
+on that server.
 
 ## Runtime setup and readiness
 

@@ -50,7 +50,7 @@ if (!$Image) {
     $Image = ($snapshot.providers | Where-Object id -eq $Provider | Select-Object -First 1).defaultBaseImage
     if (!$Image) { throw "The $Provider provider did not report a default base image." }
 }
-$support = 'COPY --from=outershell/support /outershell-rootfs/ /'
+$support = 'COPY --from=outershell/support /outershell-rootfs/ /' + "`n" + 'ENTRYPOINT ["/usr/local/bin/outershell-container-init"]'
 $marker = 'outershell-container-test-' + [guid]::NewGuid().ToString('N')
 $testDockerfile = @"
 FROM $Image

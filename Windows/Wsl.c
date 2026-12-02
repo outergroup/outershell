@@ -26,7 +26,8 @@ struct Endpoint {
     Distribution *distribution;
     char *socket, *pipe;
     PipeServer *server;
-    bool enabled, system, external_published;
+    bool enabled, system;
+    char *assigned_container;
 };
 struct Distribution {
     Distribution *next;
@@ -595,7 +596,7 @@ static StringBuilder copy_payload(StringBuilder source) {
     return copy;
 }
 static bool publish_external_endpoint(Endpoint *endpoint, const char *service, const char *frontend) {
-    if (endpoint->external_published) return true;
+    if (endpoint->assigned_container && !strcmp(endpoint->assigned_container, endpoint->distribution->runtime_id)) return true;
     Distribution *d = endpoint->distribution;
     const char *args[] = {"exec", "--user", "root", d->runtime_id, "/usr/bin/env",
         "OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api", "/usr/local/bin/outerctl",
@@ -603,7 +604,10 @@ static bool publish_external_endpoint(Endpoint *endpoint, const char *service, c
         "--external-socket-path", endpoint->pipe, NULL};
     StringBuilder output = {0};
     bool ok = capture_runtime(d->owner, args, &output, d->container);
-    if (ok) endpoint->external_published = true;
+    if (ok) {
+        free(endpoint->assigned_container);
+        endpoint->assigned_container = win_strdup(d->runtime_id);
+    }
     else fprintf(stderr, "Could not publish external endpoint for %s: %.*s\n", service, (int)output.length, output.data ? output.data : "");
     free(output.data);
     return ok;
@@ -1138,6 +1142,7 @@ void wsl_stop(Wsl *w) {
         pipe_server_stop(e->server);
         free(e->socket);
         free(e->pipe);
+        free(e->assigned_container);
         free(e);
     }
     while (w->distributions) {
@@ -1189,7 +1194,7 @@ static const char *const container_operations[] = {
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage", "configure",
 };
 static bool container_message_reference(const HttpRequest *r, size_t at, const unsigned char **data, uint32_t *length) {
     const unsigned char *body = (const unsigned char *)r->body.data;
@@ -1385,6 +1390,12 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
         free(failure);
         orwv_free(result); LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
     }
+    if (!strcmp(operation, "configure")) {
+        const char *failure = container_configure(id, arguments);
+        if (!failure) publish_snapshot(w);
+        container_send_reply(w, c, r, failure, NULL, false);
+        LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
+    }
     if (!strcmp(operation, "beginImport") || !strcmp(operation, "cancelImport") || !strcmp(operation, "finishImport")) {
         container_transfer_operation(w, c, r, arguments, operation);
         LeaveCriticalSection(&w->commands); orwv_free(arguments); free(id); return;
@@ -1472,12 +1483,20 @@ void wsl_serve(Wsl *w, Connection *c, HttpRequest *r) {
             if (ok) d->present = false;
         }
         error = d->managed ? "Container deletion or image cleanup failed. The registration was retained; check the runtime log and retry." : "The container could not be removed from Outer Shell.";
+    } else if (d->container && d->managed && !strcmp(operation, "start") && !*d->runtime_id) {
+        ok = container_rebuild(d);
+        error = "A build of this container is already running.";
     } else if (d->container && (!strcmp(operation, "start") || !strcmp(operation, "stop") ||
                          !strcmp(operation, "restart"))) {
         StringBuilder output = {0};
         const char *args[] = {operation, d->runtime_id, NULL};
         ok = capture_runtime(w, args, &output, d->container);
         free(output.data);
+        if (ok) {
+            EnterCriticalSection(&w->gate);
+            d->running = strcmp(operation, "stop") != 0;
+            LeaveCriticalSection(&w->gate);
+        }
         error = "The container runtime could not change the container state. See the Outer Shell log for details.";
     } else if (!strcmp(operation, "start") || !strcmp(operation, "stop")) {
         StringBuilder output = {0};

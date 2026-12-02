@@ -510,7 +510,17 @@ bool openOuterctlApi(ApiConnection &connection, Buffer &errorMessage) {
         return false;
     }
     snprintf(address.sun_path, sizeof(address.sun_path), "%s", socketPath);
-    if (connect(connection, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0) {
+    int connected = connect(connection, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+#ifdef __linux__
+    // In a container, root's outershelld is the container's own rather than a system one.
+    const char *configured = getenv("OUTERSHELLD_API_SOCKET");
+    if (connected != 0 && errno == ENOENT && geteuid() == 0 && !(configured && configured[0])) {
+        snprintf(address.sun_path, sizeof(address.sun_path), "/run/user/0/outershelld-api");
+        connected = connect(connection, reinterpret_cast<sockaddr *>(&address), sizeof(address));
+        if (connected != 0) errno = ENOENT;
+    }
+#endif
+    if (connected != 0) {
         errorMessage.size = 0;
         if (errorMessage.data) errorMessage.data[0] = '\0';
         appendCString(errorMessage, "Failed to connect to outershelld API socket ");
@@ -639,6 +649,9 @@ struct CommandRequest {
     uint32_t memoryInMB = 0;
     uint32_t containerFlags = 0;
     uint32_t containerSetMask = 0;
+    OrwvValue *mounts = nullptr;
+    OrwvValue *publishedPorts = nullptr;
+    OrwvValue *environment = nullptr;
     bool usedDeprecatedIcons = false;
     bool readSudoPasswordFromStdin = false;
 };
@@ -872,6 +885,196 @@ bool mapCommand(const char *resource, const char *action, uint16_t &messageType)
     return true;
 }
 
+// Starts a list on its first option. An empty list, from a --clear option, can't be added to.
+bool startContainerList(OrwvValue *&list, bool clear, const char *clearOption, Buffer &errorMessage) {
+    if (list && (clear || orwv_count(list) == 0)) {
+        assignCString(errorMessage, clearOption);
+        appendCString(errorMessage, " can't be combined with options that add to the same list.");
+        return false;
+    }
+    if (!list) list = orwv_array();
+    return list != nullptr;
+}
+
+const OrwvValue *containerListItem(const OrwvValue *list, const char *key, const char *text) {
+    for (size_t index = 0; index < orwv_count(list); index += 1) {
+        const OrwvValue *item = orwv_array_at(list, index);
+        char *value = orwv_copy_string(orwv_dictionary_get(item, key));
+        const bool match = value && strcmp(value, text) == 0;
+        free(value);
+        if (match) return item;
+    }
+    return nullptr;
+}
+
+bool validContainerPath(const char *path) {
+    if (path[0] != '/' || !path[1]) return false;
+    for (const char *component = path; component && *component;) {
+        component += 1;
+        const char *end = strchr(component, '/');
+        const size_t length = end ? static_cast<size_t>(end - component) : strlen(component);
+        if (length == 0 || (length == 1 && component[0] == '.') ||
+            (length == 2 && strncmp(component, "..", 2) == 0)) return false;
+        component = end;
+    }
+    return true;
+}
+
+bool addContainerMount(CommandRequest &request, const char *specification, Buffer &errorMessage) {
+    if (!startContainerList(request.mounts, false, "--clear-mounts", errorMessage)) return false;
+    char text[8192];
+    if (strlen(specification) >= sizeof(text)) {
+        assignCString(errorMessage, "The --mount value is too long.");
+        return false;
+    }
+    snprintf(text, sizeof(text), "%s", specification);
+    bool readOnly = false;
+    char *colon = strrchr(text, ':');
+    if (colon && (strcmp(colon, ":ro") == 0 || strcmp(colon, ":rw") == 0)) {
+        readOnly = strcmp(colon, ":ro") == 0;
+        *colon = '\0';
+        colon = strrchr(text, ':');
+    }
+    char *guest = colon ? colon + 1 : nullptr;
+    if (guest) {
+        *colon = '\0';
+        size_t length = strlen(guest);
+        if (length > 1 && guest[length - 1] == '/') guest[length - 1] = '\0';
+    }
+    if (!guest || !text[0] || !validContainerPath(guest)) {
+        assignCString(errorMessage, "Use --mount HOST_FOLDER:/CONTAINER_FOLDER or HOST_FOLDER:/CONTAINER_FOLDER:ro.");
+        return false;
+    }
+    if (strcmp(guest, "/var/lib/outershell/project") == 0) {
+        assignCString(errorMessage, "/var/lib/outershell/project is reserved. Use --self-modifying to mount the build context there.");
+        return false;
+    }
+#ifdef _WIN32
+    char resolved[32768];
+    wchar_t wide[32768], full[32768];
+    bool exists = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, 32768) > 0 &&
+        GetFullPathNameW(wide, 32768, full, nullptr) > 0 &&
+        WideCharToMultiByte(CP_UTF8, 0, full, -1, resolved, sizeof(resolved), nullptr, nullptr) > 0;
+    const DWORD attributes = exists ? GetFileAttributesW(full) : INVALID_FILE_ATTRIBUTES;
+    exists = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY);
+    const size_t resolvedLength = exists ? strlen(resolved) : 0;
+    if (resolvedLength > 3 && resolved[resolvedLength - 1] == '\\') resolved[resolvedLength - 1] = '\0';
+#else
+    char resolved[PATH_MAX];
+    struct stat status;
+    const bool exists = realpath(text, resolved) && stat(resolved, &status) == 0 && S_ISDIR(status.st_mode);
+#endif
+    if (!exists) {
+        assignCString(errorMessage, "The folder to mount does not exist: ");
+        appendCString(errorMessage, text);
+        return false;
+    }
+    if (strpbrk(resolved, ",\"\r\n") || strpbrk(guest, ",\"\r\n")) {
+        assignCString(errorMessage, "Mounted folder paths can't contain commas, quotes, or line breaks.");
+        return false;
+    }
+    if (containerListItem(request.mounts, "guestPath", guest)) {
+        assignCString(errorMessage, "More than one --mount uses ");
+        appendCString(errorMessage, guest);
+        return false;
+    }
+    OrwvValue *mount = orwv_dictionary();
+    orwv_dictionary_set(mount, "hostPath", orwv_string(resolved));
+    orwv_dictionary_set(mount, "guestPath", orwv_string(guest));
+    orwv_dictionary_set(mount, "isReadOnly", orwv_bool(readOnly));
+    return orwv_array_append(request.mounts, mount);
+}
+
+bool addContainerPort(CommandRequest &request, const char *specification, Buffer &errorMessage) {
+    if (!startContainerList(request.publishedPorts, false, "--clear-ports", errorMessage)) return false;
+    const char *colon = strchr(specification, ':');
+    char host[8] = "";
+    uint32_t hostPort = 0;
+    uint32_t containerPort = 0;
+    if (colon && colon - specification < static_cast<ptrdiff_t>(sizeof(host))) {
+        memcpy(host, specification, static_cast<size_t>(colon - specification));
+    }
+    if (strspn(specification, "0123456789:") != strlen(specification) ||
+        !parseUInt32(host, 65535, hostPort) || !hostPort ||
+        !parseUInt32(colon + 1, 65535, containerPort) || !containerPort) {
+        assignCString(errorMessage, "Use --publish HOST_PORT:CONTAINER_PORT.");
+        return false;
+    }
+    for (size_t index = 0; index < orwv_count(request.publishedPorts); index += 1) {
+        int64_t other = 0;
+        if (orwv_get_int(orwv_dictionary_get(orwv_array_at(request.publishedPorts, index), "hostPort"), &other) &&
+            other == hostPort) {
+            assignCString(errorMessage, "More than one --publish uses host port ");
+            appendCString(errorMessage, host);
+            return false;
+        }
+    }
+    OrwvValue *port = orwv_dictionary();
+    orwv_dictionary_set(port, "hostPort", orwv_int(hostPort));
+    orwv_dictionary_set(port, "containerPort", orwv_int(containerPort));
+    return orwv_array_append(request.publishedPorts, port);
+}
+
+// NAME=VALUE, or NAME to copy the value from outerctl's own environment.
+bool addContainerEnvironment(CommandRequest &request, const char *specification, Buffer &errorMessage) {
+    if (!startContainerList(request.environment, false, "--clear-env", errorMessage)) return false;
+    const char *equals = strchr(specification, '=');
+    const size_t length = equals ? static_cast<size_t>(equals - specification) : strlen(specification);
+    char name[256] = "";
+    bool valid = length > 0 && length < sizeof(name) && !isdigit(static_cast<unsigned char>(specification[0]));
+    for (size_t index = 0; valid && index < length; index += 1) {
+        const char character = specification[index];
+        valid = character == '_' || (character >= '0' && character <= '9') ||
+            (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z');
+    }
+    if (!valid) {
+        assignCString(errorMessage, "Use --env NAME=VALUE, or --env NAME to copy the variable from this environment.");
+        return false;
+    }
+    memcpy(name, specification, length);
+    const char *value = equals ? equals + 1 : nullptr;
+#ifdef _WIN32
+    static char copied[65536];
+    static wchar_t wideValue[32768];
+    if (!value) {
+        wchar_t wideName[256];
+        MultiByteToWideChar(CP_UTF8, 0, name, -1, wideName, 256);
+        SetLastError(ERROR_SUCCESS);
+        const DWORD count = GetEnvironmentVariableW(wideName, wideValue, 32768);
+        if (count < 32768 && (count || GetLastError() != ERROR_ENVVAR_NOT_FOUND) &&
+            WideCharToMultiByte(CP_UTF8, 0, count ? wideValue : L"", -1, copied, sizeof(copied), nullptr, nullptr)) {
+            value = copied;
+        }
+    }
+#else
+    if (!value) value = getenv(name);
+#endif
+    if (!value) {
+        assignCString(errorMessage, "This environment variable isn't set: ");
+        appendCString(errorMessage, name);
+        return false;
+    }
+    if (containerListItem(request.environment, "name", name)) {
+        assignCString(errorMessage, "More than one --env sets ");
+        appendCString(errorMessage, name);
+        return false;
+    }
+    OrwvValue *variable = orwv_dictionary();
+    orwv_dictionary_set(variable, "name", orwv_string(name));
+    orwv_dictionary_set(variable, "value", orwv_string(value));
+    if (!orwv_dictionary_get(variable, "value")) {
+        orwv_free(variable);
+        assignCString(errorMessage, "Environment variable values must be UTF-8.");
+        return false;
+    }
+    return orwv_array_append(request.environment, variable);
+}
+
+bool configuresContainer(const CommandRequest &request) {
+    return request.messageType == kMessageContainerUpsertRequest &&
+        (request.mounts || request.publishedPorts || request.environment);
+}
+
 bool prepareContainerRegistration(CommandRequest &request, Buffer &errorMessage) {
     if (request.displayName[0]) request.containerSetMask |= kContainerSetName;
     if (request.providerId[0] || request.runtimeName[0]) {
@@ -910,12 +1113,9 @@ bool prepareContainerRegistration(CommandRequest &request, Buffer &errorMessage)
         request.containerSetMask |= kContainerSetBuildContext;
         if (request.selfModifying == 1) {
             request.containerFlags |= kContainerSelfModifying;
-            fprintf(stderr,
-                    "Warning: processes in this container will be able to modify %s and everything in it.\n",
-                    request.buildContextPath);
         }
     }
-    if (request.containerSetMask == 0) {
+    if (request.containerSetMask == 0 && !configuresContainer(request)) {
         assignCString(errorMessage, "Nothing to register; pass --name, --provider, --build-context, or another container field.");
         return false;
     }
@@ -1106,6 +1306,24 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
                 return false;
             }
             request.containerSetMask |= kContainerSetMemory;
+        } else if (strcmp(arg, "--mount") == 0) {
+            const char *raw = nullptr;
+            REQUIRE_VALUE("--mount", raw);
+            if (!addContainerMount(request, raw, errorMessage)) return false;
+        } else if (strcmp(arg, "--publish") == 0) {
+            const char *raw = nullptr;
+            REQUIRE_VALUE("--publish", raw);
+            if (!addContainerPort(request, raw, errorMessage)) return false;
+        } else if (strcmp(arg, "--env") == 0) {
+            const char *raw = nullptr;
+            REQUIRE_VALUE("--env", raw);
+            if (!addContainerEnvironment(request, raw, errorMessage)) return false;
+        } else if (strcmp(arg, "--clear-mounts") == 0) {
+            if (!startContainerList(request.mounts, true, arg, errorMessage)) return false;
+        } else if (strcmp(arg, "--clear-ports") == 0) {
+            if (!startContainerList(request.publishedPorts, true, arg, errorMessage)) return false;
+        } else if (strcmp(arg, "--clear-env") == 0) {
+            if (!startContainerList(request.environment, true, arg, errorMessage)) return false;
         } else if (strcmp(arg, "--created-at-milliseconds") == 0) {
             const char *raw = nullptr;
             REQUIRE_VALUE("--created-at-milliseconds", raw);
@@ -1594,6 +1812,7 @@ bool tryOuterctlApi(const CommandRequest &request, int &exitStatus, Buffer &erro
 #ifndef _WIN32
 struct ImageAppRequest {
     const char *startMode = "manual";
+    bool needsAddress = false;
     const char *id = "";
     const char *displayName = "";
     const char *url = "/";
@@ -1614,6 +1833,7 @@ void printImageAddAppUsage(FILE *stream) {
         "  --socket-argument OPTION   Append OPTION=<unix socket path> to the command\n"
         "  --tcp-port PORT            Relay this loopback TCP port through a Unix socket\n"
         "  --start manual|eager       Start when opened or at container boot (default: manual)\n"
+        "  --needs-address            Don't start until OUTERSHELL_APP_ORIGINS is known\n"
         "  --icon-path PATH           Icon path inside the image\n",
         stream
     );
@@ -1672,7 +1892,9 @@ bool parseImageAddAppRequest(int argc,
             break;
         }
         const char *value = nullptr;
-        if (parseImageOption(index, argc, argv, "--id", value)) {
+        if (strcmp(argument, "--needs-address") == 0) {
+            request.needsAddress = true;
+        } else if (parseImageOption(index, argc, argv, "--id", value)) {
             request.id = value;
         } else if (parseImageOption(index, argc, argv, "--name", value)) {
             request.displayName = value;
@@ -1918,6 +2140,7 @@ bool writeImageAppService(int argc,
                      request.startMode,
                      logPath) >= 0;
     }
+    if (ok && request.needsAddress) ok = fputs("NeedsAddress=true\n", file) != EOF;
     return ok && finishImageFile(file, destination, 0644);
 }
 
@@ -2838,13 +3061,12 @@ const char *const kContainerOperations[] = {
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage", "configure",
 };
 
 bool isContainerAction(const char *action) {
-    return strcmp(action, "rebuild") == 0 || strcmp(action, "start") == 0 || strcmp(action, "stop") == 0 ||
-        strcmp(action, "restart") == 0 || strcmp(action, "delete") == 0 || strcmp(action, "describe") == 0 ||
-        strcmp(action, "support-image") == 0;
+    return strcmp(action, "start") == 0 || strcmp(action, "stop") == 0 || strcmp(action, "rebuild") == 0 ||
+        strcmp(action, "delete") == 0 || strcmp(action, "describe") == 0 || strcmp(action, "support-image") == 0;
 }
 
 bool exchangeOuterctlApi(const Buffer &message, Buffer &response, Buffer &errorMessage) {
@@ -2949,6 +3171,75 @@ int containerRequest(const char *operation, const char *identifier, const OrwvVa
     return 0;
 }
 
+enum class ContainerOwnership { failed, unregistered, external, outerShell };
+
+ContainerOwnership containerOwnership(const char *identifier, Buffer &errorMessage) {
+    Buffer message;
+    Buffer response;
+    const char *values[] = {""};
+    bool ok = appendLittleEndianUInt16(message, kMessageContainerListRequest) && appendStringRefs(message, values, 1) &&
+        exchangeOuterctlApi(message, response, errorMessage);
+    freeBuffer(message);
+    if (!ok) {
+        freeBuffer(response);
+        return ContainerOwnership::failed;
+    }
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(response.data);
+    ContainerOwnership ownership = ContainerOwnership::unregistered;
+    if (response.size >= 22 && readLittleEndianUInt16(bytes) == kMessageContainerListResponse &&
+        readLittleEndianUInt32(bytes + 2) != 0) {
+        Buffer error;
+        readOuterctlApiStringRef(response, 6, error);
+        assignCString(errorMessage, error.size ? error.data : "outershelld could not list the registered containers.");
+        freeBuffer(error);
+        ownership = ContainerOwnership::failed;
+    } else {
+        const uint32_t count = response.size >= 22 ? readLittleEndianUInt32(bytes + 14) : 0;
+        const uint32_t rowSize = response.size >= 22 ? readLittleEndianUInt32(bytes + 18) : 0;
+        if (response.size < 22 || readLittleEndianUInt16(bytes) != kMessageContainerListResponse ||
+            (count && rowSize < 32) || (rowSize && count > (response.size - 22) / rowSize)) {
+            assignCString(errorMessage, "outershelld returned an invalid container list.");
+            ownership = ContainerOwnership::failed;
+        }
+        for (uint32_t index = 0; ownership == ContainerOwnership::unregistered && index < count; index += 1) {
+            const size_t row = 22 + static_cast<size_t>(index) * rowSize;
+            Buffer registered;
+            bool match = readOuterctlApiStringRef(response, row + 24, registered) &&
+                registered.size == strlen(identifier);
+            for (size_t character = 0; match && character < registered.size; character += 1) {
+                match = tolower(static_cast<unsigned char>(registered.data[character])) ==
+                    tolower(static_cast<unsigned char>(identifier[character]));
+            }
+            freeBuffer(registered);
+            if (match) {
+                ownership = readLittleEndianUInt32(bytes + row) & kContainerOwnsRuntime
+                    ? ContainerOwnership::outerShell : ContainerOwnership::external;
+            }
+        }
+    }
+    freeBuffer(response);
+    return ownership;
+}
+
+// These options describe how Outer Shell runs a container, so they need one that it runs.
+bool containerOptionsAllowed(const CommandRequest &request, Buffer &errorMessage) {
+    const uint32_t ownedFields = kContainerSetBuildContext | kContainerSetCPUs | kContainerSetMemory;
+    if (request.messageType != kMessageContainerUpsertRequest ||
+        (!(request.containerSetMask & ownedFields) && !configuresContainer(request))) return true;
+    bool owned = request.containerFlags & kContainerOwnsRuntime;
+    if (!(request.containerSetMask & kContainerSetOwnsRuntime)) {
+        const ContainerOwnership ownership = containerOwnership(request.containerIdentifier, errorMessage);
+        if (ownership == ContainerOwnership::failed) return false;
+        owned = ownership == ContainerOwnership::outerShell;
+    }
+    if (!owned) {
+        assignCString(errorMessage,
+                      "Build context, CPU, memory, mount, port, and environment options are only for a container that "
+                      "Outer Shell runs. Use --outershell-owns-runtime true to have Outer Shell build and run it.");
+    }
+    return owned;
+}
+
 int handleContainerSupportImage(int argc, char *argv[]) {
     const char *provider = "";
     for (int index = 3; index < argc; index += 1) {
@@ -2980,14 +3271,61 @@ int handleContainerSupportImage(int argc, char *argv[]) {
     return status == 0 ? 0 : 1;
 }
 
+int configureContainer(const CommandRequest &request) {
+    OrwvValue *arguments = orwv_dictionary();
+    if (request.mounts) orwv_dictionary_set(arguments, "mounts", request.mounts);
+    if (request.publishedPorts) orwv_dictionary_set(arguments, "publishedPorts", request.publishedPorts);
+    if (request.environment) orwv_dictionary_set(arguments, "environment", request.environment);
+    Buffer errorMessage;
+    const int status = containerRequest("configure", request.containerIdentifier, arguments, nullptr, nullptr, errorMessage);
+    orwv_free(arguments);
+    if (status != 0) {
+        fprintf(stderr, "%s%s\n",
+                request.containerSetMask ? "The container was registered, but its mounts, ports, and environment were not changed: " : "",
+                errorMessage.data ? errorMessage.data : "The container operation failed.");
+    }
+    freeBuffer(errorMessage);
+    return status == 0 ? 0 : 1;
+}
+
+void printContainerConfiguration(const OrwvValue *workspace, const OrwvValue *definition) {
+    const OrwvValue *mounts = orwv_dictionary_get(workspace, "mounts");
+    for (size_t index = 0; index < orwv_count(mounts); index += 1) {
+        const OrwvValue *mount = orwv_array_at(mounts, index);
+        bool readOnly = false;
+        orwv_get_bool(orwv_dictionary_get(mount, "isReadOnly"), &readOnly);
+        char *host = orwv_copy_string(orwv_dictionary_get(mount, "hostPath"));
+        char *guest = orwv_copy_string(orwv_dictionary_get(mount, "guestPath"));
+        if (host && guest) printf("mount: %s:%s%s\n", host, guest, readOnly ? ":ro" : "");
+        free(host);
+        free(guest);
+    }
+    const OrwvValue *ports = orwv_dictionary_get(definition, "publishedPorts");
+    for (size_t index = 0; index < orwv_count(ports); index += 1) {
+        int64_t host = 0;
+        int64_t guest = 0;
+        if (orwv_get_int(orwv_dictionary_get(orwv_array_at(ports, index), "hostPort"), &host) &&
+            orwv_get_int(orwv_dictionary_get(orwv_array_at(ports, index), "containerPort"), &guest)) {
+            printf("port: %lld:%lld\n", static_cast<long long>(host), static_cast<long long>(guest));
+        }
+    }
+    const OrwvValue *environment = orwv_dictionary_get(definition, "environment");
+    for (size_t index = 0; index < orwv_count(environment); index += 1) {
+        printContainerField(orwv_array_at(environment, index), "name", "env");
+    }
+}
+
 int handleContainerAction(int argc, char *argv[]) {
     if (strcmp(argv[2], "support-image") == 0) return handleContainerSupportImage(argc, argv);
     const char *action = argv[2];
     const char *identifier = "";
+    const bool deletes = strcmp(action, "delete") == 0;
     bool wait = false;
+    bool deleteData = false;
     for (int index = 3; index < argc; index += 1) {
         if (strcmp(argv[index], "--container") == 0 && index + 1 < argc) identifier = argv[++index];
-        else if (strcmp(argv[index], "--wait") == 0) wait = true;
+        else if (strcmp(argv[index], "--wait") == 0 && !deletes) wait = true;
+        else if (strcmp(argv[index], "--delete-data") == 0 && deletes) deleteData = true;
         else {
             fprintf(stderr, "Unknown argument: %s\n", argv[index]);
             return 1;
@@ -2998,6 +3336,23 @@ int handleContainerAction(int argc, char *argv[]) {
         return 1;
     }
     Buffer errorMessage;
+    if (strcmp(action, "describe") != 0) {
+        const ContainerOwnership ownership = containerOwnership(identifier, errorMessage);
+        if (ownership == ContainerOwnership::unregistered) {
+            assignCString(errorMessage, "No container is registered with that identifier.");
+        } else if (ownership == ContainerOwnership::external) {
+            assignCString(errorMessage, "This container is run outside Outer Shell. Use its container runtime instead.");
+        } else if (ownership == ContainerOwnership::outerShell && deletes && !deleteData) {
+            assignCString(errorMessage,
+                          "Deleting a container also deletes its volumes and saved settings, and its Dockerfile if that is "
+                          "in Outer Shell's own folder. Pass --delete-data to delete it.");
+        }
+        if (ownership != ContainerOwnership::outerShell || (deletes && !deleteData)) {
+            fprintf(stderr, "%s\n", errorMessage.data ? errorMessage.data : "The container operation failed.");
+            freeBuffer(errorMessage);
+            return 1;
+        }
+    }
     OrwvValue *snapshot = nullptr;
     int status = containerRequest(strcmp(action, "describe") == 0 ? "list" : action, identifier, nullptr, nullptr, &snapshot, errorMessage);
     if (status == 0 && wait) {
@@ -3039,6 +3394,7 @@ int handleContainerAction(int argc, char *argv[]) {
             }
             free(phase);
             const OrwvValue *definition = orwv_dictionary_get(workspace, "definition");
+            if (strcmp(action, "describe") == 0) printContainerConfiguration(workspace, definition);
             bool needsRebuild = false;
             if (orwv_get_bool(orwv_dictionary_get(definition, "needsRebuild"), &needsRebuild) && needsRebuild) {
                 puts("needs rebuild: yes");
@@ -3170,7 +3526,20 @@ int main(int argc, char *argv[]) {
         freeBuffer(apiError);
         return 1;
     }
+    if (!containerOptionsAllowed(request, apiError)) {
+        fprintf(stderr, "%s\n", apiError.data ? apiError.data : "The container registration failed.");
+        freeBuffer(apiError);
+        return 1;
+    }
+    if (request.messageType == kMessageContainerUpsertRequest && (request.containerFlags & kContainerSelfModifying) &&
+        request.buildContextPath[0]) {
+        fprintf(stderr,
+                "Warning: processes in this container will be able to modify %s and everything in it.\n",
+                request.buildContextPath);
+    }
+    if (configuresContainer(request) && request.containerSetMask == 0) return configureContainer(request);
     if (tryOuterctlApi(request, apiExitStatus, apiError)) {
+        if (apiExitStatus == 0 && configuresContainer(request)) apiExitStatus = configureContainer(request);
         freeBuffer(endpointHost);
         freeBuffer(endpointPath);
         freeBuffer(apiError);

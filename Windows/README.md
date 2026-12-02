@@ -531,7 +531,8 @@ CLI directly. Docker's internal WSL distributions are omitted from the WSL list.
 Managed containers support editing their Dockerfile, rebuilding, read-only or
 writable folder mounts, environment variables, and localhost port mappings.
 Rebuilds prepare the image and replacement container before stopping the old
-container; failed builds retain the existing container. The editor reports build
+container; failed builds retain the existing container. A stopped container stays
+stopped. The editor reports build
 failures and logs. Folder/port changes take effect after rebuilding. Definitions
 live in `containers/<id>/BuildContext`; runtime configuration is stored in ORWV binary
 archives outside the build context. Deletion removes the runtime container and

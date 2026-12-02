@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 umask 022
+if [ "$(/usr/bin/id -u)" != 0 ]; then
+    /usr/bin/printf '%s\n' "Outer Shell's support must start as root. Add 'USER root' to the end of the Dockerfile." >&2
+    exit 1
+fi
 /bin/mkdir -p /run/user/0 /root/.config/outerssh /var/lib/outershell/services \
     /var/lib/outershell/apps /etc/outershell/apps.d /root/.cache
 /bin/chmod 0700 /run/user/0 /root/.config/outerssh

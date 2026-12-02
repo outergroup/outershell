@@ -401,11 +401,11 @@ outerctl container upsert \
     --created-at-milliseconds 1787616000000 \
     --cpus 6 \
     --memory-mb 1536 \
-    --outershell-owns-runtime false
+    --outershell-owns-runtime true
 outerctl container list >"$build_dir/container.tsv"
 awk -F '\t' -v id="$container_id" '
     NR == 2 && $1 == id && $2 == "Science" && $3 == "docker" && $4 == "science-runtime" && $5 == "" &&
-        $6 == "0" && $7 == "0" && $8 == "0" && $9 == "6" && $10 == "1536" { found = 1 }
+        $6 == "1" && $7 == "0" && $8 == "0" && $9 == "6" && $10 == "1536" { found = 1 }
     END { exit !found }
 ' "$build_dir/container.tsv"
 

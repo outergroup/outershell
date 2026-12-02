@@ -739,8 +739,8 @@ outerctl container upsert \
   --container 54a0a9ae-71f2-4dfa-a69e-3b875ca20a0f \
   --name Science \
   --provider docker \
-  --runtime-name science \
   --build-context ~/projects/science-env \
+  --outershell-owns-runtime true \
   --self-modifying
 ```
 
@@ -758,7 +758,22 @@ only when Outer Shell owns the runtime).
                                   defaults to self-modifying, an external folder to sealed.
 --outershell-owns-runtime true|false
 --cpus N --memory-mb N --created-at-milliseconds N
+--mount HOST_FOLDER:/CONTAINER_FOLDER[:ro]   a folder to mount; repeatable
+--publish HOST_PORT:CONTAINER_PORT           a TCP port to publish on 127.0.0.1; repeatable
+--env NAME=VALUE | --env NAME                an environment variable; NAME alone copies it
+                                             from outerctl's environment; repeatable
+--clear-mounts --clear-ports --clear-env     empty that list
 ```
+
+Build context, CPU, memory, mount, port, and environment options apply only to a
+container whose runtime Outer Shell owns; `outerctl` refuses them for any other.
+Mounts, ports, and environment variables take effect at the next `rebuild`. Each of the three is a
+list: passing any `--mount` replaces all the mounts, and leaves the ports and
+environment alone. `outerctl container describe` prints the current mounts, ports,
+and environment variable names. A writable mount can't contain or be inside Outer
+Shell's own folders. These options are sent after the registration, as the
+`configure` operation of `containerRequest` (`messageType = 35`). If that fails,
+the registration remains.
 
 `--self-modifying` on an external folder prints a warning that processes in the
 container will be able to modify that folder. The daemon refuses a
@@ -797,6 +812,24 @@ only unregisters it; it never deletes a runtime container or a folder.
 ```text
 bytes 2..9: StringRef32 container identifier
 ```
+
+### `outerctl container start`, `stop`, `rebuild`, and `delete`
+
+```bash
+outerctl container start --container ID [--wait]
+outerctl container stop --container ID
+outerctl container rebuild --container ID [--wait]
+outerctl container delete --container ID --delete-data
+```
+
+These control a container whose runtime Outer Shell owns. `outerctl` refuses them
+for any other container, which is controlled with its own container runtime.
+`start` builds the container first if it has never been built. `rebuild` builds
+the image and replaces the container. A running container is started again, a
+stopped one stays stopped, and one that doesn't exist yet is started. `delete` deletes the container,
+its image, its volumes, its settings, and its registration. It deletes the build
+context only if that is Outer Shell's own folder. They use the operations of the
+same names in `containerRequest` (`messageType = 35`).
 
 ### `outerctl container support-image`
 

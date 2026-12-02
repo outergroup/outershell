@@ -16,6 +16,7 @@ RUN outerctl image add-app \
     [--working-directory /absolute/path] \
     [--icon-path /absolute/path/icon.png] \
     [--start manual|eager] \
+    [--needs-address] \
     (--socket-argument=OPTION | --tcp-port PORT) \
     -- /absolute/path/to/server [ARGUMENTS...]
 ```
@@ -26,7 +27,7 @@ Use exactly one transport:
   `OPTION=/run/user/0/org.outershell.image.ID` argument. Use this when the
   server can listen directly on a Unix socket.
 - `--tcp-port PORT` starts the declared server and publishes its loopback TCP
-  port through a Unix socket. The image must provide `bash` and `socat`.
+  port through a Unix socket. The image must provide `bash`, `curl`, and `socat`.
 
 By default (`--start manual`), the service starts the first time the user
 opens the app after the container starts. Use `--start eager` for a service
@@ -64,10 +65,13 @@ reachable just through the container's Unix socket or its loopback address. Don'
 use it for a server on a published TCP port, especially with the token disabled.
 
 Apps that check the browser's `Origin` instead need the exact address. Outer
-Shell starts every app with it in `OUTERSHELL_APP_ORIGIN`, for example
+Shell gives it to the app in `OUTERSHELL_APP_ORIGIN`, for example
 `http://f5yhe2lw….unix.outerssh.localhost`. The address is specific to the
 server and the container, so read it at startup rather than writing it into the
-Dockerfile. A start script can pass it to the app's allowed-origins setting
+Dockerfile. It's assigned by the Outer Shell that displays the container, so an
+app that starts with the container (`--start eager`) may start before it has one.
+Add `--needs-address` to an app that can't work without it: the app then waits for
+its address, and is restarted if the address changes. A start script can pass it to the app's allowed-origins setting
 before starting the app:
 
 ```dockerfile

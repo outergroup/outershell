@@ -4535,7 +4535,8 @@ static bool build_frontends_array_payload(const RegistryStore *database,
         const char *icon_source_path = record->icon_path;
         char endpoint_icon_path[PATH_MAX];
         if ((!icon_source_path || !icon_source_path[0]) &&
-            endpoint_icon_cached_path(record->external_socket_path && record->external_socket_path[0]
+            endpoint_icon_cached_path(record->external_socket_path && record->external_socket_path[0] &&
+                                      !outer_shell_loopback_port(record->external_socket_path)
                                           ? record->external_socket_path : record->socket_path,
                                       record->host,
                                       record->port,
@@ -8588,7 +8589,7 @@ static bool remove_managed_outerservice(const char *service_id,
 }
 
 static bool valid_external_socket_path(const char *path) {
-    return path && (path[0] == '/' ||
+    return path && (path[0] == '/' || outer_shell_loopback_port(path) ||
         (strncmp(path, "\\\\.\\pipe\\", 9) == 0 && path[9] && !strchr(path + 9, '/') &&
          !strchr(path + 9, '\r') && !strchr(path + 9, '\n')));
 }
@@ -9170,6 +9171,9 @@ static int outershelld_handle_outerctl(int argc, char **argv, StringBuilder *std
         return 1;
     }
     if (changed) mark_backend_event_changed();
+    if (changed && strcmp(resource, "app") == 0 && g_outer_service_manager) {
+        outer_service_manager_address_changed(g_outer_service_manager, backend);
+    }
     return 0;
 }
 
@@ -13588,7 +13592,8 @@ static bool api_append_file_openers_from_database(const RegistryStore *database,
         const char *endpoint_base = frontend->endpoint_kind == OUTERSHELLD_API_FRONTEND_ENDPOINT_UNIX
             ? socket_path
             : (frontend->url ? frontend->url : "");
-        if (frontend->external_socket_path && frontend->external_socket_path[0]) {
+        if (frontend->external_socket_path && frontend->external_socket_path[0] &&
+            !outer_shell_loopback_port(frontend->external_socket_path)) {
             response_socket_path = frontend->external_socket_path;
             endpoint_base = frontend->external_socket_path;
         }
@@ -15048,15 +15053,16 @@ static void run_api_reactor(int api_listener) {
     free(clients);
 }
 
-static char **outer_service_environment(void *context, const char *service_id) {
-    (void)context;
+/* Collects the browser origins of a service's endpoints. On a host, an endpoint's
+ * own socket is its address. In a container, the Outer Shell that displays it
+ * assigns the address, so an endpoint has none until then. */
+static bool service_origins(const char *service_id, StringBuilder *origins, size_t *count, bool *complete) {
     RegistryStore store;
     char error[256];
-    if (!service_id || !registry_store_open_user_readonly(&store, error, sizeof(error))) return NULL;
-    const char *relay_directory = getenv("OUTERSHELL_RELAY_DIRECTORY");
-    StringBuilder origins = {0};
-    size_t count = 0;
-    char first[512] = "";
+    *count = 0;
+    *complete = false;
+    if (!service_id || !registry_store_open_user_readonly(&store, error, sizeof(error))) return false;
+    *complete = true;
     for (size_t index = 0; index < store.frontend_count; index++) {
         const RegistryFrontendRecord *frontend = &store.frontends[index];
         if (!frontend->service_id || strcmp(frontend->service_id, service_id) != 0 ||
@@ -15064,28 +15070,41 @@ static char **outer_service_environment(void *context, const char *service_id) {
             !frontend->socket_path || frontend->socket_path[0] != '/') {
             continue;
         }
-        char relay[PATH_MAX];
-        const char *path = frontend->socket_path;
-        if (relay_directory && relay_directory[0] == '/' &&
-            outer_shell_container_relay_path(relay_directory, frontend->socket_path, relay, sizeof(relay))) {
-            path = relay;
-        } else if (frontend->external_socket_path && frontend->external_socket_path[0] == '/') {
-            path = frontend->external_socket_path;
-        }
+        const char *address = frontend->external_socket_path && frontend->external_socket_path[0]
+            ? frontend->external_socket_path
+            : (g_container_guest ? "" : frontend->socket_path);
         char origin[512];
-        if (!outer_shell_unix_socket_origin(path,
-                                            frontend->endpoint_scheme == OUTERSHELLD_API_FRONTEND_SCHEME_HTTPS,
-                                            origin,
-                                            sizeof(origin)) ||
-            (origins.data && strstr(origins.data, origin))) {
+        if (!outer_shell_address_origin(address,
+                                        frontend->endpoint_scheme == OUTERSHELLD_API_FRONTEND_SCHEME_HTTPS,
+                                        origin,
+                                        sizeof(origin))) {
+            *complete = false;
             continue;
         }
-        if (count++) sb_append(&origins, " ");
-        sb_append(&origins, origin);
-        if (count == 1) snprintf(first, sizeof(first), "%s", origin);
+        if (origins->data && strstr(origins->data, origin)) continue;
+        if ((*count)++) sb_append(origins, " ");
+        sb_append(origins, origin);
     }
     registry_store_free(&store);
-    if (!count || !origins.data) {
+    return true;
+}
+
+static char *outer_service_address(void *context, const char *service_id) {
+    (void)context;
+    StringBuilder origins = {0};
+    size_t count = 0;
+    bool complete = false;
+    if (service_origins(service_id, &origins, &count, &complete) && complete && count) return origins.data;
+    free(origins.data);
+    return NULL;
+}
+
+static char **outer_service_environment(void *context, const char *service_id) {
+    (void)context;
+    StringBuilder origins = {0};
+    size_t count = 0;
+    bool complete = false;
+    if (!service_origins(service_id, &origins, &count, &complete) || !count || !origins.data) {
         free(origins.data);
         return NULL;
     }
@@ -15094,9 +15113,9 @@ static char **outer_service_environment(void *context, const char *service_id) {
     if (values) values[0] = malloc(plural_length);
     if (values && values[0]) snprintf(values[0], plural_length, "OUTERSHELL_APP_ORIGINS=%s", origins.data);
     if (values && values[0] && count == 1) {
-        size_t length = strlen("OUTERSHELL_APP_ORIGIN=") + strlen(first) + 1;
+        size_t length = strlen("OUTERSHELL_APP_ORIGIN=") + origins.length + 1;
         values[1] = malloc(length);
-        if (values[1]) snprintf(values[1], length, "OUTERSHELL_APP_ORIGIN=%s", first);
+        if (values[1]) snprintf(values[1], length, "OUTERSHELL_APP_ORIGIN=%s", origins.data);
     }
     free(origins.data);
     if (values && !values[0]) {
@@ -15190,7 +15209,9 @@ int OuterShelldMain(int argc, char **argv) {
             .event_callback = outer_service_event,
             .event_context = NULL,
             .environment_callback = outer_service_environment,
-            .environment_context = NULL
+            .environment_context = NULL,
+            .address_callback = outer_service_address,
+            .address_context = NULL
         };
         g_outer_service_manager = outer_service_manager_create(&options, manager_error, sizeof(manager_error));
         if (!g_outer_service_manager) {

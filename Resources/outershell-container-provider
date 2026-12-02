@@ -32,10 +32,7 @@ SUPPORT_LINE = "COPY --from=outershell/support /outershell-rootfs/ /"
 SUPPORT_CONTEXT_LABEL = "org.outershell.support-context"
 CONTAINER_INIT = "/usr/local/bin/outershell-container-init"
 CONTAINER_STOP_TIMEOUT_SECONDS = "30"
-CONTAINER_ENVIRONMENT = [
-    "XDG_RUNTIME_DIR=/run/user/0",
-    "OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api",
-]
+ENTRYPOINT_LINE = 'ENTRYPOINT ["' + CONTAINER_INIT + '"]'
 LEGACY_BASE_IMAGE_PREFIX = "outershell/container-base:"
 LEGACY_BOOTSTRAP_COPY = "COPY --chmod=0755 .outershell/bootstrap/ /tmp/outershell-bootstrap/"
 LEGACY_BOOTSTRAP_RUN = "RUN /tmp/outershell-bootstrap/install.sh && rm -rf /tmp/outershell-bootstrap"
@@ -84,7 +81,7 @@ CONTAINER_OPERATIONS = (
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage", "configure",
 )
 CONTAINER_LIST_ROW_SIZE = 64
 CONTAINER_OWNS_RUNTIME = 0x01
@@ -865,8 +862,17 @@ def docker_state(container_id):
     return "running" if result.stdout.strip() == "running" else "stopped"
 
 
+def container_stays_stopped(container_id):
+    """Whether a rebuild should leave the container stopped. One that Docker is restarting counts as running."""
+    result = docker([
+        "container", "inspect", "--format", "{{.State.Status}}",
+        container_name(container_id),
+    ])
+    return result.returncode == 0 and result.stdout.strip() not in ("running", "restarting")
+
+
 def default_dockerfile(base_image=DEFAULT_BASE_IMAGE):
-    return f"FROM {base_image}\n{SUPPORT_LINE}\n"
+    return f"FROM {base_image}\n{SUPPORT_LINE}\n{ENTRYPOINT_LINE}\n"
 
 
 def default_configuration():
@@ -940,9 +946,52 @@ def upgraded_dockerfile(contents):
     return "".join(lines)
 
 
+def missing_support_lines(contents):
+    """The lines a Dockerfile that copies in Outer Shell's support still needs to start it."""
+    stages = {}
+    stage = {"support": False, "entrypoint": None, "user": ""}
+    continued = False
+    heredocs = []
+    for line in contents.splitlines():
+        stripped = line.strip()
+        if heredocs:
+            if stripped == heredocs[0]:
+                heredocs.pop(0)
+            continue
+        if not stripped or stripped.startswith("#"):
+            continue
+        continuation, continued = continued, stripped.endswith("\\")
+        fields = stripped.split()
+        instruction = "" if continuation else fields[0].upper()
+        if continuation or instruction in ("RUN", "COPY", "ADD"):
+            heredocs = re.findall(r"""(?<!<)<<-?["']?([A-Za-z_][A-Za-z0-9_]*)""", stripped)
+        if instruction == "FROM":
+            names = [field for field in fields[1:] if not field.startswith("--")]
+            base = stages.get(names[0].lower() if names else "")
+            stage = dict(base) if base else {"support": False, "entrypoint": None, "user": ""}
+            if len(names) >= 3 and names[1].upper() == "AS":
+                stages[names[2].lower()] = stage
+        elif instruction == "COPY" and re.match(r"--from=outershell/support(:|$)", next(
+                (field for field in fields if field.startswith("--from=")), "")):
+            stage["support"] = True
+        elif instruction == "ENTRYPOINT":
+            stage["entrypoint"] = stripped
+        elif instruction == "USER" and len(fields) > 1:
+            stage["user"] = fields[1].split(":")[0]
+    if not stage["support"] or (stage["entrypoint"] and CONTAINER_INIT not in stage["entrypoint"]):
+        return []
+    lines = [] if stage["user"] in ("", "root", "0") or "$" in stage["user"] else ["USER root"]
+    return lines if stage["entrypoint"] else lines + [ENTRYPOINT_LINE]
+
+
 def upgrade_definition(container_id, configuration):
     contents = read_dockerfile(container_id)
     upgraded = upgraded_dockerfile(contents)
+    missing = missing_support_lines(upgraded)
+    if missing and ENTRYPOINT_LINE in missing and not CONTAINER_BUILD_CONTEXTS.get(container_id):
+        upgraded += ("" if upgraded.endswith("\n") else "\n") + "\n".join(missing) + "\n"
+    elif missing:
+        raise ValueError("To start Outer Shell's support, add this to the end of the Dockerfile:\n" + "\n".join(missing))
     if upgraded != contents:
         write_dockerfile(container_id, upgraded)
     if configuration.get("baseImage", "").startswith(LEGACY_BASE_IMAGE_PREFIX):
@@ -1195,11 +1244,7 @@ def create_runtime_container(container_id):
     if settings["useInit"]:
         arguments.append("--init")
     arguments += ["--stop-timeout", CONTAINER_STOP_TIMEOUT_SECONDS]
-    arguments += ["--network", settings["networkMode"], "--restart", settings["restartPolicy"],
-                  "--entrypoint", CONTAINER_INIT, "--user", "0"]
-    for variable in CONTAINER_ENVIRONMENT:
-        arguments += ["--env", variable]
-    arguments += ["--env", f"OUTERSHELL_RELAY_DIRECTORY={relay_directory(container_id)}"]
+    arguments += ["--network", settings["networkMode"], "--restart", settings["restartPolicy"]]
     with Records() as records:
         record = find_record(records.values, container_id)
         cpus = record.get("cpus", DEFAULT_CPUS)
@@ -1225,7 +1270,7 @@ def create_runtime_container(container_id):
     for variable in configuration.get("environment", []):
         arguments += ["--env", f"{variable['name']}={variable['value']}"]
     for port in configuration.get("publishedPorts", []):
-        arguments += ["--publish", f"{port['hostPort']}:{port['containerPort']}"]
+        arguments += ["--publish", f"127.0.0.1:{port['hostPort']}:{port['containerPort']}/tcp"]
     arguments.append(image_name(container_id))
     docker(arguments, check=True)
 
@@ -1428,11 +1473,13 @@ def rebuild(container_id):
         set_build_progress(container_id, "replacing", "Replacing the container…",
                            log_path.read_text())
         reconcile_image_volumes(container_id)
+        start = not container_stays_stopped(container_id)
         remove_runtime_container(container_id)
         create_runtime_container(container_id)
         if legacy_build_context_directory(container_id).is_symlink():
             legacy_build_context_directory(container_id).unlink()
-        start_and_check_runtime(container_id)
+        if start:
+            start_and_check_runtime(container_id)
         mark_realized(container_id)
         update_record(container_id, transientState=None, buildProgress=None, lastError="")
     except Exception as error:
@@ -1465,6 +1512,10 @@ def start_and_check_runtime(container_id):
         probe = docker(["exec", "--user", "0", name, "/bin/sh", "-c",
                         'i=0; while [ "$i" -lt 150 ]; do i=$((i + 1)); [ -S /run/user/0/outershelld-api ] && exit 0; sleep 0.1; done; exit 1'])
         if probe.returncode == 0:
+            try:
+                assign_addresses_after_start(container_id)
+            except Exception as error:
+                print(f"Could not assign addresses to the apps of {container_id}: {error}", file=sys.stderr)
             return
     logs = docker(["logs", "--tail", "40", name])
     detail = (logs.stdout + logs.stderr).strip()
@@ -1596,6 +1647,49 @@ def operation_update_configuration(request):
     for key in ("networkMode", "useInit", "restartPolicy"):
         if key in request:
             configuration[key] = request[key]
+    save_configuration(container_id, configuration)
+
+
+def operation_configure(request):
+    """Replaces only the lists that the request includes."""
+    container_id = request["workspaceID"]
+    with Records() as records:
+        require_managed_container(find_record(records.values, container_id))
+    configuration = load_configuration(container_id)
+    if "mounts" in request:
+        previous = {mount["guestPath"]: mount for mount in configuration["mounts"]}
+        mounts = []
+        for mount in request["mounts"]:
+            host, guest = mount["hostPath"], mount["guestPath"]
+            if (not os.path.isabs(host) or not os.path.isdir(host) or not guest.startswith("/")
+                    or any(character in host + guest for character in ',"\r\n') or ":" in guest
+                    or guest in ("/", "/var/lib/outershell/project")
+                    or any(guest == other["guestPath"] for other in mounts)):
+                raise ValueError("Each mounted folder needs an existing local folder and a unique absolute container path.")
+            if not mount["isReadOnly"]:
+                require_unprotected_path(pathlib.Path(host), "A writable folder mount")
+            existing = previous.get(guest, {})
+            same_folder = existing.get("hostPath") == host
+            mounts.append({
+                "id": existing.get("id") or str(uuid.uuid4()),
+                "name": existing.get("name") if same_folder else os.path.basename(host) or "Folder",
+                "hostPath": host,
+                "guestPath": guest,
+                "isReadOnly": bool(mount["isReadOnly"]),
+            })
+        configuration["mounts"] = mounts
+    if "environment" in request:
+        names = [variable["name"] for variable in request["environment"]]
+        if (len(set(names)) != len(names) or not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) for name in names)
+                or any("\0" in variable["value"] for variable in request["environment"])):
+            raise ValueError("Environment variable names must be unique shell identifiers.")
+        configuration["environment"] = request["environment"]
+    if "publishedPorts" in request:
+        ports = request["publishedPorts"]
+        if (len({port["hostPort"] for port in ports}) != len(ports)
+                or not all(1 <= port[key] <= 65535 for port in ports for key in ("hostPort", "containerPort"))):
+            raise ValueError("Published ports need a unique host port and values from 1 through 65535.")
+        configuration["publishedPorts"] = ports
     save_configuration(container_id, configuration)
 
 
@@ -2279,6 +2373,10 @@ def operation_control_app(request):
     operation = request["operation"]
     verb = {"startApp": "start", "stopApp": "stop", "restartApp": "restart"}[operation]
     service_id = request.get("serviceID", "")
+    if verb != "stop":
+        container_id = request["workspaceID"]
+        apps = app_snapshots(container_id, load_configuration(container_id)) or []
+        assign_addresses(container_id, [app for app in apps if app["serviceID"] == service_id])
     form = urllib.parse.urlencode({
         "serviceID": service_id,
         "operation": verb,
@@ -2481,6 +2579,35 @@ def stop_relays(container_id):
     shutil.rmtree(directory, ignore_errors=True)
 
 
+def assign_addresses(container_id, apps):
+    """Tells a container the addresses of its apps, so that they can know them when they start."""
+    for app in apps:
+        port = app.get("publishedPort")
+        address = f"tcp://127.0.0.1:{port}" if port else str(relay_path(container_id, app["socketPath"]))
+        if app.get("externalSocketPath") == address:
+            continue
+        result = container_exec(container_id, [
+            "/usr/local/bin/outerctl", "app", "upsert",
+            "--backend", app["serviceID"], "--frontend-id", app["frontendID"],
+            "--external-socket-path", address,
+        ])
+        if result.returncode != 0:
+            print(f"Could not assign an address to {app['serviceID']}: {result.stderr.strip()}", file=sys.stderr)
+
+
+def assign_addresses_after_start(container_id):
+    """Assigns addresses once a container that just started has registered the apps in its image."""
+    configuration = load_configuration(container_id)
+    for _ in range(20):
+        declared = {name[:-3] for name in container_exec(
+            container_id, ["/bin/ls", "/etc/outershell/apps.d"]).stdout.split() if name.endswith(".sh")}
+        apps = app_snapshots(container_id, configuration) or []
+        assign_addresses(container_id, apps)
+        if declared <= {app["serviceID"] for app in apps}:
+            return
+        time.sleep(0.25)
+
+
 def ensure_relay(container_id, inner_path):
     published = relay_path(container_id, inner_path)
     pid_path = published.with_suffix(".pid")
@@ -2680,21 +2807,17 @@ def workspace_dictionary(record, overview=False):
             discovered = None
         if discovered is not None:
             update_cached_apps(record, discovered)
+            assign_addresses(container_id, discovered)
             for app in discovered:
                 if app["isRunning"]:
                     try:
                         if container_exec(container_id, ["/usr/bin/test", "-S", app["socketPath"]]).returncode != 0:
                             raise RuntimeError("The app socket is not available yet.")
-                        published = ensure_relay(container_id, app["socketPath"])
-                        if app.get("externalSocketPath") != published:
-                            container_exec(container_id, [
-                                "/usr/local/bin/outerctl", "app", "upsert",
-                                "--backend", app["serviceID"], "--frontend-id", app["frontendID"],
-                                "--external-socket-path", published,
-                            ], check=True)
-                        app["externalSocketPath"] = published
+                        app["externalSocketPath"] = ensure_relay(container_id, app["socketPath"])
                     except Exception:
                         app["externalSocketPath"] = ""
+                elif not str(app.get("externalSocketPath") or "").startswith("/"):
+                    app["externalSocketPath"] = ""
             apps = discovered
         try:
             commands = command_snapshots(container_id)
@@ -3024,7 +3147,7 @@ def handle_container_message(message):
 def handle_request(request):
     operation = request.get("operation")
     request_id = request.get("requestID") or str(uuid.uuid4())
-    include_state = operation not in ("publishSocket", "appLogs", "supportImage")
+    include_state = operation not in ("publishSocket", "appLogs", "supportImage", "configure")
     try:
         if "workspaceID" in request:
             request["workspaceID"] = canonical_container_id(request["workspaceID"])
@@ -3050,6 +3173,8 @@ def handle_request(request):
             operation_update_dockerfile(request)
         elif operation == "updateContainerConfiguration":
             operation_update_configuration(request)
+        elif operation == "configure":
+            operation_configure(request)
         elif operation == "updateResources":
             extra = operation_update_resources(request)
         elif operation == "rebuild":

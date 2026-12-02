@@ -91,12 +91,7 @@ private let legacyBootstrapCopyLine = "COPY --chmod=0755 .outershell/bootstrap/ 
 private let legacyBootstrapRunLine = "RUN /tmp/outershell-bootstrap/install.sh && rm -rf /tmp/outershell-bootstrap"
 private let containerInitPath = "/usr/local/bin/outershell-container-init"
 private let containerStopTimeoutSeconds = "30"
-private let containerRuntimeArguments = [
-    "--entrypoint", containerInitPath,
-    "--user", "0",
-    "--env", "XDG_RUNTIME_DIR=/run/user/0",
-    "--env", "OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api"
-]
+private let containerEntrypointLine = "ENTRYPOINT [\"\(containerInitPath)\"]"
 private let containerTransferMagic = Data([0x4f, 0x53, 0x43, 0x54])
 private let containerTransferVersion: UInt16 = 1
 private let containerTransferRead: UInt16 = 1
@@ -112,7 +107,7 @@ private let containerOperations = [
     "create", "duplicate", "changeRuntime", "rename", "start", "stop", "restart", "delete",
     "mountFolder", "unmountFolder", "chooseFolder", "updateDockerfile", "updateContainerConfiguration",
     "updateResources", "rebuild", "startApp", "stopApp", "restartApp", "appLogs", "publishSocket",
-    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage",
+    "prepareShare", "beginImport", "cancelImport", "finishImport", "supportImage", "configure",
 ]
 
 private struct SafeSpaceRecord: Codable {
@@ -367,6 +362,7 @@ final class SafeSpaceManager: @unchecked Sendable {
     private var cachedApps: [UUID: [SafeSpaceCachedApp]] = [:]
     private var publishedForwards: [String: SafeSpaceSocketRelayForward] = [:]
     private let configurationLock = NSRecursiveLock()
+    private let recordUpdateLock = NSLock()
     private var endpointPublicationFailures = SafeSpaceEndpointPublicationFailures()
     private var socketPublications: [String: Task<String, Error>] = [:]
     private var transientStates: [UUID: String] = [:]
@@ -658,7 +654,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             if operationChangesMenuBarState(operation) {
                 notifyOuterShellSafeSpacesChanged()
             }
-            if operation == "supportImage" ||
+            if operation == "supportImage" || operation == "configure" ||
                 (operation == "appLogs" && request["includeWorkspaceSnapshot"] as? Bool == false) {
                 return (200, containerResponseMessage(result: extra))
             }
@@ -970,6 +966,8 @@ final class SafeSpaceManager: @unchecked Sendable {
         case "updateContainerConfiguration":
             try requireManagedContainer(try record(from: request))
             return try updateContainerConfiguration(request)
+        case "configure":
+            try configure(request)
         case "updateResources":
             try requireManagedContainer(try record(from: request))
             return try updateResources(request)
@@ -1666,7 +1664,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             records.append(record)
             transientStates[record.id] = "creating"
         }
-        try saveRecords()
+        try saveRecord(record)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
@@ -1730,7 +1728,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             records.append(duplicate)
             transientStates[duplicate.id] = "creating"
         }
-        try saveRecords()
+        try saveRecord(duplicate)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
@@ -2169,7 +2167,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             records.append(record)
             transientStates[record.id] = "creating"
         }
-        try saveRecords()
+        try saveRecord(record)
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
@@ -2353,14 +2351,8 @@ final class SafeSpaceManager: @unchecked Sendable {
                 detail: "Saving the new container runtime",
                 for: source.id
             )
-            lock.withSafeSpaceLock {
-                guard let index = records.firstIndex(where: { $0.id == source.id }) else {
-                    return
-                }
-                records[index].runtimeProviderID = provider.rawValue
-            }
             providerWasChanged = true
-            try saveRecords()
+            try updateRecord(source.id) { $0.runtimeProviderID = provider.rawValue }
             try markRealized(for: target)
             _ = lock.withSafeSpaceLock {
                 cachedCommandIcons.removeValue(forKey: source.id)
@@ -2382,13 +2374,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             }
         } catch {
             if providerWasChanged {
-                lock.withSafeSpaceLock {
-                    guard let index = records.firstIndex(where: { $0.id == source.id }) else {
-                        return
-                    }
-                    records[index].runtimeProviderID = source.runtimeProviderID
-                }
-                try? saveRecords()
+                _ = try? updateRecord(source.id) { $0.runtimeProviderID = source.runtimeProviderID }
             }
             if targetWasCreated || !transferredItems.isEmpty {
                 _ = try? removeRuntimeContainer(target, force: true)
@@ -2407,7 +2393,8 @@ final class SafeSpaceManager: @unchecked Sendable {
     }
 
     private func createRuntimeContainer(_ record: SafeSpaceRecord,
-                                        imageReference: String) throws {
+                                        imageReference: String,
+                                        start: Bool = true) throws {
         containerBaseImageLock.lock()
         defer { containerBaseImageLock.unlock() }
         _ = lock.withSafeSpaceLock {
@@ -2415,10 +2402,10 @@ final class SafeSpaceManager: @unchecked Sendable {
         }
         switch runtimeProvider(for: record) {
         case .appleContainer:
-            try createAppleContainer(record, imageReference: imageReference)
+            try createAppleContainer(record, imageReference: imageReference, start: start)
             scheduleAppleImageCleanup()
         case .docker:
-            try createDockerContainer(record, imageReference: imageReference)
+            try createDockerContainer(record, imageReference: imageReference, start: start)
         }
     }
 
@@ -2429,7 +2416,8 @@ final class SafeSpaceManager: @unchecked Sendable {
     }
 
     private func createAppleContainer(_ record: SafeSpaceRecord,
-                                      imageReference: String) throws {
+                                      imageReference: String,
+                                      start: Bool) throws {
         try createManagedDirectories(for: record)
         let configuration = try configuration(for: record)
         var arguments = [
@@ -2438,7 +2426,6 @@ final class SafeSpaceManager: @unchecked Sendable {
             "--cpus", String(runnableResources(record).cpus),
             "--memory", "\(runnableResources(record).memoryInMB)M",
             "--init",
-        ] + containerRuntimeArguments + [
             "--label", "org.outershell.container-id=\(record.id.uuidString)"
         ]
         if recordIsSelfModifying(record) {
@@ -2464,7 +2451,6 @@ final class SafeSpaceManager: @unchecked Sendable {
                 "--mount", try persistentMount(record, item: item) + ",target=" + item.guestPath
             ])
         }
-        arguments.append(contentsOf: ["--env", "OUTERSHELL_RELAY_DIRECTORY=\(relayDirectory(record.id).path)"])
         for variable in configuration.environment ?? [] {
             arguments.append(contentsOf: [
                 "--env", "\(variable.name)=\(variable.value)"
@@ -2478,12 +2464,15 @@ final class SafeSpaceManager: @unchecked Sendable {
         arguments.append(imageReference)
         let result = try runContainer(arguments)
         try requireSuccess(result, action: "create the container")
+        guard start else { return }
         try requireSuccess(try runContainer(["start", containerName(record.id)]),
                            action: "start the container")
+        assignAddressesAfterStart(record)
     }
 
     private func createDockerContainer(_ record: SafeSpaceRecord,
-                                       imageReference: String) throws {
+                                       imageReference: String,
+                                      start: Bool) throws {
         try createManagedDirectories(for: record)
         let configuration = try configuration(for: record)
         var arguments = [
@@ -2493,7 +2482,6 @@ final class SafeSpaceManager: @unchecked Sendable {
             "--memory", "\(runnableResources(record).memoryInMB)m",
             "--init",
             "--stop-timeout", containerStopTimeoutSeconds,
-        ] + containerRuntimeArguments + [
             "--label", "org.outershell.container-id=\(record.id.uuidString)"
         ]
         if recordIsSelfModifying(record) {
@@ -2518,7 +2506,6 @@ final class SafeSpaceManager: @unchecked Sendable {
                 "--mount", try persistentMount(record, item: item) + ",target=" + item.guestPath
             ])
         }
-        arguments.append(contentsOf: ["--env", "OUTERSHELL_RELAY_DIRECTORY=\(relayDirectory(record.id).path)"])
         for variable in configuration.environment ?? [] {
             arguments.append(contentsOf: ["--env", "\(variable.name)=\(variable.value)"])
         }
@@ -2529,10 +2516,12 @@ final class SafeSpaceManager: @unchecked Sendable {
         }
         arguments.append(imageReference)
         try requireSuccess(try runDocker(arguments), action: "create the Docker container")
+        guard start else { return }
         try requireSuccess(
             try runDocker(["start", containerName(record.id)]),
             action: "start the Docker container"
         )
+        assignAddressesAfterStart(record)
     }
 
     private func recreateContainer(_ record: SafeSpaceRecord,
@@ -2586,13 +2575,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         guard !name.isEmpty else {
             throw SafeSpaceManagerError.invalidRequest
         }
-        lock.withSafeSpaceLock {
-            guard let index = records.firstIndex(where: { $0.id == selected.id }) else {
-                return
-            }
-            records[index].name = name
-        }
-        try saveRecords()
+        try updateRecord(selected.id) { $0.name = name }
     }
 
     private func start(_ record: SafeSpaceRecord) async throws {
@@ -2644,6 +2627,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         } else {
             try requireSuccess(try runRuntime(record, ["start", containerName(record.id)]),
                                action: "start the container")
+            assignAddressesAfterStart(record)
         }
         setTransientState(nil, for: record.id)
     }
@@ -2943,6 +2927,9 @@ final class SafeSpaceManager: @unchecked Sendable {
         default:
             verb = "restart"
         }
+        if verb != "stop", let snapshots = try? await appSnapshots(for: selected) {
+            assignAddresses(snapshots.filter { $0.serviceID == serviceID }, in: selected)
+        }
         let body = "serviceID=\(formEncoded(serviceID))" +
             "&operation=\(formEncoded(verb))&scope=user"
         let response = try await safeSpaceUIAPIRequest(
@@ -3187,6 +3174,38 @@ final class SafeSpaceManager: @unchecked Sendable {
         return [:]
     }
 
+    /// Replaces only the lists that the request includes.
+    private func configure(_ request: [String: Any]) throws {
+        let selected = try record(from: request)
+        try requireManagedContainer(selected)
+        configurationLock.lock()
+        defer { configurationLock.unlock() }
+        var value = try configuration(for: selected)
+        if let mounts = request["mounts"] as? [[String: Any]] {
+            value.realizedMounts = value.realizedMounts ?? value.mounts ?? []
+            let previous = value.mounts ?? []
+            value.mounts = try configurationMounts(mounts.map { mount in
+                let existing = previous.first { $0.guestPath == mount["guestPath"] as? String }
+                let hostPath = mount["hostPath"] as? String ?? ""
+                let name = existing?.hostPath == hostPath
+                    ? existing?.name : URL(fileURLWithPath: hostPath).lastPathComponent
+                return mount.merging([
+                    "id": (existing?.id ?? UUID()).uuidString,
+                    "name": name ?? "Folder"
+                ]) { _, new in new }
+            })
+        }
+        if let environment = request["environment"] {
+            value.realizedEnvironment = value.realizedEnvironment ?? value.environment ?? []
+            value.environment = try configurationEnvironment(environment)
+        }
+        if let publishedPorts = request["publishedPorts"] {
+            value.realizedPublishedPorts = value.realizedPublishedPorts ?? value.publishedPorts ?? []
+            value.publishedPorts = try configurationPublishedPorts(publishedPorts)
+        }
+        try saveConfiguration(value, for: selected)
+    }
+
     private func updateResources(_ request: [String: Any]) throws -> [String: Any] {
         let selected = try record(from: request)
         let provider = runtimeProvider(for: selected)
@@ -3204,15 +3223,10 @@ final class SafeSpaceManager: @unchecked Sendable {
             value.realizedMemoryInMB = selected.memoryInMB
             try saveConfiguration(value, for: selected)
         }
-        var updated = selected
-        updated.cpus = resources.cpus
-        updated.memoryInMB = resources.memoryInMB
-        lock.withSafeSpaceLock {
-            if let index = records.firstIndex(where: { $0.id == selected.id }) {
-                records[index] = updated
-            }
+        let updated = try updateRecord(selected.id) {
+            $0.cpus = resources.cpus
+            $0.memoryInMB = resources.memoryInMB
         }
-        try saveRecords()
         guard provider == .docker, try runtimeState(updated) != "absent" else {
             return ["resourcesApplied": false]
         }
@@ -3378,10 +3392,10 @@ final class SafeSpaceManager: @unchecked Sendable {
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.rebuild(selected, configuration: value)
+                let started = try await self.rebuild(selected, configuration: value)
                 self.finishBuild(
                     phase: "complete",
-                    detail: "Container rebuilt. Apps are ready to use.",
+                    detail: started ? "Container rebuilt. Apps are ready to use." : "Container rebuilt. It is still stopped.",
                     for: selected.id
                 )
             } catch {
@@ -3395,8 +3409,9 @@ final class SafeSpaceManager: @unchecked Sendable {
         return [:]
     }
 
+    /// Returns whether the rebuilt container was started. A stopped container stays stopped.
     private func rebuild(_ selected: SafeSpaceRecord,
-                         configuration value: SafeSpaceConfiguration) async throws -> [String: Any] {
+                         configuration value: SafeSpaceConfiguration) async throws -> Bool {
         try saveConfiguration(value, for: selected)
         let imageReference = containerImageReference(selected.id)
         let result = try runContainerBuild(selected, imageReference: imageReference)
@@ -3407,14 +3422,15 @@ final class SafeSpaceManager: @unchecked Sendable {
             detail: "Replacing the previous container",
             for: selected.id
         )
+        let start = try runtimeState(selected) != "stopped"
         closePublishedForwards(selected.id)
         try removeRuntimeContainerForReplacement(selected)
         updateBuildProgressPhase(
             "starting",
-            detail: "Starting the rebuilt container",
+            detail: start ? "Starting the rebuilt container" : "Creating the rebuilt container",
             for: selected.id
         )
-        try createRuntimeContainer(selected, imageReference: imageReference)
+        try createRuntimeContainer(selected, imageReference: imageReference, start: start)
         _ = lock.withSafeSpaceLock {
             cachedCommandIcons.removeValue(forKey: selected.id)
         }
@@ -3424,7 +3440,7 @@ final class SafeSpaceManager: @unchecked Sendable {
             for: selected.id
         )
         try markRealized(for: selected)
-        return [:]
+        return start
     }
 
     private func removeRuntimeContainerForReplacement(_ record: SafeSpaceRecord) throws {
@@ -3729,11 +3745,22 @@ final class SafeSpaceManager: @unchecked Sendable {
         lock.withSafeSpaceLock {
             endpointPublicationFailures.retain(activeKeys, prefix: prefix)
         }
+        assignAddresses(snapshots, in: record)
         var result: [SafeSpaceAppSnapshot] = []
         result.reserveCapacity(snapshots.count)
         for snapshot in snapshots {
             if !snapshot.isRunning || snapshot.publishedPort != nil {
-                result.append(snapshot)
+                result.append(SafeSpaceAppSnapshot(
+                    frontendID: snapshot.frontendID,
+                    serviceID: snapshot.serviceID,
+                    displayName: snapshot.displayName,
+                    socketPath: snapshot.socketPath,
+                    externalSocketPath: snapshot.externalSocketPath.hasPrefix("/") ? snapshot.externalSocketPath : "",
+                    url: snapshot.url,
+                    iconPath: snapshot.iconPath,
+                    isRunning: snapshot.isRunning,
+                    publishedPort: snapshot.publishedPort
+                ))
                 continue
             }
             do {
@@ -3743,11 +3770,6 @@ final class SafeSpaceManager: @unchecked Sendable {
                 )
                 let path = appPathAndQuery(snapshot.url, socketPath: snapshot.socketPath)
                 let externalURL = "http+unix://\(formEncoded(publishedPath))\(path)"
-                if snapshot.externalSocketPath != publishedPath {
-                    try updateExternalAppEndpoint(snapshot,
-                                                  externalSocketPath: publishedPath,
-                                                  in: record)
-                }
                 let recovered = lock.withSafeSpaceLock {
                     endpointPublicationFailures.recover(prefix + snapshot.socketPath)
                 }
@@ -3793,11 +3815,48 @@ final class SafeSpaceManager: @unchecked Sendable {
         return result
     }
 
-    private func updateExternalAppEndpoint(_ snapshot: SafeSpaceAppSnapshot,
-                                           externalSocketPath: String,
-                                           in record: SafeSpaceRecord) throws {
+    /// The address that a container's app is opened at, which doesn't depend on it running.
+    private func assignedAddress(of snapshot: SafeSpaceAppSnapshot, in record: SafeSpaceRecord) -> String {
+        snapshot.publishedPort.map { "tcp://127.0.0.1:\($0)" }
+            ?? relaySocketPath(record.id, socketPath: snapshot.socketPath)
+    }
+
+    /// Tells a container the addresses of its apps, so that they can know them when they start.
+    private func assignAddresses(_ snapshots: [SafeSpaceAppSnapshot], in record: SafeSpaceRecord) {
+        for snapshot in snapshots where snapshot.externalSocketPath != assignedAddress(of: snapshot, in: record) {
+            do {
+                try assignAddress(assignedAddress(of: snapshot, in: record), to: snapshot, in: record)
+            } catch {
+                NSLog("Could not assign an address to %@ in container %@: %@",
+                      snapshot.serviceID, record.name, error.localizedDescription)
+            }
+        }
+    }
+
+    /// Assigns addresses once a container that just started has registered the apps in its image.
+    private func assignAddressesAfterStart(_ record: SafeSpaceRecord) {
+        Task.detached(priority: .utility) { [weak self] in
+            for _ in 0..<20 {
+                guard let self, (try? self.runtimeState(record)) == "running" else { return }
+                if let declared = try? self.runRuntime(record, [
+                    "exec", "--user", "0", self.containerName(record.id), "/bin/ls", "/etc/outershell/apps.d"
+                ]), let snapshots = try? await self.appSnapshots(for: record) {
+                    self.assignAddresses(snapshots, in: record)
+                    let registered = Set(snapshots.map(\.serviceID))
+                    let missing = declared.stdout.split(whereSeparator: \.isNewline)
+                        .filter { $0.hasSuffix(".sh") && !registered.contains(String($0.dropLast(3))) }
+                    if missing.isEmpty { return }
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func assignAddress(_ address: String,
+                               to snapshot: SafeSpaceAppSnapshot,
+                               in record: SafeSpaceRecord) throws {
         let identity = try runtimeIdentity(for: record)
-        var arguments = [
+        let update = try runRuntime(record, [
             "exec", "--user", identity.user, containerName(record.id),
             "/usr/bin/env",
             "HOME=\(identity.homeDirectory)",
@@ -3809,16 +3868,9 @@ final class SafeSpaceManager: @unchecked Sendable {
             "app", "upsert",
             "--backend", snapshot.serviceID,
             "--frontend-id", snapshot.frontendID,
-            "--socket-path", snapshot.socketPath,
-            "--name", snapshot.displayName,
-            "--url", snapshot.url,
-            "--external-socket-path", externalSocketPath
-        ]
-        if !snapshot.iconPath.isEmpty {
-            arguments.append(contentsOf: ["--icon-path", snapshot.iconPath])
-        }
-        let update = try runRuntime(record, arguments)
-        try requireSuccess(update, action: "publish the container app endpoint")
+            "--external-socket-path", address
+        ])
+        try requireSuccess(update, action: "assign the container app's address")
     }
 
     private func appPathAndQuery(_ rawURL: String, socketPath: String) -> String {
@@ -4170,13 +4222,38 @@ final class SafeSpaceManager: @unchecked Sendable {
 
     private func record(from request: [String: Any]) throws -> SafeSpaceRecord {
         guard let text = request["workspaceID"] as? String,
-              let id = UUID(uuidString: text),
-              let selected = lock.withSafeSpaceLock({
-                  records.first(where: { $0.id == id })
-              }) else {
+              let id = UUID(uuidString: text) else {
             throw SafeSpaceManagerError.safeSpaceNotFound
         }
-        return selected
+        return try currentRecord(id)
+    }
+
+    /// Reads a container's registration, which outerctl can change without notifying this process.
+    private func currentRecord(_ id: UUID) throws -> SafeSpaceRecord {
+        let registered = try loadRecords().first { $0.id == id }
+        lock.withSafeSpaceLock {
+            let index = records.firstIndex { $0.id == id }
+            switch (registered, index) {
+            case let (value?, index?): records[index] = value
+            case let (value?, nil): records.append(value)
+            case let (nil, index?): records.remove(at: index)
+            case (nil, nil): break
+            }
+        }
+        guard let registered else {
+            throw SafeSpaceManagerError.safeSpaceNotFound
+        }
+        return registered
+    }
+
+    @discardableResult
+    private func updateRecord(_ id: UUID, _ change: (inout SafeSpaceRecord) -> Void) throws -> SafeSpaceRecord {
+        recordUpdateLock.lock()
+        defer { recordUpdateLock.unlock() }
+        var value = try currentRecord(id)
+        change(&value)
+        try saveRecord(value)
+        return try currentRecord(id)
     }
 
     private func loadRecords() throws -> [SafeSpaceRecord] {
@@ -4237,13 +4314,6 @@ final class SafeSpaceManager: @unchecked Sendable {
         return Dictionary(uniqueKeysWithValues: decoded.compactMap { key, value in
             UUID(uuidString: key).map { ($0, value) }
         })
-    }
-
-    private func saveRecords() throws {
-        let values = lock.withSafeSpaceLock { records }
-        for value in values {
-            try saveRecord(value)
-        }
     }
 
     private func refreshRecords() throws {
@@ -4496,7 +4566,7 @@ final class SafeSpaceManager: @unchecked Sendable {
     }
 
     private func generatedDockerfile(for value: SafeSpaceConfiguration) -> String {
-        "FROM \(normalizedConfiguration(value).baseImage)\n\(containerSupportLine)\n"
+        "FROM \(normalizedConfiguration(value).baseImage)\n\(containerSupportLine)\n\(containerEntrypointLine)\n"
     }
 
     private func upgradedDockerfile(_ contents: String) -> String {
@@ -4522,11 +4592,76 @@ final class SafeSpaceManager: @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
+    /// The lines a Dockerfile that copies in Outer Shell's support still needs to start it.
+    private func missingSupportLines(_ contents: String) -> [String] {
+        struct Stage {
+            var hasSupport = false
+            var entrypoint: String?
+            var user = ""
+        }
+        guard let heredoc = try? NSRegularExpression(pattern: "(?<!<)<<-?[\"']?([A-Za-z_][A-Za-z0-9_]*)") else {
+            return []
+        }
+        var stages: [String: Stage] = [:]
+        var stage = Stage()
+        var stageName: String?
+        var continued = false
+        var heredocs: [String] = []
+        for line in contents.components(separatedBy: .newlines) {
+            let stripped = line.trimmingCharacters(in: .whitespaces)
+            if let terminator = heredocs.first {
+                if stripped == terminator { heredocs.removeFirst() }
+                continue
+            }
+            guard !stripped.isEmpty, !stripped.hasPrefix("#") else { continue }
+            let continuation = continued
+            continued = stripped.hasSuffix("\\")
+            let fields = stripped.split(whereSeparator: \.isWhitespace).map(String.init)
+            let instruction = continuation ? "" : fields[0].uppercased()
+            if continuation || ["RUN", "COPY", "ADD"].contains(instruction) {
+                let text = stripped as NSString
+                heredocs = heredoc.matches(in: stripped, range: NSRange(location: 0, length: text.length))
+                    .map { text.substring(with: $0.range(at: 1)) }
+            }
+            switch instruction {
+            case "FROM":
+                let names = fields.dropFirst().filter { !$0.hasPrefix("--") }
+                if let stageName { stages[stageName] = stage }
+                stage = names.first.flatMap { stages[$0.lowercased()] } ?? Stage()
+                stageName = names.count >= 3 && names[1].uppercased() == "AS" ? names[2].lowercased() : nil
+            case "COPY":
+                let source = fields.first { $0.hasPrefix("--from=") }
+                if source == "--from=outershell/support" || source?.hasPrefix("--from=outershell/support:") == true {
+                    stage.hasSupport = true
+                }
+            case "ENTRYPOINT":
+                stage.entrypoint = stripped
+            case "USER" where fields.count > 1:
+                stage.user = fields[1].components(separatedBy: ":")[0]
+            default:
+                break
+            }
+        }
+        guard stage.hasSupport, stage.entrypoint?.contains(containerInitPath) != false else { return [] }
+        var lines = ["", "root", "0"].contains(stage.user) || stage.user.contains("$") ? [] : ["USER root"]
+        if stage.entrypoint == nil { lines.append(containerEntrypointLine) }
+        return lines
+    }
+
     private func upgradeDefinition(for record: SafeSpaceRecord) throws {
         let url = try dockerfileURL(record.id)
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         let contents = try readRegularTextFile(url)
-        let upgraded = upgradedDockerfile(contents)
+        var upgraded = upgradedDockerfile(contents)
+        let missing = missingSupportLines(upgraded)
+        if missing.contains(containerEntrypointLine), (record.buildContextPath ?? "").isEmpty {
+            upgraded += (upgraded.hasSuffix("\n") ? "" : "\n") + missing.joined(separator: "\n") + "\n"
+        } else if !missing.isEmpty {
+            throw SafeSpaceManagerError.commandFailed(
+                "To start Outer Shell's support, add this to the end of the Dockerfile:\n" +
+                    missing.joined(separator: "\n")
+            )
+        }
         if upgraded != contents {
             try upgraded.write(to: url, atomically: true, encoding: .utf8)
         }
@@ -4636,7 +4771,7 @@ final class SafeSpaceManager: @unchecked Sendable {
         # or: docker build --tag my-container .
         ```
 
-        The `FROM` instruction is your chosen base image. The line `COPY --from=outershell/support /outershell-rootfs/ /` adds Outer Shell's small in-container tools, which let apps announce themselves. Outer Shell builds the `outershell/support` image on this machine, so a build elsewhere needs that image too.
+        The `FROM` instruction is your chosen base image. The line `COPY --from=outershell/support /outershell-rootfs/ /` adds Outer Shell's small in-container tools, which let apps announce themselves, and the `ENTRYPOINT` line starts them. Outer Shell builds the `outershell/support` image on this machine, so a build elsewhere needs that image too.
 
         Outer Shell treats `Dockerfile` as the source of truth. The same project directory is mounted at `/var/lib/outershell/project` while the container runs, so a root process in the container can edit the Dockerfile and its build-context files directly. Rebuilding recreates the image from those files.
 
@@ -5449,8 +5584,9 @@ final class SafeSpaceManager: @unchecked Sendable {
             detail: "Building the container image",
             for: record.id
         )
-        let dockerfile = try safeSpaceDirectory(record.id)
-            .appendingPathComponent("Dockerfile.outershell")
+        let containerDirectory = try safeSpaceDirectory(record.id)
+        try FileManager.default.createDirectory(at: containerDirectory, withIntermediateDirectories: true)
+        let dockerfile = containerDirectory.appendingPathComponent("Dockerfile.outershell")
         var contents = try dockerfileContents(for: record)
         var buildArguments = ["build", "--file", dockerfile.path]
         if runtimeProvider(for: record) == .docker,

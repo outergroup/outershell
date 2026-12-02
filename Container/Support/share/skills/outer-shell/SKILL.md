@@ -52,7 +52,10 @@ directly. Do not create a second build definition or initialization system.
 Keep the line `COPY --from=outershell/support /outershell-rootfs/ /` directly
 after the Dockerfile's final `FROM`. It installs Outer Shell's in-container
 tools, which `outerctl image` lines and the container's startup depend on. You
-may change the `FROM` image, but keep this line after it.
+may change the `FROM` image, but keep this line after it. Also keep the line
+`ENTRYPOINT ["/usr/local/bin/outershell-container-init"]`, which starts those
+tools and must run as root. `CMD` has no effect: publish servers with
+`outerctl image add-app` instead.
 
 After recording a durable change, prefer to mirror it in the running container
 so the user can use it immediately. For example, install the same packages,

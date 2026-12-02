@@ -389,14 +389,14 @@ static bool container_image_volumes(Wsl *w, ContainerRuntime runtime, const char
 static const char container_support_image[] = "outershell/support";
 static const char container_support_line[] = "COPY --from=outershell/support /outershell-rootfs/ /";
 static const char container_default_base_image[] = "debian:bookworm";
-static const char *const container_runtime_arguments[] = {
-    "--entrypoint", "/usr/local/bin/outershell-container-init", "--user", "0",
-    "--env", "XDG_RUNTIME_DIR=/run/user/0", "--env", "OUTERSHELLD_API_SOCKET=/run/user/0/outershelld-api"};
+static const char container_init_path[] = "/usr/local/bin/outershell-container-init";
+static const char container_entrypoint_line[] = "ENTRYPOINT [\"/usr/local/bin/outershell-container-init\"]";
 
 static char *container_default_dockerfile(const char *image) {
     StringBuilder dockerfile = {0};
     append(&dockerfile, "FROM "); append(&dockerfile, image); append(&dockerfile, "\n");
     append(&dockerfile, container_support_line); append(&dockerfile, "\n");
+    append(&dockerfile, container_entrypoint_line); append(&dockerfile, "\n");
     return dockerfile.data;
 }
 
@@ -431,6 +431,98 @@ static bool container_definition_update(Distribution *d, const OrwvValue *reques
     container_arguments_free(&args);
     orwv_free(previous); orwv_free(value);
     return ok;
+}
+
+static char *container_new_id(void);
+
+// Whether a path is, contains, or is inside Outer Shell's own folder.
+static bool container_path_protected(const char *path) {
+    char *local = win_folder(CSIDL_LOCAL_APPDATA), *home = local ? win_join(local, "OuterShell") : NULL;
+    const char *paths[] = {path, home};
+    wchar_t *resolved[2] = {NULL, NULL};
+    bool ok = home != NULL;
+    for (size_t i = 0; ok && i < 2; i++) {
+        wchar_t *wide = win_wide(paths[i]);
+        HANDLE file = wide ? CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                         OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL) : INVALID_HANDLE_VALUE;
+        resolved[i] = win_alloc(32768 * sizeof(wchar_t));
+        DWORD length = file != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleW(file, resolved[i], 32766, 0) : 0;
+        ok = length && length < 32766;
+        if (ok && resolved[i][length - 1] != L'\\') wcscat_s(resolved[i], 32768, L"\\");
+        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+        free(wide);
+    }
+    bool protected = !ok || !_wcsnicmp(resolved[0], resolved[1], wcslen(resolved[0])) ||
+                     !_wcsnicmp(resolved[0], resolved[1], wcslen(resolved[1]));
+    free(local); free(home); free(resolved[0]); free(resolved[1]);
+    return protected;
+}
+
+static const OrwvValue *container_item(const OrwvValue *array, const char *key, const char *text) {
+    for (size_t i = 0; text && i < orwv_count(array); i++) {
+        char *value = container_string(orwv_array_at(array, i), key);
+        bool match = value && !strcmp(value, text);
+        free(value);
+        if (match) return orwv_array_at(array, i);
+    }
+    return NULL;
+}
+
+// Replaces only the lists that the request includes. Returns an error, or NULL.
+static const char *container_configure(const char *id, const OrwvValue *request) {
+    ContainerRow *rows = NULL;
+    size_t count = 0;
+    bool found = container_uuid(id) && container_registry_rows(id, &rows, &count) && count == 1;
+    bool managed = found && (rows[0].flags & CONTAINER_OWNS_RUNTIME);
+    char row_id[37] = {0};
+    if (found) snprintf(row_id, sizeof(row_id), "%s", rows[0].id);
+    if (rows) container_rows_free(rows, count);
+    if (!found) return "No container is registered with that identifier.";
+    if (!managed) return "This container is managed outside Outer Shell. Its Dockerfile and runtime cannot be changed here.";
+    OrwvValue *config = container_current_configuration(row_id);
+    const char *error = NULL;
+    const OrwvValue *requested = orwv_dictionary_get(request, "mounts");
+    if (requested) {
+        OrwvValue *mounts = orwv_array();
+        for (size_t i = 0; !error && i < orwv_count(requested); i++) {
+            const OrwvValue *item = orwv_array_at(requested, i);
+            char *host = container_string(item, "hostPath"), *guest = container_string(item, "guestPath");
+            bool read_only = false;
+            if (!host || !guest || strchr(guest, ':') || !strcmp(guest, "/var/lib/outershell/project") ||
+                !orwv_get_bool(orwv_dictionary_get(item, "isReadOnly"), &read_only) ||
+                container_item(mounts, "guestPath", guest))
+                error = "Each mounted folder needs an existing local folder and a unique absolute container path.";
+            else if (!read_only && container_path_protected(host))
+                error = "A writable folder mount cannot include or be inside Outer Shell's own folders.";
+            else {
+                const OrwvValue *existing = container_item(orwv_dictionary_get(config, "mounts"), "guestPath", guest);
+                char *previous = existing ? container_string(existing, "hostPath") : NULL;
+                char *mount_id = existing ? container_string(existing, "id") : container_new_id();
+                char *name = previous && !strcmp(previous, host) ? container_string(existing, "name") : NULL;
+                const char *slash = strrchr(host, '\\');
+                OrwvValue *mount = orwv_dictionary();
+                container_set_text(mount, "id", mount_id ? mount_id : "");
+                container_set_text(mount, "name", name ? name : slash && slash[1] ? slash + 1 : "Folder");
+                container_set_text(mount, "hostPath", host);
+                container_set_text(mount, "guestPath", guest);
+                container_set_flag(mount, "isReadOnly", read_only);
+                orwv_array_append(mounts, mount);
+                free(previous); free(mount_id); free(name);
+            }
+            free(host); free(guest);
+        }
+        container_set(config, "mounts", mounts);
+    }
+    if (orwv_dictionary_get(request, "environment"))
+        container_set(config, "environment", container_copy_array(request, "environment"));
+    if (orwv_dictionary_get(request, "publishedPorts"))
+        container_set(config, "publishedPorts", container_copy_array(request, "publishedPorts"));
+    ContainerArguments args = {0};
+    if (!error && !container_configuration(config, &args)) error = "Check the folder paths, environment, and ports.";
+    if (!error && !container_write_configuration(row_id, "configuration", config)) error = "The container configuration could not be saved.";
+    container_arguments_free(&args);
+    orwv_free(config);
+    return error;
 }
 
 static char *container_base_image(const char *dockerfile) {
@@ -611,6 +703,124 @@ static char *container_upgraded_dockerfile(const char *dockerfile) {
     return text.data ? text.data : win_strdup("");
 }
 
+typedef struct {
+    char name[128], user[128];
+    bool support, entrypoint, init;
+} ContainerStage;
+
+static bool container_word(const char **cursor, const char *end, char *word, size_t capacity) {
+    const char *p = *cursor;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    const char *start = p;
+    while (p < end && !isspace((unsigned char)*p)) p++;
+    size_t length = (size_t)(p - start);
+    *cursor = p;
+    if (length >= capacity) length = capacity - 1;
+    memcpy(word, start, length);
+    word[length] = 0;
+    return length > 0;
+}
+
+// The lines a Dockerfile that copies in Outer Shell's support still needs to start
+// it, or an empty string. Sets *entrypoint if they include the entrypoint.
+static char *container_missing_support_lines(const char *dockerfile, bool *entrypoint) {
+    enum { STAGES = 64, HEREDOCS = 8 };
+    ContainerStage *stages = win_alloc(STAGES * sizeof(*stages));
+    size_t count = 0;
+    ContainerStage stage = {0};
+    char heredocs[HEREDOCS][64];
+    size_t heredoc = 0, heredoc_count = 0;
+    bool continued = false;
+    for (const char *line = dockerfile; line && *line;) {
+        const char *newline = strchr(line, '\n');
+        const char *start = line, *end = newline ? newline : line + strlen(line);
+        line = newline ? newline + 1 : NULL;
+        while (start < end && isspace((unsigned char)*start)) start++;
+        while (end > start && isspace((unsigned char)end[-1])) end--;
+        if (heredoc < heredoc_count) {
+            if (container_line_is(start, (size_t)(end - start), heredocs[heredoc])) heredoc++;
+            continue;
+        }
+        if (start == end || *start == '#') continue;
+        bool continuation = continued;
+        continued = end[-1] == '\\';
+        char instruction[16] = "", word[256], first[256] = "";
+        const char *cursor = start;
+        if (!continuation) container_word(&cursor, end, instruction, sizeof(instruction));
+        if (continuation || !_stricmp(instruction, "RUN") || !_stricmp(instruction, "COPY") || !_stricmp(instruction, "ADD")) {
+            heredoc = heredoc_count = 0;
+            for (const char *p = start; p < end;) {
+                size_t run = 0;
+                while (p + run < end && p[run] == '<') run++;
+                if (run != 2) { p += run ? run : 1; continue; }
+                p += run;
+                if (p < end && *p == '-') p++;
+                if (p < end && (*p == '"' || *p == '\'')) p++;
+                size_t length = 0;
+                while (p + length < end && (isalnum((unsigned char)p[length]) || p[length] == '_')) length++;
+                if (length && length < sizeof(*heredocs) && !isdigit((unsigned char)*p) && heredoc_count < HEREDOCS) {
+                    memcpy(heredocs[heredoc_count], p, length);
+                    heredocs[heredoc_count++][length] = 0;
+                }
+                p += length;
+            }
+        }
+        if (!_stricmp(instruction, "FROM")) {
+            if (stage.name[0] && count < STAGES) stages[count++] = stage;
+            stage = (ContainerStage){0};
+            while (container_word(&cursor, end, first, sizeof(first)) && !strncmp(first, "--", 2)) first[0] = 0;
+            for (size_t i = count; i-- > 0;)
+                if (!_stricmp(stages[i].name, first)) { stage = stages[i]; break; }
+            stage.name[0] = 0;
+            if (container_word(&cursor, end, word, sizeof(word)) && !_stricmp(word, "AS"))
+                container_word(&cursor, end, stage.name, sizeof(stage.name));
+        } else if (!_stricmp(instruction, "COPY")) {
+            while (container_word(&cursor, end, word, sizeof(word)))
+                if (!strcmp(word, "--from=outershell/support") || !strncmp(word, "--from=outershell/support:", 26))
+                    stage.support = true;
+        } else if (!_stricmp(instruction, "ENTRYPOINT")) {
+            stage.entrypoint = true;
+            stage.init = false;
+            size_t length = strlen(container_init_path);
+            for (const char *p = cursor; p + length <= end; p++)
+                if (!memcmp(p, container_init_path, length)) { stage.init = true; break; }
+        } else if (!_stricmp(instruction, "USER") && container_word(&cursor, end, word, sizeof(word))) {
+            char *group = strchr(word, ':');
+            if (group) *group = 0;
+            snprintf(stage.user, sizeof(stage.user), "%s", word);
+        }
+    }
+    free(stages);
+    StringBuilder lines = {0};
+    *entrypoint = false;
+    if (stage.support && (!stage.entrypoint || stage.init)) {
+        if (stage.user[0] && strcmp(stage.user, "root") && strcmp(stage.user, "0") && !strchr(stage.user, '$'))
+            append(&lines, "USER root\n");
+        *entrypoint = !stage.entrypoint;
+        if (*entrypoint) { append(&lines, container_entrypoint_line); append(&lines, "\n"); }
+    }
+    return lines.data ? lines.data : win_strdup("");
+}
+
+// Adds the missing lines to a Dockerfile in Outer Shell's own folder. Returns NULL
+// and an error if they have to be added by hand.
+static char *container_completed_dockerfile(const char *dockerfile, bool external, StringBuilder *error) {
+    bool entrypoint = false;
+    char *missing = container_missing_support_lines(dockerfile, &entrypoint);
+    StringBuilder completed = {0};
+    if (*missing && (!entrypoint || external)) {
+        append(error, "To start Outer Shell's support, add this to the end of the Dockerfile:\n");
+        append(error, missing);
+    } else {
+        append(&completed, dockerfile);
+        if (*missing && *dockerfile && dockerfile[strlen(dockerfile) - 1] != '\n') append(&completed, "\n");
+        append(&completed, missing);
+        if (!completed.data) completed.data = win_strdup("");
+    }
+    free(missing);
+    return completed.data;
+}
+
 // Builds the support image from the installed container bootstrap unless the
 // runtime already has the current build of it.
 static bool container_ensure_support(Wsl *w, ContainerRuntime runtime, bool *built, StringBuilder *log) {
@@ -731,6 +941,14 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
     bool ok = directory && *dockerfile && container_configuration(config, &args);
     container_arguments_free(&args); args = (ContainerArguments){0};
     char *current = container_upgraded_dockerfile(dockerfile);
+    StringBuilder missing_error = {0};
+    char *completed = container_completed_dockerfile(current, d->build_context && *d->build_context, &missing_error);
+    if (completed) {
+        free(current); current = completed;
+    } else if (ok) {
+        error = missing_error.data;
+        ok = false;
+    }
     if (ok && strcmp(current, dockerfile)) {
         error = "Could not update the Dockerfile to use the Outer Shell support image.";
         ok = container_write(d->id, "Dockerfile", current, strlen(current));
@@ -751,8 +969,6 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
     if (ok) {
         const char *prefix[] = {"create", "--name", name, "--cpus", cpus, "--memory", memory};
         for (size_t i = 0; i < sizeof(prefix) / sizeof(*prefix); i++) ok = container_argument(&args, prefix[i]) && ok;
-        for (size_t i = 0; i < sizeof(container_runtime_arguments) / sizeof(*container_runtime_arguments); i++)
-            ok = container_argument(&args, container_runtime_arguments[i]) && ok;
         StringBuilder mount = {0}; append(&mount, "type=bind,source="); append(&mount, directory);
         append(&mount, ",target=/var/lib/outershell/project");
         if (d->self_modifying || !d->build_context)
@@ -768,13 +984,14 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
             if (ok) { memcpy(candidate, line, 64); created = true; }
         }
     }
+    bool start_replacement = d->running || !*d->runtime_id;
     if (ok && d->running) {
         const char *stop[] = {"stop", d->runtime_id, NULL};
         free(output.data); output = (StringBuilder){0};
         ok = capture_runtime(w, stop, &output, d->container); stopped = ok;
         error = "Could not stop the existing container for replacement.";
     }
-    if (ok) {
+    if (ok && start_replacement) {
         const char *start[] = {"start", candidate, NULL};
         free(output.data); output = (StringBuilder){0};
         ok = capture_runtime(w, start, &output, d->container);
@@ -790,11 +1007,11 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
         bool removed = !*d->runtime_id || capture_runtime(w, remove, &output, d->container);
         if (!removed) fprintf(stderr, "Could not remove replaced container %s\n", d->runtime_id);
         EnterCriticalSection(&w->gate);
-        free(d->runtime_id); d->runtime_id = win_strdup(candidate); d->running = true;
+        free(d->runtime_id); d->runtime_id = win_strdup(candidate); d->running = start_replacement;
         LeaveCriticalSection(&w->gate);
         ok = container_write(d->id, "Dockerfile.realized", dockerfile, strlen(dockerfile)) &&
              container_write_configuration(d->id, "configuration.realized", config);
-        error = "The rebuilt container is running, but its saved build state could not be updated.";
+        error = "The container was rebuilt, but its saved build state could not be updated.";
     } else {
         wchar_t *from = legacy_directory && directory ? win_wide(directory) : NULL;
         wchar_t *to = from ? win_wide(legacy_directory) : NULL;
@@ -817,6 +1034,7 @@ static DWORD WINAPI container_rebuild_thread(void *context) {
     EnterCriticalSection(&w->gate);
     free(d->build_error); d->build_error = ok ? NULL : win_strdup(error); d->building = false;
     LeaveCriticalSection(&w->gate);
+    free(missing_error.data);
     publish_snapshot(w);
     LeaveCriticalSection(&w->commands);
     SetEvent(w->refresh);
