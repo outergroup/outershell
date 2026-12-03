@@ -153,6 +153,8 @@ install_linux_static_build_deps() {
         echo "error: static zlib is missing; rerun in the container build image or install it first" >&2
         exit 1
     fi
+    # vault.centos.org refuses some repository metadata; kernel.org mirrors it.
+    sed -i 's#https\?://vault\.centos\.org/#https://archive.kernel.org/centos-vault/#' /etc/yum.repos.d/*.repo
     yum -y install pkgconfig perl-IPC-Cmd perl-Time-Piece zlib-devel zlib-static libpng-devel libpng-static
 }
 
