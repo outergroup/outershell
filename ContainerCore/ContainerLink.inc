@@ -245,8 +245,7 @@ static void link_frame(ContainerLink *link, uint16_t type, uint32_t id, const ch
         stream->opened = true;
         if (poll) {
             char query[96];
-            snprintf(query, sizeof(query), "sinceBackends=%llu&sinceLog=0&sinceOverview=0",
-                     (unsigned long long)link->version);
+            snprintf(query, sizeof(query), "sinceBackends=%llu&sinceLog=0", (unsigned long long)link->version);
             StringBuilder message = container_service_message(7, query, "");
             link_send_data(link, id, message.data, message.length);
             link_send(link, LINK_EOF, id, NULL, 0);

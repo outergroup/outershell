@@ -367,7 +367,7 @@ static uint32_t expect_poll(ContainerLink *link, uint64_t version, int64_t now) 
     feed(link, LINK_OPEN_OK, id, NULL, 0, now);
     count = drain(link, frames, 4);
     char query[96];
-    snprintf(query, sizeof(query), "sinceBackends=%llu&sinceLog=0&sinceOverview=0", (unsigned long long)version);
+    snprintf(query, sizeof(query), "sinceBackends=%llu&sinceLog=0", (unsigned long long)version);
     EXPECT(count == 2 && frames[0].type == LINK_DATA && frames[1].type == LINK_EOF && frames[0].stream == id);
     if (count == 2) {
         StringBuilder *m = &frames[0].data;
