@@ -164,8 +164,10 @@ such as those Windows PowerShell's `>` writes, are converted. Registered SCM ser
 entry.
 
 The Windows host does not implement Unix recipes/installers, container creation,
-content-type/openers registration, or cross-app Open With. Unsupported actions
-return errors. User app registry changes add allowlist entries. Outer Shell
+or cross-app Open With. Unsupported actions return errors. Content types and
+openers are registered and queried as on other platforms; `test-file-openers.ps1`
+tests them against a registry of its own, served by the `OuterShellRegistryPipe`
+fixture that `-DOUTERSHELL_REGISTRY_TESTS=ON` builds. User app registry changes add allowlist entries. Outer Shell
 records the entries it added, and removes them when no registered endpoint uses
 them. It never removes entries that were already there. Administrator pipes
 aren't recorded; uninstalling an administrator app removes its entry.
@@ -621,7 +623,7 @@ host test verifies that the homepage action reaches the uninstall handler.
 ## Bundled Windows apps
 
 The Windows package includes native C backends for Files, Plaintext, Top,
-Firehose and Profile. Add Apps registers each app as an ordinary interactive-user
+Firehose and Profile. Add Endpoints registers each app as an ordinary interactive-user
 Task Scheduler task, with its own named pipe and activation mapping. Stop,
 start and uninstall operate on that task. Uninstalling an app removes its
 registration, activation mapping and downloaded folder.

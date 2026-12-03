@@ -10,7 +10,7 @@ the action and returns a snapshot in the same main-actor handler. This acknowled
 the immediate UI change; asynchronous server operations still publish subsequent
 updates when they finish.
 
-Container configuration and Add Apps text fields expose UTF-16 selection ranges
+Container configuration and Add Endpoints text fields expose UTF-16 selection ranges
 and text geometry. Geometry uses the same CoreText lines, wrapping, and scroll
 positions as rendering. Input controllers use Swift character offsets, so selection
 updates validate and convert UTF-16 boundaries before modifying their selection.

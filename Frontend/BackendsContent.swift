@@ -5470,7 +5470,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private func renderBashCommandsSection(left: CGFloat, top: CGFloat, width: CGFloat) -> CGFloat {
         if isWindowsCommandHost && catalogScope == "system" {
             let explanation = makeTextLayer(size: 13, weight: .regular, color: .secondaryLabelColor)
-            explanation.string = "Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose Administrator → Add more… → Run commands, and approve the Windows UAC prompt."
+            explanation.string = "Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose the gear on Administrator → Add more… → Run commands, and approve the Windows UAC prompt."
             explanation.isWrapped = true
             explanation.frame = CGRect(x: left, y: top - 90, width: min(width, 680), height: 80)
             addCreateFormSublayer(explanation)
@@ -7638,7 +7638,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                                     y: panelFrame.maxY - 38,
                                     width: 28,
                                     height: 28)
-        let dismiss = makeSymbolButtonLayer(symbolName: "x.circle", accessibilityTitle: showsAgentInstructionsOnly ? "Close Coding Agent Instructions" : "Close Add Apps")
+        let dismiss = makeSymbolButtonLayer(symbolName: "x.circle", accessibilityTitle: showsAgentInstructionsOnly ? "Close Coding Agent Instructions" : "Close Add Endpoints")
         dismiss.frame = createDismissFrame
         createLayer.addSublayer(dismiss)
 
@@ -7675,7 +7675,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
 
         let pageTitle = makeTextLayer(size: 22, weight: .semibold, color: .labelColor)
-        pageTitle.string = catalogWorkspace.map { "Add Apps · \($0.name) / \(catalogScope == "system" ? "root" : ($0.userName ?? "user"))" } ?? "Add Apps"
+        pageTitle.string = catalogWorkspace.map { "Add Endpoints · \($0.name) / \(catalogScope == "system" ? "root" : ($0.userName ?? "user"))" } ?? "Add Endpoints"
         pageTitle.frame = CGRect(x: left, y: top, width: max(pageWidth - 48, 1), height: 28)
         addCreateFormSublayer(pageTitle)
 
@@ -8129,7 +8129,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         let root = OuterframeAccessibilityNode(identifier: 0,
                                                role: pendingMessageDialog != nil || pendingOuterShellUpdate != nil || (mode == .create && pendingInstallBackend == nil && pendingPasswordAction == nil && pendingFilePicker == nil) ? .dialog : .container,
                                                frame: rootLayer.bounds,
-                                               label: pendingMessageDialog.map(\.title) ?? (pendingOuterShellUpdate != nil ? "Update Outer Shell" : mode == .create ? "Add apps and endpoints" : "Outer Shell"),
+                                               label: pendingMessageDialog.map(\.title) ?? (pendingOuterShellUpdate != nil ? "Update Outer Shell" : mode == .create ? "Add Endpoints" : "Outer Shell"),
                                                children: children)
         return OuterframeAccessibilitySnapshot(rootNodes: [root])
     }
@@ -8610,7 +8610,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
             nodes.append(accessibilityNode(nextIdentifier: &nextIdentifier,
                                            role: .button,
                                            frame: frame,
-                                           label: "Close Add Apps"))
+                                           label: "Close Add Endpoints"))
         }
 
         for paragraph in codingAgentTextFrames {
@@ -20732,7 +20732,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         let menuID = UUID()
         pendingHostSettingsMenuScopes[menuID] = scope
         outerframeHost.showContextMenu(menuID: menuID, items: [
-            OuterframeContextMenuItem(id: "addApps", title: "Add Apps…", isEnabled: true, systemImageName: "plus"),
+            OuterframeContextMenuItem(id: "addApps", title: "Add more…", isEnabled: true, systemImageName: "plus"),
             OuterframeContextMenuItem(id: "agentInstructions", title: "Coding Agent Instructions…", isEnabled: true, systemImageName: "terminal")
         ], at: point)
     }
@@ -20771,7 +20771,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         var items: [OuterframeContextMenuItem] = []
         if workspace.runtimeKind == "wsl" {
             operations["addApps"] = "addApps:\(scope)"
-            items.append(OuterframeContextMenuItem(id: "addApps", title: "Add Apps…", isEnabled: true, systemImageName: "plus"))
+            items.append(OuterframeContextMenuItem(id: "addApps", title: "Add more…", isEnabled: true, systemImageName: "plus"))
         } else {
             if workspace.isManagedContainer {
                 operations["editContainer"] = "editContainer"

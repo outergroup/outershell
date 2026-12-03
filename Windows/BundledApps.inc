@@ -2,20 +2,22 @@
 typedef struct {
     const char *id, *name, *executable, *symbol;
     bool administrator;
+    const char *opens;
 } BundledApp;
 // Apps marked administrator can also be installed as administrator. They serve
 // win_app_pipe when elevated and skip anything that would trust the unelevated
-// Outer Shell, such as container discovery.
+// Outer Shell, such as container discovery. An app with opens is registered as
+// an opener of that content type, as on macOS and Linux.
 static const BundledApp bundled_apps[] = {
-    {"org.outershell.Files", "Files", "FilesBackend.exe", "folder", false},
+    {"org.outershell.Files", "Files", "FilesBackend.exe", "folder", false, NULL},
     {"org.outershell.Plaintext", "Plaintext", "PlaintextBackend.exe",
-     "doc.plaintext", true},
-    {"org.outershell.Top", "Top", "TopBackend.exe", "waveform.path.ecg", false},
-    {"org.outershell.Firehose", "Firehose", "FirehoseBackend.exe", "flame", false},
+     "doc.plaintext", true, "public.text"},
+    {"org.outershell.Top", "Top", "TopBackend.exe", "waveform.path.ecg", false, NULL},
+    {"org.outershell.Firehose", "Firehose", "FirehoseBackend.exe", "flame", false, NULL},
     {"org.outershell.Profile", "Profile", "ProfileBackend.exe",
-     "chart.bar.xaxis", false},
+     "chart.bar.xaxis", false, NULL},
     {"org.outershell.Terminal", "Terminal", "TerminalBackend.exe",
-     "apple.terminal", false}};
+     "apple.terminal", false, NULL}};
 static const BundledApp *bundled_find(const char *id) {
     for (size_t i = 0; i < sizeof(bundled_apps) / sizeof(*bundled_apps); i++)
         if (!strcmp(id, bundled_apps[i].id))
@@ -329,7 +331,10 @@ static bool bundled_registered(ShellHost *s, RegistryStore *store, const Bundled
                                                       app->name, 3, 1, 0, "", 0,
                                                       "/", pipe, "", true);
     free(pipe);
-    return ok;
+    registry_store_clear_backend_openers(store, app->id);
+    return ok && (!app->opens ||
+                  registry_store_upsert_opener(store, app->opens, frontend, "?file={file}", 0,
+                                               OUTERSHELLD_API_OPENER_CAPABILITY_DEFAULT));
 }
 static bool bundled_control(ShellHost *s, const BundledApp *app,
                             const char *operation, char *error,

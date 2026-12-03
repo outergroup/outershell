@@ -1147,7 +1147,9 @@ bool absoluteFilePath(const char *path, char *resolved, size_t size) {
         path = expanded;
     }
 #ifdef _WIN32
-    return _fullpath(resolved, path, size) != nullptr;
+    wchar_t wide[4096], full[4096];
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, 4096) > 0 && _wfullpath(full, wide, 4096) &&
+        WideCharToMultiByte(CP_UTF8, 0, full, -1, resolved, static_cast<int>(size), nullptr, nullptr) > 0;
 #else
     if (path[0] == '/') return snprintf(resolved, size, "%s", path) < static_cast<int>(size);
     char current[4096];
@@ -1411,11 +1413,6 @@ bool parseCommandRequest(int argc, char *argv[], CommandRequest &request, Buffer
         return false;
     }
     if (request.messageType == kMessageFileOpenersQuery) {
-#ifdef _WIN32
-        assignCString(errorMessage, "outerctl opener query is not available on Windows: Outer Shell for Windows does not "
-                                    "register content types or openers.");
-        return false;
-#endif
         if (!request.filePath[0] && !request.contentType[0]) {
             assignCString(errorMessage, "Usage: outerctl opener query --file PATH [--content-type TYPE]\n"
                                         "       outerctl opener query --content-type TYPE");
@@ -3982,7 +3979,7 @@ int handleContainerAction(int argc, char *argv[]) {
 
 #ifdef _WIN32
 bool isSupportedOnWindows(uint16_t messageType) {
-    return (messageType >= kMessageBackendUpsertRequest && messageType <= kMessageLogListRequest) ||
+    return (messageType >= kMessageBackendUpsertRequest && messageType <= kMessageFileOpenersQuery) ||
         (messageType >= kMessageResourceGetRequest && messageType <= kMessageContainerListRequest);
 }
 

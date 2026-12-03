@@ -1989,14 +1989,14 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
       ["bash", windowsCommands ? "Run commands" : "Run bash commands", '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="m6 8 3 3-3 3m6 0h5"/>'],
     ].filter(([id]) => (state.addWorkspace || id !== "agent") && (!container || id === "agent" || managedContainer(container) && id === "dockerfile") && (!(state.addWorkspace || windowsCommands) || state.addScope !== "system" || id === "catalog" || id === "agent" || id === "dockerfile" || windowsCommands && id === "bash"));
     const dialog = openDialog(`
-      <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${container ? "Edit container" : "Add Apps"}${state.addWorkspace ? ` · ${escapeHTML(state.addWorkspace.name)}${container ? "" : ` / ${state.addScope === "system" ? "root" : escapeHTML(state.addWorkspace.userName || "user")}`}` : ""}</h2></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
+      <header class="dialog-header"><div class="dialog-title-wrap"><h2 id="dialog-title">${container ? "Edit container" : "Add Endpoints"}${state.addWorkspace ? ` · ${escapeHTML(state.addWorkspace.name)}${container ? "" : ` / ${state.addScope === "system" ? "root" : escapeHTML(state.addWorkspace.userName || "user")}`}` : ""}</h2></div><button class="dialog-close" type="button" data-action="close-dialog" aria-label="Close">×</button></header>
       <div class="dialog-body">
         <nav class="add-categories" aria-label="Add app type">${categories.map(([id, title, paths]) => `<button class="add-category" type="button" data-action="add-tab" data-tab="${id}" aria-pressed="${tab === id}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg><span>${title}</span></button>`).join("")}</nav>
         <section class="add-content" aria-label="${categories.find(([id]) => id === tab)?.[1] || "Apps"}">${tab === "dockerfile" ? dockerfile : tab === "catalog" ? catalog : tab === "bash" ? bash : codingAgent}</section>
       </div>`, "add-apps-dialog");
     if (tab === "bash" && windowsAdministrator) {
       const content = dialog.querySelector(".add-content");
-      content.innerHTML = '<p>Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose the gear on Administrator → Add Apps… → Run commands, and approve the Windows UAC prompt.</p>';
+      content.innerHTML = '<p>Set up administrator commands locally on this Windows machine. Open Outer Loop in Localhost mode, choose the gear on Administrator → Add more… → Run commands, and approve the Windows UAC prompt.</p>';
       fetch("/api/admin-commands", { cache: "no-store" }).then(response => response.ok ? response.arrayBuffer() : new ArrayBuffer(0)).then(buffer => {
         const localSetup = Boolean((new Uint8Array(buffer)[0] ?? 0) & 1);
         if (!dialog.isConnected || !localSetup) return;
@@ -3192,7 +3192,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
 
   function openHostSettingsMenu(scope, name, point) {
     const item = (action, glyph, label) => `<button class="context-menu-item" type="button" data-action="${action}" data-scope="${scope}" role="menuitem">${contextMenuGlyph(glyph)}<span>${label}</span></button>`;
-    showContextMenu(`<section class="context-menu-section">${item("open-add", "+", "Add Apps…")}${item("open-agent-instructions", "›_", "Coding Agent Instructions…")}</section>`, point, `${name} settings`);
+    showContextMenu(`<section class="context-menu-section">${item("open-add", "+", "Add more…")}${item("open-agent-instructions", "›_", "Coding Agent Instructions…")}</section>`, point, `${name} settings`);
   }
 
   function openAgentInstructions(scope) {
@@ -3219,7 +3219,7 @@ RUN outerctl image add-command --id codex --name "Codex" --working-directory /ro
     const isWSL = workspace.runtimeKind === "wsl";
     const managed = !isWSL && managedContainer(workspace);
     const primary = isWSL ? [
-      item("open-wsl-add", "+", "Add Apps…", `data-scope="${scope === "system" ? "system" : "user"}"`)
+      item("open-wsl-add", "+", "Add more…", `data-scope="${scope === "system" ? "system" : "user"}"`)
     ] : [
       ...(managed ? [item("configure-container", "✎", "Edit Container…")] : []),
       item("open-container-agent-instructions", "›_", "Coding Agent Instructions…")

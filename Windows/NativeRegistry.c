@@ -18,6 +18,7 @@
 #define close _close
 #define strdup _strdup
 #define strncasecmp _strnicmp
+#define strcasecmp _stricmp
 #define S_ISREG(mode) ((mode) == 1)
 static int g_registry_write_lock_fd = -1;
 static char g_registry_write_lock_path[PATH_MAX];
@@ -93,6 +94,7 @@ static bool quarantine_invalid_registry_binary(const char *path, const char *rea
 #include "../outershelld/RegistryStore.inc"
 #include "../outershelld/AllowlistRecords.inc"
 #include "../outershelld/ContainerRegistration.inc"
+#include "../outershelld/FileOpeners.inc"
 
 static bool request_text(const unsigned char *request, size_t length, size_t ref, char **value) {
     *value = NULL;
@@ -104,8 +106,46 @@ static bool request_text(const unsigned char *request, size_t length, size_t ref
     if (!*value) return false;
     memcpy(*value, request + offset, size); (*value)[size] = 0; return true;
 }
+static bool request_text_list(const unsigned char *request, size_t length, size_t ref, char **value) {
+    *value = NULL;
+    if (ref > length || length - ref < 8) return false;
+    uint32_t offset = read_uint32_le(request + ref), count = read_uint32_le(request + ref + 4);
+    if (count && (!offset || offset > length || count > (length - offset) / 8)) return false;
+    StringBuilder joined = {0};
+    bool ok = sb_append(&joined, "");
+    for (uint32_t i = 0; ok && i < count; i++) {
+        char *item = NULL;
+        ok = request_text(request, length, offset + (size_t)i * 8, &item) &&
+            (!i || sb_append(&joined, ",")) && sb_append(&joined, item);
+        free(item);
+    }
+    if (!ok) { free(joined.data); return false; }
+    *value = joined.data; return true;
+}
 static bool response_text(StringBuilder *response, size_t ref, const char *value) {
     return binary_append_string_ref_at(response, ref, value ? value : "");
+}
+static bool response_text_list(StringBuilder *response, size_t ref, const char *const *items, size_t count) {
+    size_t start = response->length;
+    if (!binary_write_u32_at(response, ref, count ? (uint32_t)start : 0) || !binary_write_u32_at(response, ref + 4, (uint32_t)count)) return false;
+    if (count && !binary_append_zero(response, count * 8)) return false;
+    for (size_t i = 0; i < count; i++) if (!response_text(response, start + i * 8, items[i])) return false;
+    return true;
+}
+static bool content_type_argument(const char *raw, bool required, char *out, size_t out_size, char *error, size_t error_size) {
+    out[0] = 0;
+    if (!raw[0] && !required) return true;
+    if (!raw[0]) { snprintf(error, error_size, "Missing content type."); return false; }
+    if (!normalize_content_type_identifier(raw, out, out_size)) { snprintf(error, error_size, "Invalid content type."); return false; }
+    return true;
+}
+static bool backend_argument(RegistryStore *store, const char *backend, bool required, char *error, size_t error_size) {
+    if (!backend[0] && !required) return true;
+    if (!backend[0]) { snprintf(error, error_size, "Missing backend identifier."); return false; }
+    if (!registry_store_find_backend(store, backend)) {
+        snprintf(error, error_size, "Backend not registered. Run outerctl backend upsert first."); return false;
+    }
+    return true;
 }
 static bool valid_pipe(const char *path) {
     size_t length = strlen(path);
@@ -175,6 +215,99 @@ static bool build_list(RegistryStore *store, uint16_t type, const char *filter, 
     return ok;
 }
 
+static bool begin_list(StringBuilder *response, uint16_t type, size_t count, size_t row_size) {
+    if (count > (OUTERSHELL_API_MAX_FRAME_SIZE - 22) / row_size || !binary_append_zero(response, 22 + count * row_size)) return false;
+    return binary_write_u16_at(response, 0, type) && binary_write_u32_at(response, 14, (uint32_t)count) &&
+        binary_write_u32_at(response, 18, (uint32_t)row_size);
+}
+static bool build_content_type_list(RegistryStore *store, const char *backend, const char *type, StringBuilder *response) {
+    size_t builtins = sizeof(kBuiltInContentTypes) / sizeof(kBuiltInContentTypes[0]), count = 0;
+    for (size_t i = 0; !backend[0] && i < builtins; i++) if (!type[0] || !strcmp(type, kBuiltInContentTypes[i].identifier)) count++;
+    for (size_t i = 0; i < store->content_type_count; i++) {
+        RegistryContentTypeRecord *record = &store->content_types[i];
+        if ((!backend[0] || !strcmp(backend, record->service_id)) && (!type[0] || !strcmp(type, record->identifier))) count++;
+    }
+    if (!begin_list(response, OUTERSHELLD_API_CONTENT_TYPE_LIST_RESPONSE, count, 48)) return false;
+    size_t row = 22;
+    bool ok = true;
+    for (size_t i = 0; ok && !backend[0] && i < builtins; i++) {
+        const BuiltInContentType *record = &kBuiltInContentTypes[i];
+        if (type[0] && strcmp(type, record->identifier)) continue;
+        ok = response_text(response, row, "") && response_text(response, row + 8, record->identifier) &&
+            response_text(response, row + 16, record->display_name) &&
+            response_text_list(response, row + 24, record->conforms_to.items, record->conforms_to.count) &&
+            response_text_list(response, row + 32, record->extensions.items, record->extensions.count) &&
+            response_text_list(response, row + 40, record->mime_types.items, record->mime_types.count);
+        row += 48;
+    }
+    for (size_t i = 0; ok && i < store->content_type_count; i++) {
+        RegistryContentTypeRecord *record = &store->content_types[i];
+        if ((backend[0] && strcmp(backend, record->service_id)) || (type[0] && strcmp(type, record->identifier))) continue;
+        ok = response_text(response, row, record->service_id) && response_text(response, row + 8, record->identifier) &&
+            response_text(response, row + 16, record->display_name) &&
+            response_text_list(response, row + 24, (const char *const *)record->conforms_to.items, record->conforms_to.count) &&
+            response_text_list(response, row + 32, (const char *const *)record->extensions.items, record->extensions.count) &&
+            response_text_list(response, row + 40, (const char *const *)record->mime_types.items, record->mime_types.count);
+        row += 48;
+    }
+    return ok;
+}
+static bool opener_listed(RegistryStore *store, const RegistryFileOpenerRecord *record, const char *backend, const char *endpoint,
+                          const char *type) {
+    const RegistryFrontendRecord *owner = registry_store_find_frontend_const(store, record->frontend_id);
+    return (!backend[0] || (owner && !strcmp(owner->service_id ? owner->service_id : "", backend))) &&
+        (!endpoint[0] || !strcmp(record->frontend_id ? record->frontend_id : "", endpoint)) && (!type[0] || !strcmp(record->extension, type));
+}
+static bool build_opener_list(RegistryStore *store, const char *backend, const char *endpoint, const char *type, StringBuilder *response) {
+    size_t count = 0;
+    for (size_t i = 0; i < store->opener_count; i++) if (opener_listed(store, &store->openers[i], backend, endpoint, type)) count++;
+    if (!begin_list(response, OUTERSHELLD_API_OPENER_LIST_RESPONSE, count, 32)) return false;
+    size_t row = 22;
+    bool ok = true;
+    for (size_t i = 0; ok && i < store->opener_count; i++) {
+        RegistryFileOpenerRecord *record = &store->openers[i];
+        if (!opener_listed(store, record, backend, endpoint, type)) continue;
+        ok = binary_write_u32_at(response, row, record->rank > 0 ? (uint32_t)record->rank : 0) &&
+            response_text(response, row + 4, record->extension) && response_text(response, row + 12, record->frontend_id) &&
+            response_text(response, row + 20, record->url_template) &&
+            binary_write_u32_at(response, row + 28, normalize_opener_capabilities(record->capabilities));
+        row += 32;
+    }
+    return ok;
+}
+typedef struct {
+    StringBuilder *response;
+    size_t row;
+} FileOpenerResponse;
+static bool count_file_opener(void *context, const RegistryFileOpenerRecord *opener, const RegistryFrontendRecord *endpoint,
+                              const char *socket_path, const char *url) {
+    (void)opener; (void)endpoint; (void)socket_path; (void)url;
+    *(size_t *)context += 1;
+    return true;
+}
+static bool append_file_opener(void *context, const RegistryFileOpenerRecord *opener, const RegistryFrontendRecord *endpoint,
+                               const char *socket_path, const char *url) {
+    FileOpenerResponse *output = context;
+    size_t row = output->row;
+    output->row += OUTERSHELLD_API_FILE_OPENERS_ROW_SIZE;
+    return response_text(output->response, row, opener->extension) && response_text(output->response, row + 8, endpoint->service_id) &&
+        response_text(output->response, row + 16, endpoint->display_name) && response_text(output->response, row + 24, socket_path) &&
+        response_text(output->response, row + 32, url) &&
+        binary_write_u32_at(output->response, row + 40, normalize_opener_capabilities(opener->capabilities));
+}
+static bool build_file_openers(RegistryStore *store, const char *file, const char *type, StringBuilder *response,
+                               char *error, size_t error_size) {
+    ContentTypeList types = {0};
+    size_t count = 0;
+    if (!content_type_list_for_opener_query(store, file, type, &types, error, error_size) ||
+        !visit_file_openers(store, &types, file, count_file_opener, &count)) return false;
+    if (count > (OUTERSHELL_API_MAX_FRAME_SIZE - 18) / OUTERSHELLD_API_FILE_OPENERS_ROW_SIZE ||
+        !binary_append_zero(response, 18 + count * OUTERSHELLD_API_FILE_OPENERS_ROW_SIZE) ||
+        !binary_write_u16_at(response, 0, OUTERSHELLD_API_FILE_OPENERS_RESPONSE) || !binary_write_u32_at(response, 14, (uint32_t)count)) return false;
+    FileOpenerResponse output = {response, 18};
+    return visit_file_openers(store, &types, file, append_file_opener, &output);
+}
+
 static bool build_container_list(RegistryStore *store, const char *filter, StringBuilder *response) {
     size_t count = 0;
     for (size_t i = 0; i < store->container_count; i++) if (!filter[0] || !strcmp(filter, store->containers[i].identifier)) count++;
@@ -237,10 +370,11 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
     path = normalized_path;
     AcquireSRWLockExclusive(&registry_mutex);
     uint16_t type = read_uint16_le(request);
-    bool writable = type != 12 && type != 15 && type != 18 && type != 28 && type != 33;
+    bool writable = type != 12 && type != 15 && type != 18 && type != 21 && type != 24 && type != 25 && type != 28 && type != 33;
     bool opened = false, ok = false;
     char error[1024] = "Invalid registry request.";
     char *fields[10] = {0};
+    char content_type[160] = "", endpoint[PATH_MAX] = "";
     RegistryStore store;
     StringBuilder response = {0}, output = {0};
     opened = registry_store_open_at(&store, path, writable, error, sizeof(error));
@@ -308,6 +442,57 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
                 if (!strcmp(store.logs[i - 1].service_id, fields[0]) && !strcmp(store.logs[i - 1].path, fields[1])) registry_store_remove_log_at(&store, i - 1);
             }
             break;
+        case 19:
+            ok = length >= 50 && READ_REF(0, 2) && READ_REF(1, 10) && READ_REF(2, 18) &&
+                request_text_list(request, length, 26, &fields[3]) && request_text_list(request, length, 34, &fields[4]) &&
+                request_text_list(request, length, 42, &fields[5]);
+            if (ok) ok = backend_argument(&store, fields[0], true, error, sizeof(error)) &&
+                content_type_argument(fields[1], true, content_type, sizeof(content_type), error, sizeof(error));
+            if (ok) ok = registry_store_upsert_content_type(&store, fields[0], content_type, fields[2][0] ? fields[2] : content_type,
+                fields[3], fields[4], fields[5]);
+            break;
+        case 20:
+            ok = length >= 18 && READ_REF(0, 2) && READ_REF(1, 10);
+            if (ok) ok = backend_argument(&store, fields[0], true, error, sizeof(error)) &&
+                content_type_argument(fields[1], true, content_type, sizeof(content_type), error, sizeof(error));
+            if (ok) for (size_t i = store.content_type_count; i > 0; i--) {
+                RegistryContentTypeRecord *record = &store.content_types[i - 1];
+                if (!strcmp(record->service_id, fields[0]) && !strcmp(record->identifier, content_type)) registry_store_remove_content_type_at(&store, i - 1);
+            }
+            break;
+        case 21:
+            ok = length >= 18 && READ_REF(0, 2) && READ_REF(1, 10) &&
+                content_type_argument(fields[1], false, content_type, sizeof(content_type), error, sizeof(error)) &&
+                build_content_type_list(&store, fields[0], content_type, &response);
+            break;
+        case 22: case 23: {
+            size_t base = type == 22 ? 10 : 2;
+            ok = length >= (type == 22 ? 42u : 26u) && READ_REF(0, base) && READ_REF(1, base + 8) && READ_REF(2, base + 16) &&
+                (type == 23 || READ_REF(3, 34)) &&
+                backend_argument(&store, fields[0], false, error, sizeof(error)) &&
+                content_type_argument(fields[2], true, content_type, sizeof(content_type), error, sizeof(error)) &&
+                registry_resolve_frontend_id_for_backend(&store, fields[0], fields[1], endpoint, sizeof(endpoint), error, sizeof(error));
+            if (ok && type == 22) {
+                ok = registry_store_find_frontend_const(&store, endpoint) != NULL;
+                if (!ok) snprintf(error, sizeof(error), "Frontend not registered.");
+                else ok = registry_store_upsert_opener(&store, content_type, endpoint, fields[3], (int)read_uint32_le(request + 2),
+                    read_uint32_le(request + 6));
+            }
+            if (ok && type == 23) for (size_t i = store.opener_count; i > 0; i--) {
+                RegistryFileOpenerRecord *record = &store.openers[i - 1];
+                if (!strcmp(record->frontend_id, endpoint) && !strcmp(record->extension, content_type)) registry_store_remove_opener_at(&store, i - 1);
+            }
+            break;
+        }
+        case 24:
+            ok = length >= 26 && READ_REF(0, 2) && READ_REF(1, 10) && READ_REF(2, 18) &&
+                content_type_argument(fields[2], false, content_type, sizeof(content_type), error, sizeof(error)) &&
+                build_opener_list(&store, fields[0], fields[1], content_type, &response);
+            break;
+        case 25:
+            ok = length >= 18 && READ_REF(0, 2) && READ_REF(1, 10) &&
+                build_file_openers(&store, fields[0], fields[1], &response, error, sizeof(error));
+            break;
         case 28: case 29: case 30:
             ok = READ_REF(0, 2) && fields[0][0];
             if (ok && type == 28) {
@@ -340,12 +525,15 @@ __declspec(dllexport) int __cdecl OuterShellRegistryRequest(const char *path, co
     }
     if (!ok || !response.length) {
         free(response.data); response = (StringBuilder){0};
-        bool list = type == 12 || type == 15 || type == 18 || type == 33;
-        uint16_t response_type = list ? (type == 12 ? 101 : type == 15 ? 102 : type == 18 ? 103 : 108) : 100;
-        bool built = binary_append_zero(&response, 22) && binary_write_u16_at(&response, 0, response_type) &&
+        bool list = type == 12 || type == 15 || type == 18 || type == 21 || type == 24 || type == 33;
+        uint16_t response_type = type == 12 ? 101 : type == 15 ? 102 : type == 18 ? 103 : type == 21 ? 104 : type == 24 ? 105 :
+            type == 25 ? 106 : type == 33 ? 108 : 100;
+        bool built = binary_append_zero(&response, type == 25 ? 18 : 22) && binary_write_u16_at(&response, 0, response_type) &&
             binary_write_u32_at(&response, 2, ok ? 0 : 1);
-        if (built && list) built = response_text(&response, 6, ok ? "" : error) &&
-            binary_write_u32_at(&response, 18, type == 12 ? 36 : type == 15 ? 88 : type == 18 ? 16 : CONTAINER_LIST_ROW_SIZE);
+        if (built && type == 25) built = response_text(&response, 6, ok ? "" : error);
+        else if (built && list) built = response_text(&response, 6, ok ? "" : error) &&
+            binary_write_u32_at(&response, 18, type == 12 ? 36 : type == 15 ? 88 : type == 18 ? 16 : type == 21 ? 48 : type == 24 ? 32 :
+                CONTAINER_LIST_ROW_SIZE);
         else if (built) built = binary_append_data_ref_at(&response, 6, output.data, output.length) &&
             response_text(&response, 14, ok ? "" : error);
         if (!built) { free(response.data); response = (StringBuilder){0}; }

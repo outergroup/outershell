@@ -177,8 +177,8 @@ path. `content_type` is the type each opener is registered for, and `url` is
 the opener's URL template resolved for the file. Rows from the user registry
 come before rows from the system registry.
 
-Not available on Windows: Outer Shell for Windows doesn't register content
-types or openers yet.
+On Windows, the URL of a named-pipe endpoint starts with its `\\.\pipe\`
+path, and there is no system registry.
 
 ## Typed Socket Query
 

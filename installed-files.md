@@ -253,7 +253,7 @@ Bundled app table:
 
 ## User-Created Backends
 
-Backends created from the Add Apps UI are user installs, except in Linux direct-root mode. In that case they are system installs.
+Backends created from the Add Endpoints dialog are user installs, except in Linux direct-root mode. In that case they are system installs.
 
 macOS:
 
