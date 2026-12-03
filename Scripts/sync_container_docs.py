@@ -55,8 +55,8 @@ agent.
 
 ## Connect to the container
 
-In Outer Shell, choose **Add more… → Coding agent** under the container, pick
-**Inside container**, and copy the prompt. Outer Loop includes the SSH command
+In Outer Shell, open the container's gear menu, choose **Edit Container…**,
+then **Coding agent**, pick **Inside container**, and copy the prompt. Outer Loop includes the SSH command
 and the command to enter that specific container. You can also use the container terminal's **Copy SSH
 command** action. Run that complete command from your computer; a host-only SSH
 connection does not enter the container.
