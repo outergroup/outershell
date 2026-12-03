@@ -95,7 +95,7 @@ New containers start from an ordinary Linux image, followed by two lines that
 add and start Outer Shell's in-container tools:
 
 ```dockerfile
-FROM debian:bookworm
+FROM debian:trixie
 COPY --from=outershell/support /outershell-rootfs/ /
 ENTRYPOINT ["/usr/local/bin/outershell-container-init"]
 ```

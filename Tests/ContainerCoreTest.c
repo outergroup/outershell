@@ -757,11 +757,33 @@ static void test_apple_runtime(void) {
     subject = fake_subject("outershell-container-11111111-2222-3333-4444-555555555555", true);
     expect(container_rebuild(&host, &subject, &result) && result.running, "an Apple container with its own name is rebuilt");
     {
+        const char *stopped = strstr(fake.commands.data, "\nstop outershell-container-11111111-2222-3333-4444-555555555555\n");
         const char *removed = strstr(fake.commands.data, "\ndelete --force outershell-container-11111111-2222-3333-4444-555555555555\n");
         const char *created = strstr(fake.commands.data, "\ncreate --name outershell-container-11111111-2222-3333-4444-555555555555 ");
-        expect(removed && created && removed < created && !strstr(fake.commands.data, "\nrename ") &&
-               !strstr(fake.commands.data, "\nstop "), "a runtime that can't rename removes the container first");
+        expect(stopped && removed && created && stopped < removed && removed < created &&
+               !strstr(fake.commands.data, "\nrename "),
+               "a runtime that can't rename stops the container, then removes it first");
     }
+    container_result_free(&result);
+
+    host = apple_host();
+    rebuild_fixture();
+    fake_respond("stop", false, "no\n");
+    fake_respond("volume inspect", false, "");
+    subject = fake_subject("outershell-container-11111111-2222-3333-4444-555555555555", true);
+    expect(!container_rebuild(&host, &subject, &result) && !result.replaced &&
+           !strstr(fake.commands.data, "\ndelete --force outershell-container-11111111-2222-3333-4444-555555555555\n"),
+           "a container that can't be stopped for replacement is kept");
+    expect_text("stop failure", "", container_copy_text(result.error), "Could not stop the existing container for replacement.");
+    container_result_free(&result);
+
+    host = apple_host();
+    rebuild_fixture();
+    fake_respond("create", true, "outershell-container-11111111-2222-3333-4444-555555555555\n");
+    fake_respond("volume inspect", false, "");
+    subject = fake_subject("outershell-container-11111111-2222-3333-4444-555555555555", false);
+    expect(container_rebuild(&host, &subject, &result) && !strstr(fake.commands.data, "\nstop "),
+           "a stopped container that can't be renamed is removed without stopping it");
     container_result_free(&result);
 
     host = apple_host();

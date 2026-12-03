@@ -294,7 +294,7 @@ static OrwvValue *container_provider(Wsl *w, ContainerRuntime runtime) {
     container_set_text(provider, "setupURL", runtime == RUNTIME_DOCKER ?
                        "https://docs.docker.com/desktop/setup/install/windows-install/" :
                        "https://learn.microsoft.com/windows/wsl/wsl-container");
-    container_set_text(provider, "defaultBaseImage", "debian:bookworm");
+    container_set_text(provider, "defaultBaseImage", container_default_base_image);
     return provider;
 }
 

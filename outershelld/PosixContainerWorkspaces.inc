@@ -76,7 +76,12 @@ static void posix_runtime_description(const char *base, char *system, size_t sys
     snprintf(version, version_size, "%s", "");
     if (strstr(lower, "debian")) {
         snprintf(system, system_size, "Debian GNU/Linux");
-        snprintf(version, version_size, "12 (bookworm)");
+        const char *tag = colon ? colon + 1 : "";
+        if (strstr(tag, "bookworm") || !strncmp(tag, "12", 2)) snprintf(version, version_size, "12 (bookworm)");
+        else if (!*tag || strstr(tag, "trixie") || !strncmp(tag, "13", 2) || !strncmp(tag, "stable", 6) ||
+                 !strcmp(tag, "latest"))
+            snprintf(version, version_size, "13 (trixie)");
+        else snprintf(version, version_size, "%s", tag);
     } else if (strstr(lower, "ubuntu")) {
         snprintf(system, system_size, "Ubuntu");
         if (colon) snprintf(version, version_size, "%s", colon + 1);

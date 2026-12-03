@@ -198,8 +198,12 @@ static bool container_rebuild(const ContainerHost *host, const ContainerSubject 
         ok = renamed = container_rename(host, name, aside);
         if (renamed) previous_name = aside;
     } else if (ok && same_name) {
-        result->error = "Could not remove the existing container for replacement.";
-        ok = removed = container_command(host, host->remove_verb, "--force", name);
+        if (subject->running) {
+            result->error = "Could not stop the existing container for replacement.";
+            ok = stopped = container_command(host, "stop", NULL, name);
+        }
+        if (ok) result->error = "Could not remove the existing container for replacement.";
+        ok = ok && (removed = container_command(host, host->remove_verb, "--force", name));
     }
     ok = ok && (created = container_create_named(host, subject, name, true, result));
     if (ok && subject->running && !removed) {

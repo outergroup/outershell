@@ -45,7 +45,7 @@ console.log("PASS: missing/unsupported/stopped/ready runtime UI, setup guidance,
   context.state.providers = [];
   context.safeSpaceRequest = async operation => {
     assert.equal(operation, "checkRuntimes");
-    context.state.providers = [{ id: "docker", name: "Docker", isAvailable: true, status: "ready", detail: "Ready", defaultBaseImage: "debian:bookworm", resources: { maxCPUs: 2, maxMemoryInMB: 3919, defaultCPUs: 2, defaultMemoryInMB: 3919 } }];
+    context.state.providers = [{ id: "docker", name: "Docker", isAvailable: true, status: "ready", detail: "Ready", defaultBaseImage: "debian:trixie", resources: { maxCPUs: 2, maxMemoryInMB: 3919, defaultCPUs: 2, defaultMemoryInMB: 3919 } }];
   };
   vm.runInContext(source.slice(source.indexOf("  function openCreateContainer("), source.indexOf("  function configurationRow(")), context);
   context.openCreateContainer();
@@ -53,7 +53,7 @@ console.log("PASS: missing/unsupported/stopped/ready runtime UI, setup guidance,
   assert.equal(submit.disabled, false);
   assert.equal(recheck.disabled, false);
   assert.equal(form.elements.name.value, "My project");
-  assert.equal(form.elements.baseImage.value, "debian:bookworm");
+  assert.equal(form.elements.baseImage.value, "debian:trixie");
   assert.match(form.elements.runtimeProviderID.innerHTML, /docker/);
   assert.equal(message.textContent, "Runtime check complete.");
   assert.equal(form.elements.cpus.value, "2");

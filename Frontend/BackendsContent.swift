@@ -1610,7 +1610,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private lazy var dockerfileEditor: CodeEditor = {
         let editor = CodeEditor(elasticScrolling: elasticScrolling)
         editor.host = self
-        editor.placeholder = "FROM debian:bookworm"
+        editor.placeholder = "FROM debian:trixie"
         editor.tabText = "    "
         editor.accessories = [
             CodeEditor.Accessory(identifier: "cookbook", symbolName: "book.closed", title: "View cookbook"),
@@ -1633,7 +1633,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
     private var selectedSafeSpaceProviderID = "apple.container"
     private var creationCPUs = 4
     private var creationMemoryInMB = 8192
-    private var creationBaseImage = "debian:bookworm"
+    private var creationBaseImage = "debian:trixie"
     private var pendingCreationContainerName = ""
     private var isEditingCreationBaseImage = false
     private var workspaceNamePromptDismissesPanel = false
@@ -17422,7 +17422,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         creationCPUs = resources?.defaultCPUs ?? 4
         creationMemoryInMB = resources?.defaultMemoryInMB ?? 8192
         editingResource = nil
-        creationBaseImage = "debian:bookworm"
+        creationBaseImage = availableSafeSpaceProviders.first(where: { $0.id == providerID })?.defaultBaseImage ?? "debian:trixie"
         pendingCreationContainerName = "Container \(index)"
         isEditingCreationBaseImage = false
         pendingWorkspaceRename = nil
@@ -20370,7 +20370,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 ? (pendingSharedContainerImport != nil
                     ? "/path/on/this/server"
                     : (isCreatingWorkspace && isEditingCreationBaseImage
-                        ? "debian:bookworm"
+                        ? "debian:trixie"
                         : "Container name"))
                 : text
             value.foregroundColor = resolvedCGColor(

@@ -10,3 +10,4 @@ foreach ($tool in @('outershelld', 'outerctl', 'outershell-socket-bridge')) {
 foreach ($file in @('Dockerfile', 'outershell-container-init')) {
     Copy-Item (Join-Path $PSScriptRoot "..\Container\Support\$file") (Join-Path $OutputDirectory $file) -Force
 }
+Copy-Item (Join-Path $PSScriptRoot "..\Container\Support\share") $OutputDirectory -Recurse -Force

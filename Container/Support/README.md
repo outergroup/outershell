@@ -4,7 +4,7 @@ Managed containers get Outer Shell's in-container tools from a small local
 image named `outershell/support`. Dockerfiles copy it in right after `FROM`:
 
 ```dockerfile
-FROM debian:bookworm
+FROM debian:trixie
 COPY --from=outershell/support /outershell-rootfs/ /
 ENTRYPOINT ["/usr/local/bin/outershell-container-init"]
 ```

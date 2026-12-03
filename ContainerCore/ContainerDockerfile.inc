@@ -4,7 +4,7 @@
 
 static const char container_support_image[] = "outershell/support";
 static const char container_support_line[] = "COPY --from=outershell/support /outershell-rootfs/ /";
-static const char container_default_base_image[] = "debian:bookworm";
+static const char container_default_base_image[] = "debian:trixie";
 static const char container_init_path[] = "/usr/local/bin/outershell-container-init";
 static const char container_entrypoint_line[] = "ENTRYPOINT [\"/usr/local/bin/outershell-container-init\"]";
 
@@ -66,10 +66,11 @@ static char *container_base_image(const char *dockerfile) {
 }
 
 // Rewrites Dockerfiles from before the support image. The old Outer Shell base
-// image becomes Debian plus the support line, and the old bootstrap install
-// steps become the support line.
+// image becomes the Debian release it was built on, plus the support line, and
+// the old bootstrap install steps become the support line.
 static char *container_upgraded_dockerfile(const char *dockerfile) {
     static const char legacy_base[] = "outershell/container-base:";
+    static const char legacy_base_replacement[] = "debian:bookworm";
     static const char legacy_copy[] = "COPY --chmod=0755 .outershell/bootstrap/ /tmp/outershell-bootstrap/";
     static const char legacy_run[] = "RUN /tmp/outershell-bootstrap/install.sh && rm -rf /tmp/outershell-bootstrap";
     StringBuilder text = {0};
@@ -102,7 +103,7 @@ static char *container_upgraded_dockerfile(const char *dockerfile) {
             ok = sb_append(&text, container_support_line) && (!newline || sb_append(&text, "\n"));
         } else if (container_line_is(start, trimmed, legacy_run)) {
         } else if (image && image_length > strlen(legacy_base) && !strncmp(image, legacy_base, strlen(legacy_base))) {
-            ok = sb_append_n(&text, line, (size_t)(image - line)) && sb_append(&text, container_default_base_image) &&
+            ok = sb_append_n(&text, line, (size_t)(image - line)) && sb_append(&text, legacy_base_replacement) &&
                  sb_append_n(&text, image + image_length, (size_t)(line + length - (image + image_length))) &&
                  sb_append(&text, "\n") && sb_append(&text, container_support_line) &&
                  (!newline || sb_append(&text, "\n"));
