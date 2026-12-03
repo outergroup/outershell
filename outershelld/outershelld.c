@@ -9149,6 +9149,35 @@ static bool unregister_external_backend(const char *service_id, char *message, s
     return true;
 }
 
+#ifdef __APPLE__
+// Removes the OuterSSH homepage that the installer wrote, if it still points at
+// Outer Shell, as the installer script's remove_outerssh_homepage does.
+static void remove_outerssh_homepage(void) {
+    static const char kHomepage[] = "http+unix://%2Flaunchd%2Fuser%2Forg.outershell.OuterShell/";
+    const char *home = home_directory();
+    if (!home[0]) return;
+    char path[PATH_MAX];
+    if (snprintf(path, sizeof(path), "%s/Library/Application Support/org.outerssh/homepage", home) >= (int)sizeof(path)) {
+        return;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > 8192) return;
+    FILE *file = fopen(path, "r");
+    if (!file) return;
+    char text[8194];
+    size_t length = fread(text, 1, sizeof(text) - 1, file);
+    fclose(file);
+    text[length] = '\0';
+    size_t start = 0;
+    while (start < length && strchr(" \t\r\n", text[start])) start++;
+    while (length > start && strchr(" \t\r\n", text[length - 1])) length--;
+    if (length - start == sizeof(kHomepage) - 1 && !memcmp(text + start, kHomepage, length - start) &&
+        unlink(path) != 0 && errno != ENOENT) {
+        log_event("Could not remove the OuterSSH homepage %s: %s", path, strerror(errno));
+    }
+}
+#endif
+
 static bool uninstall_local_home_screen(const char *sudo_password,
                                         bool *needs_password,
                                         bool remove_user_state,
@@ -9227,6 +9256,7 @@ static bool uninstall_local_home_screen(const char *sudo_password,
     }
 
     unlink_advertised_home_screen_socket();
+    remove_outerssh_homepage();
 
     pid_t parent_pid = getpid();
     pid_t child = fork();
