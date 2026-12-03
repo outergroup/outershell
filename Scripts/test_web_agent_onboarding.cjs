@@ -11,7 +11,7 @@ vm.createContext(context); vm.runInContext(quote + functions, context);
 context.window.outerLoop = {sessionContext: {sshCommandArguments: ["ssh", "-p", "2222", "-i", "/keys/my key", "me@host"]}};
 assert.equal(context.agentConnection().command, "ssh -p 2222 -i '/keys/my key' me@host");
 const prompt = context.agentPrompt("Install Jupyter.");
-assert.match(prompt, /ssh -p 2222/); assert.match(prompt, /https:\/\/outershell.org\/api\//); assert.match(prompt, /Install Jupyter/);
+assert.match(prompt, /ssh -p 2222/); assert.match(prompt, /https:\/\/outershell.org\/llms\.txt/); assert.match(prompt, /Install Jupyter/);
 vm.runInContext(source.slice(source.indexOf("  function containerCommands("), source.indexOf("  function containerCommandsHTML(")) + source.slice(source.indexOf("  function containerCommandVariants("), source.indexOf("  function openContainerCommand(")), context);
 context.state.addWorkspace = {id: "test", name: "Experiment container", runtimeKind: "docker", shellCommand: "docker exec -it 'my container' /bin/sh"};
 const containerPrompt = context.agentPrompt("Install Jupyter.");

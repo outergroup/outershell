@@ -1,88 +1,92 @@
 # Outer Shell container
 
-You are configuring an OCI container managed by Outer Shell. You may install
-software, create services, and otherwise change this container as needed for
-the user's request.
+You're working inside a container that Outer Shell manages. You can install
+software, create services, and change the container however the user's request
+needs.
 
-Keep experiments and notebooks in /work, if the container has it, unless the
-user selects another mounted or persistent directory.
+Keep experiments and notebooks in /work, if the container has one, unless the
+user picks another mounted or persistent folder.
 
 ## Preserve the result
 
-First check whether `/var/lib/outershell/project` exists. If it does, this is a
-self-modifying container: its build context is mounted there and you can edit
-it. If it does not, this is a sealed container: its build context lives on the
-host where you cannot see it. In a sealed container, make the change in the
-running container, then give the user the exact Dockerfile lines (and any
-files to place beside the Dockerfile) that would make it survive a rebuild,
-and say that the live change will be lost on the next rebuild until they add
-them. The rest of this section is for self-modifying containers.
+First, check whether `/var/lib/outershell/project` exists.
 
-The reproducible source of truth is the ordinary Docker build context mounted
-at `/var/lib/outershell/project`. Its Dockerfile is:
+- If it does, this is a self-modifying container. Its build context is mounted
+  there, and you can edit it.
+- If it doesn't, this is a sealed container. Its build context is on the host,
+  where you can't see it. Make the change in the running container, then give
+  the user the exact Dockerfile lines, and any files to put beside the
+  Dockerfile, that would make it survive a rebuild. Tell them the change will
+  be lost at the next rebuild until they add those lines.
+
+The rest of this section is for self-modifying containers.
+
+The build context at `/var/lib/outershell/project` is an ordinary Docker build
+context, and it's the source of truth. Its Dockerfile is:
 
 ```text
 /var/lib/outershell/project/Dockerfile
 ```
 
-When a requested change should survive a rebuild or move to another server,
-edit that Dockerfile and any files beside it. Prefer portable, noninteractive,
-idempotent Dockerfile instructions. A root process may edit this project
-directly. Do not create a second build definition or initialization system.
+When a change should survive a rebuild, or move to another server, make it in
+that Dockerfile and the files beside it. Prefer Dockerfile instructions that are
+portable, noninteractive, and safe to run twice. A root process can edit the
+build context directly. Don't create a second build definition or startup
+system.
 
-Keep the line `COPY --from=outershell/support /outershell-rootfs/ /` directly
-after the Dockerfile's final `FROM`. It installs Outer Shell's in-container
-tools, which `outerctl image` lines and the container's startup depend on. You
-may change the `FROM` image, but keep this line after it. Also keep the line
+Keep the line `COPY --from=outershell/support /outershell-rootfs/ /` right
+after the Dockerfile's final `FROM`. It installs Outer Shell's tools in the
+container, which `outerctl image` and the container's startup depend on. You
+can change the `FROM` image, but keep this line after it. Also keep the line
 `ENTRYPOINT ["/usr/local/bin/outershell-container-init"]`, which starts those
-tools and must run as root. `CMD` has no effect: publish servers with
+tools and has to run as root. `CMD` has no effect: publish servers with
 `outerctl image backend upsert` instead. Those servers start with the image's
 `ENV`.
 
-After recording a durable change, prefer to mirror it in the running container
-so the user can use it immediately. For example, install the same packages,
-write the same configuration, create the same directories, and start or
-restart the affected service in the live instance. The Dockerfile remains the
-source of truth; a live-only change is not complete.
+Once you've recorded a change in the Dockerfile, make the same change in the
+running container too, so the user can use it right away. For example, install
+the same packages, write the same configuration, create the same folders, and
+start or restart the affected service. The Dockerfile is still the source of
+truth: a change made only in the running container isn't finished.
 
-You have two acceptable ways to finish a durable change:
+There are two good ways to finish a change:
 
-1. Preferably, update the Dockerfile and mirror the result in the live
-   container. Tell the user that the change is available now and will also be
-   reproduced by future rebuilds.
-2. Ask the user to rebuild the container when mirroring is impossible, unsafe,
-   or significantly more difficult than rebuilding. Explain why the rebuild is
-   needed.
+1. Preferably, update the Dockerfile and make the same change in the running
+   container. Tell the user it's available now, and that future rebuilds will
+   keep it.
+2. Ask the user to rebuild the container, when making the change live is
+   impossible, unsafe, or much harder than rebuilding. Explain why it needs a
+   rebuild.
 
-Do not make the user rebuild merely because the Dockerfile changed. Build-only
-instructions such as `COPY`, `ENV`, `USER`, and `VOLUME` may require a rebuild,
-but mirror their intended effect when a safe runtime equivalent exists. Do not
-run Docker, `container`, or another host container engine from inside this
-container.
+Don't make the user rebuild just because the Dockerfile changed. Build-only
+instructions such as `COPY`, `ENV`, `USER`, and `VOLUME` may need a rebuild, but
+when there's a safe way to get the same effect at runtime, do that. Don't run
+Docker, `container`, or any other container engine from inside this container.
 
 Folder mounts, persistent volumes, environment variables, and secrets are
-runtime configuration owned by Outer Shell. Do not add, remove, or change host
-mounts from inside the container. Treat explicitly mounted user folders as
-user data and modify their contents only when the request calls for it. Never
-put credentials or secret values in the Dockerfile or image.
+settings that Outer Shell owns. Don't add, remove, or change host mounts from
+inside the container. Treat folders the user mounted as their data, and change
+what's in them only when the request calls for it. Never put credentials or
+other secrets in the Dockerfile or image.
 
 ## Publish tools in Outer Shell
 
-Outer Shell support is installed in this image. Use build-time `outerctl image`
-commands in the Dockerfile so published tools return after every rebuild:
+Outer Shell's support is installed in this image. Declare the tools you publish
+with `outerctl image` commands in the Dockerfile, so they come back after every
+rebuild:
 
 - `outerctl image backend upsert` and `outerctl image endpoint upsert` publish
-  a server and its endpoints, such as a browser or Outerframe app. They take
+  a server and its endpoints, such as a web app or an outerframe app. They take
   the options of `outerctl backend upsert` and `outerctl endpoint upsert`.
-- `outerctl image add-command` publishes a command-line tool whose launch
-  command can be copied from Outer Shell.
+- `outerctl image add-command` publishes a command line tool, with a launch
+  command the user can copy from Outer Shell.
 
 Read `/usr/local/share/outershell/OUTERCTL.md` before adding or changing a
-published tool. Use stable, descriptive IDs. Reference icon files by absolute
-path with `--icon-path`; there is no built-in icon-name registry.
+published tool. Use stable, descriptive IDs. Give icon files by absolute path
+with `--icon-path`; there's no set of built-in icon names.
 
-After editing the Dockerfile, summarize both the durable change and anything
-you mirrored into the live container. Ask the user to rebuild the container
-(**Edit Container… → Save & rebuild** in Outer Shell) only when the live result could not reasonably be produced.
-Do not claim a newly declared app or command is available until it has been
-published in the running container or by a rebuild.
+After editing the Dockerfile, summarize the change, and anything you also did in
+the running container. Ask the user to rebuild the container (**Edit Container…
+→ Save & rebuild** in Outer Shell) only when you couldn't reasonably make the
+change live. Don't say a newly declared app or command is available until it's
+been published, in the running container or by a rebuild.

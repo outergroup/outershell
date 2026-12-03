@@ -3,7 +3,7 @@
 The first card in the HTML and outerframe “Add more…” flow is “Coding agent”, selected by
 default. It offers two paths without adding any homepage UI.
 “Use your coding agent” shows an inline copyable prompt ending with “[Your request here]”, with the integration guide at
-https://outershell.org/api/ and the SSH command supplied by Outer Loop's session
+https://outershell.org/llms.txt and the SSH command supplied by Outer Loop's session
 context. Local Outer Loop sessions use local instructions. Ordinary browsers
 without session context explain that Outer Loop supplies the SSH connection
 automatically; there is no manual SSH entry field.
@@ -46,9 +46,10 @@ other agents it lists the Dockerfile steps: `RUN` to install, a `VOLUME` for its
 settings, then `outerctl image add-command`, or `outerctl image backend upsert`
 and `outerctl image endpoint upsert`.
 
-Container instructions for coding agents are published at
-https://outershell.org/api/containers/, generated from
-`Docs/ContainerAgentInstructions` by `Scripts/sync_container_docs.py`.
+Prompts for working inside a container point to the image's own
+`/usr/local/share/outershell/skills/outer-shell/SKILL.md`, which matches the
+installed version. It and https://outershell.org/api/containers/ are generated
+from `Docs/ContainerAgentInstructions` by `Scripts/sync_container_docs.py`.
 
 Run `Scripts/test_web_agent_onboarding.cjs` and
 `Scripts/test_linux_containers.sh create_builds_and_starts_with_the_shared_arguments`

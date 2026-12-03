@@ -4936,14 +4936,14 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
                 let containerName = workspace.runtimeName.flatMap { $0.isEmpty ? nil : $0 }
                     ?? "outershell-container-\(workspace.id.uuidString.lowercased())"
                 parts.append("Run commands inside the “\(workspace.name)” container using:\n\(workspace.runtimeKind == "apple.container" ? "container" : "docker") exec \(containerName) /bin/bash -lc '<command>'")
-                parts.append("Read https://outershell.org/api/containers/ for instructions. Keep durable installs and app registrations in the Dockerfile and build context. Use existing mounted folders or persistent volumes for user data. Work only inside the container and its existing mounts. Do not change host mounts or invoke the host container engine from inside the container. For host configuration, ask the user to use Folder mounts or a whole-server coding agent.")
+                parts.append("Read /usr/local/share/outershell/skills/outer-shell/SKILL.md for instructions. Keep durable installs and app registrations in the Dockerfile and build context. Use existing mounted folders or persistent volumes for user data. Work only inside the container and its existing mounts. Do not change host mounts or invoke the host container engine from inside the container. For host configuration, ask the user to use Folder mounts or a whole-server coding agent.")
             } else {
                 parts.append("Help me update the “\(workspace.name)” container in Outer Shell (ID: \(workspace.id.uuidString.lowercased())).")
-                parts.append("Read https://outershell.org/api/containers/ for container configuration instructions. Inspect its current configuration and preserve unrelated settings. Use Outer Shell to manage folder mounts, environment variables, networking, and rebuilds. Keep durable installs and app registrations in the Dockerfile and build context, and user data in persistent or mounted folders.")
+                parts.append("Inspect its current configuration and preserve unrelated settings. Use Outer Shell to manage folder mounts, environment variables, networking, and rebuilds. Keep durable installs and app registrations in the Dockerfile and build context, and user data in persistent or mounted folders.")
             }
             parts.append("When practical, apply changes to the running container and make the equivalent changes in the Dockerfile or build context, so they’re usable immediately and survive a rebuild. Rebuild only when necessary; explain when a change requires one.")
         }
-        parts.append("Read https://outershell.org/api/ for Outer Shell integration instructions. Make each registered app open ready to use; for private per-user apps that support URL-token authentication, include the app’s launch token in the registered URL, keep TCP authentication enabled, and verify the link with a fresh session.")
+        parts.append("Read https://outershell.org/llms.txt for Outer Shell integration instructions. Make each registered app open ready to use; for private per-user apps that support URL-token authentication, include the app’s launch token in the registered URL, keep TCP authentication enabled, and verify the link with a fresh session.")
         parts.append("[Your request here]")
         return parts.joined(separator: "\n\n")
     }

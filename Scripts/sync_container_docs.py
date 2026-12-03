@@ -47,30 +47,33 @@ skill_body = agent[agent.index("## Preserve the result"):]
 (support / "skills/outer-shell/SKILL.md").write_text(skill_header + skill_body)
 if args.site is None:
     raise SystemExit(0)
-intro = """# Container endpoints
+intro = """# Inside a container
 
-Use this guide to install software and register endpoints inside an existing
-Outer Shell container, whether you edit its Dockerfile directly or use a coding
-agent.
+This page is for installing software and registering endpoints from inside an
+Outer Shell container, whether you edit its Dockerfile yourself or have a
+coding agent do it. To register endpoints from the host, see
+[outerctl and the socket API](https://outershell.org/api/).
 
 ## Connect to the container
 
 In Outer Shell, open the container's gear menu, choose **Edit Container…**,
-then **Coding agent**, pick **Inside container**, and copy the prompt. Outer Loop includes the SSH command
-and the command to enter that specific container. You can also use the container terminal's **Copy SSH
-command** action. Run that complete command from your computer; a host-only SSH
-connection does not enter the container.
+then **Coding agent**, pick **Inside container**, and copy the prompt. It
+includes the SSH command and the command that enters this container. The
+container terminal's **Copy SSH command** does the same. Run the whole command
+from your computer: SSH to the host alone doesn't put you in the container.
 
 If your coding agent already runs inside the container, work there directly.
-Check the environment before installing anything. The instructions below assume
-an Outer Shell-enabled image with `outerctl` installed. Host apps use the
-[general integration API](https://outershell.org/api/) instead.
+Check the environment before installing anything. The rest of this page assumes
+the image has Outer Shell's support, with `outerctl` installed.
 
 """
 body = intro + agent.replace("# Outer Shell container", "## Configure the container", 1)
 body = body.replace("Read `/usr/local/share/outershell/OUTERCTL.md` before adding or changing a\npublished tool.", "Read the publishing reference below before adding or changing a published tool.")
-body += "\n---\n\n" + reference
-(args.site / "container-apps.md").write_text("---\nlayout: page\ntitle: Container endpoints\nparent: API\nnav_order: 1\npermalink: /api/containers/\n---\n\n[Download these instructions as Markdown](/api/containers/instructions.md)\n\n" + body)
-output = args.site / "api/containers"
-output.mkdir(parents=True, exist_ok=True)
-(output / "instructions.md").write_text(body)
+fenced = False
+nested = []
+for line in reference.splitlines(keepends=True):
+    if line.startswith("```"):
+        fenced = not fenced
+    nested.append("#" + line if not fenced and line.startswith("#") else line)
+body += "\n" + "".join(nested)
+(args.site / "_reference/container-apps.md").write_text("---\nlayout: page\ntitle: Inside a container\nnav_order: 2\npermalink: /api/containers/\n---\n\n" + body)
