@@ -68,10 +68,10 @@ Linux public install:
 - `<user-state>/outer-shell/app-icon.png`
 - `<user-state>/outer-shell/version`
 - `<user-state>/outer-shell/logs/OuterShellBackend.log`
-- `<user-state>/outershelld/outershelld`, or a symlink to `/opt/outershell/libexec/outershelld` when matching root support is installed
+- `<user-state>/outershelld/outershelld`
 - `<user-state>/outershelld/version`
 - `<user-state>/outershelld/logs/outershelld.log`
-- `<user-state>/bin/outerctl`, or a symlink to `/opt/outershell/bin/outerctl` when matching root support is installed
+- `<user-state>/bin/outerctl`
 - `$HOME/.config/systemd/user/org.outershell.OuterShell.service`
 - `$HOME/.config/systemd/user/org.outershell.OuterShell.socket`
 - `$HOME/.config/systemd/user/outershelld.service`
@@ -116,7 +116,7 @@ Downloaded bundled app staging directories are removed after a successful instal
 
 ## Linux Root Support
 
-A non-root Linux Outer Shell can promote `outershelld` and `outerctl` into system scope the first time it needs to install, uninstall, or update root-owned records. This installs the system `outershelld` API socket and rewires the user executable paths to the root-owned binaries:
+A non-root Linux Outer Shell can promote `outershelld` and `outerctl` into system scope the first time it needs to install, uninstall, or update root-owned records. This installs the system `outershelld` API socket and root-owned copies of the binaries. Each user install keeps its own `outershelld` and `outerctl`, so one user's update never changes the daemon that serves another user's registry:
 
 - `/opt/outershell/libexec/outershelld`
 - `/opt/outershell/libexec/version`
@@ -125,9 +125,9 @@ A non-root Linux Outer Shell can promote `outershelld` and `outerctl` into syste
 - `/etc/systemd/system/outershelld.socket`
 - `/var/log/outershell/outershelld.log`
 - `/run/outershelld-api`
-- `<user-state>/outershelld/outershelld -> /opt/outershell/libexec/outershelld`
-- `<user-state>/bin/outerctl -> /opt/outershell/bin/outerctl`
 - `<system-state>/system-binary-users/uid-<uid>`
+
+The shared binaries only move forward. Root bootstrap and user updates replace them only when they are missing or the caller's version is newer than `/opt/outershell/libexec/version`. Before replacing them, Linux finds user installs from older releases whose `<user-state>/outershelld/outershelld` or `<user-state>/bin/outerctl` is still a symlink to the shared copy, and, acting as that user, replaces the symlink with a private copy of the binary it currently runs. Direct-root installs do the same before replacing their binaries. This uses `runuser` or `setpriv` and the default `$HOME/.local/state/outershell` location.
 
 Before proceeding with the app operation, Linux root bootstrap verifies the system API with a read-only `outerctl backend list` request and a 15-second deadline. Failure reports the systemd service status and recent startup log, then stops setup. App-operation errors remain in a selectable web dialog until dismissed. This readiness check uses the Linux `timeout` utility.
 

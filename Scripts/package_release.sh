@@ -750,6 +750,53 @@ restore_selinux_context() {
 OUTERSHELL_SELINUX_SH
 }
 
+linux_shared_binary_shell_functions() {
+    cat <<'OUTERSHELL_SHARED_BINARY_SH'
+outershell_version_newer() {
+    newer_rest=$1
+    older_rest=$2
+    while [ -n "$newer_rest" ] || [ -n "$older_rest" ]; do
+        newer_part=${newer_rest%%.*}
+        older_part=${older_rest%%.*}
+        case "$newer_rest" in *.*) newer_rest=${newer_rest#*.} ;; *) newer_rest= ;; esac
+        case "$older_rest" in *.*) older_rest=${older_rest#*.} ;; *) older_rest= ;; esac
+        case "$newer_part" in ''|*[!0-9]*) newer_part=0 ;; esac
+        case "$older_part" in ''|*[!0-9]*) older_part=0 ;; esac
+        [ "$newer_part" -gt "$older_part" ] && return 0
+        [ "$newer_part" -lt "$older_part" ] && return 1
+    done
+    return 1
+}
+detach_shared_binary_link() {
+    [ -L "$4" ] && [ "$(readlink "$4")" = "$5" ] || return 0
+    detach_script='cp "$2" "$1.detached" && chmod 0755 "$1.detached" && mv -f "$1.detached" "$1"'
+    if command -v runuser >/dev/null 2>&1; then
+        runuser -u "$1" -- sh -c "$detach_script" sh "$4" "$5" && return 0
+    elif command -v setpriv >/dev/null 2>&1; then
+        setpriv --reuid="$2" --regid="$3" --init-groups sh -c "$detach_script" sh "$4" "$5" && return 0
+    fi
+    printf 'Could not give %s a private copy of %s; it will run the updated shared binary.\n' "$1" "$5" >&2
+}
+detach_shared_binary_users() {
+    [ -d "$system_binary_users_dir" ] || return 0
+    for marker in "$system_binary_users_dir"/uid-*; do
+        [ -e "$marker" ] || continue
+        uid=${marker##*/uid-}
+        case "$uid" in 0|*[!0-9]*|'') continue ;; esac
+        [ "$(stat -c %u "$marker" 2>/dev/null || echo invalid)" = "$uid" ] || continue
+        passwd_entry=$(getent passwd "$uid" 2>/dev/null) || continue
+        user_name=${passwd_entry%%:*}
+        user_gid=$(printf '%s\n' "$passwd_entry" | cut -d: -f4)
+        user_home=$(printf '%s\n' "$passwd_entry" | cut -d: -f6)
+        [ -n "$user_name" ] && [ -d "$user_home" ] || continue
+        user_state="$user_home/.local/state/outershell"
+        detach_shared_binary_link "$user_name" "$uid" "$user_gid" "$user_state/outershelld/outershelld" "$system_outershelld_path"
+        detach_shared_binary_link "$user_name" "$uid" "$user_gid" "$user_state/bin/outerctl" "$system_outerctl_path"
+    done
+}
+OUTERSHELL_SHARED_BINARY_SH
+}
+
 system_outershell_home="/var/lib/outershell"
 system_daemon_root="/opt/outershell/libexec"
 system_outershelld_path="$system_daemon_root/outershelld"
@@ -937,28 +984,12 @@ start_internal_service_manager() {
     printf '%s\n' "$daemon_pid" > "$outershelld_pid_path"
 }
 
-root_binaries_match=false
-
 current_user_uses_system_binaries() {
     [ "$root_install" = false ] || return 1
     [ -f "$system_binary_user_marker" ] || return 1
     [ "$(stat -c %u "$system_binary_user_marker" 2>/dev/null || echo invalid)" = "$(id -u)" ] || return 1
     return 0
 }
-
-refresh_root_binaries_match() {
-    root_binaries_match=false
-    [ "${OUTERSHELL_SKIP_SHARED_ROOT_REFRESH:-0}" != 1 ] || return 0
-    if current_user_uses_system_binaries &&
-       [ -x "$system_outershelld_path" ] &&
-       [ -x "$system_outerctl_path" ] &&
-       [ -f "$system_version_path" ] &&
-       [ "$(cat "$system_version_path" 2>/dev/null || true)" = "__OUTER_SHELL_VERSION__" ]; then
-        root_binaries_match=true
-    fi
-}
-
-refresh_root_binaries_match
 
 run_outerctl() {
     OUTERSHELL_HOME="$outershell_home" OUTERSHELLD_API_SOCKET="$api_socket_path" "$outerctl_path" "$@"
@@ -1178,11 +1209,22 @@ refresh_system_binaries_with_sudo() {
     payload_outerctl="$2"
     [ -f "$payload_outershelld" ] || return 0
     [ -f "$payload_outerctl" ] || return 0
+    eval "$(linux_shared_binary_shell_functions)"
+    if [ -x "$system_outershelld_path" ] &&
+       [ -x "$system_outerctl_path" ] &&
+       ! outershell_version_newer "__OUTER_SHELL_VERSION__" "$(cat "$system_version_path" 2>/dev/null || true)"; then
+        return 0
+    fi
 
     refresh_root_script="$(mktemp)"
     cat > "$refresh_root_script" <<EOF
 #!/bin/sh
 set -eu
+system_binary_users_dir="$system_binary_users_dir"
+system_outershelld_path="$system_outershelld_path"
+system_outerctl_path="$system_outerctl_path"
+$(linux_shared_binary_shell_functions)
+detach_shared_binary_users
 mkdir -p "$system_daemon_root" "$(dirname "$system_outerctl_path")"
 install -m 0755 "$payload_outershelld" "$system_outershelld_path"
 install -m 0755 "$payload_outerctl" "$system_outerctl_path"
@@ -1301,6 +1343,11 @@ else
     mkdir -p "$services_dir"
     stop_internal_service_manager
 fi
+if [ "$root_install" = true ]; then
+    eval "$(linux_shared_binary_shell_functions)"
+    detach_shared_binary_users
+fi
+rm -f "$outershelld_path"
 install -m 0755 "$payload/tools/outershelld" "$outershelld_path"
 install -m 0755 "$payload/tools/outerctl" "$payload_outerctl_path"
 rm -rf "$container_support_resources"
@@ -1318,7 +1365,6 @@ rm -rf "$payload_root"
 chmod 0755 "$outershelld_path"
 chmod 0755 "$outer_shell_binary"
 chmod 0755 "$payload_outerctl_path"
-refresh_root_binaries_match
 if [ "$root_install" = true ]; then
     mkdir -p "$system_binary_users_dir"
     chmod 1777 "$system_binary_users_dir"
@@ -1329,11 +1375,8 @@ if [ "$root_install" = true ]; then
     restore_selinux_context "$outershelld_path"
     restore_selinux_context "$outerctl_path"
     restore_selinux_context "$outer_shell_binary"
-elif [ "$root_binaries_match" = true ]; then
-    rm -f "$outershelld_path" "$outerctl_path"
-    ln -s "$system_outershelld_path" "$outershelld_path"
-    ln -s "$system_outerctl_path" "$outerctl_path"
 else
+    rm -f "$outerctl_path"
     install -m 0755 "$payload_outerctl_path" "$outerctl_path"
 fi
 rm -f "$payload_outerctl_path"

@@ -3635,8 +3635,11 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
         }
         if workspaceContextID == nil && workspaceOverviewAvailable {
             let column = groups.count % columns
-            let lastRow = dimensions.suffix(groups.count % columns)
-            let height: CGFloat = column == 0 ? 90 : 80 + (lastRow.map(\.apps).max() ?? 0) + (lastRow.map(\.commands).max() ?? 0) + 62
+            let lastRow = dimensions.suffix(column)
+            let lastRowShowsFooter = groups.suffix(column).contains {
+                $0.workspace?.runtimeKind != "wsl" && $0.workspace?.buildProgress?.phase == "failed"
+            }
+            let height: CGFloat = column == 0 ? 90 : 80 + (lastRow.map(\.apps).max() ?? 0) + (lastRow.map(\.commands).max() ?? 0) + (lastRowShowsFooter ? 62 : 18)
             let frame = CGRect(x: horizontalInset + CGFloat(column) * (cardWidth + gap), y: tops[column] - height, width: cardWidth, height: height)
             workspaceOverviewCreateFrame = frame
             renderAddContainerCard(frame: frame)
@@ -4032,10 +4035,7 @@ private final class BackendsHandler: NSObject, OuterframeHostDelegate, SingleLin
 
         let border = CAShapeLayer()
         border.frame = card.bounds
-        border.path = CGPath(roundedRect: card.bounds.insetBy(dx: 0.5, dy: 0.5),
-                             cornerWidth: 12,
-                             cornerHeight: 12,
-                             transform: nil)
+        border.path = CGPath(rect: card.bounds.insetBy(dx: 0.5, dy: 0.5), transform: nil)
         border.fillColor = nil
         border.strokeColor = resolvedCGColor(.tertiaryLabelColor)
         border.lineWidth = 1

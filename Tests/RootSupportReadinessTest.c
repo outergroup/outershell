@@ -36,6 +36,10 @@ int main(int argc, char **argv) {
         write_linux_selinux_functions(stdout);
         return 0;
     }
+    if (!strcmp(argv[1], "shared-binaries")) {
+        write_linux_shared_binary_functions(stdout);
+        return 0;
+    }
     if (!strcmp(argv[1], "emit")) {
         char quoted[PATH_MAX * 2 + 16];
         shell_quote(argv[2], quoted, sizeof(quoted));

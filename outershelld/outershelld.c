@@ -6861,6 +6861,52 @@ static void write_linux_selinux_functions(FILE *script) {
         "}\n", script);
 }
 
+static void write_linux_shared_binary_functions(FILE *script) {
+    fputs(
+        "outershell_version_newer() {\n"
+        "    newer_rest=$1\n"
+        "    older_rest=$2\n"
+        "    while [ -n \"$newer_rest\" ] || [ -n \"$older_rest\" ]; do\n"
+        "        newer_part=${newer_rest%%.*}\n"
+        "        older_part=${older_rest%%.*}\n"
+        "        case \"$newer_rest\" in *.*) newer_rest=${newer_rest#*.} ;; *) newer_rest= ;; esac\n"
+        "        case \"$older_rest\" in *.*) older_rest=${older_rest#*.} ;; *) older_rest= ;; esac\n"
+        "        case \"$newer_part\" in ''|*[!0-9]*) newer_part=0 ;; esac\n"
+        "        case \"$older_part\" in ''|*[!0-9]*) older_part=0 ;; esac\n"
+        "        [ \"$newer_part\" -gt \"$older_part\" ] && return 0\n"
+        "        [ \"$newer_part\" -lt \"$older_part\" ] && return 1\n"
+        "    done\n"
+        "    return 1\n"
+        "}\n"
+        "detach_shared_binary_link() {\n"
+        "    [ -L \"$4\" ] && [ \"$(readlink \"$4\")\" = \"$5\" ] || return 0\n"
+        "    detach_script='cp \"$2\" \"$1.detached\" && chmod 0755 \"$1.detached\" && mv -f \"$1.detached\" \"$1\"'\n"
+        "    if command -v runuser >/dev/null 2>&1; then\n"
+        "        runuser -u \"$1\" -- sh -c \"$detach_script\" sh \"$4\" \"$5\" && return 0\n"
+        "    elif command -v setpriv >/dev/null 2>&1; then\n"
+        "        setpriv --reuid=\"$2\" --regid=\"$3\" --init-groups sh -c \"$detach_script\" sh \"$4\" \"$5\" && return 0\n"
+        "    fi\n"
+        "    printf 'Could not give %s a private copy of %s; it will run the updated shared binary.\\n' \"$1\" \"$5\" >&2\n"
+        "}\n"
+        "detach_shared_binary_users() {\n"
+        "    [ -d \"$system_binary_users_dir\" ] || return 0\n"
+        "    for marker in \"$system_binary_users_dir\"/uid-*; do\n"
+        "        [ -e \"$marker\" ] || continue\n"
+        "        uid=${marker##*/uid-}\n"
+        "        case \"$uid\" in 0|*[!0-9]*|'') continue ;; esac\n"
+        "        [ \"$(stat -c %u \"$marker\" 2>/dev/null || echo invalid)\" = \"$uid\" ] || continue\n"
+        "        passwd_entry=$(getent passwd \"$uid\" 2>/dev/null) || continue\n"
+        "        user_name=${passwd_entry%%:*}\n"
+        "        user_gid=$(printf '%s\\n' \"$passwd_entry\" | cut -d: -f4)\n"
+        "        user_home=$(printf '%s\\n' \"$passwd_entry\" | cut -d: -f6)\n"
+        "        [ -n \"$user_name\" ] && [ -d \"$user_home\" ] || continue\n"
+        "        user_state=\"$user_home/.local/state/outershell\"\n"
+        "        detach_shared_binary_link \"$user_name\" \"$uid\" \"$user_gid\" \"$user_state/outershelld/outershelld\" \"$system_outershelld_path\"\n"
+        "        detach_shared_binary_link \"$user_name\" \"$uid\" \"$user_gid\" \"$user_state/bin/outerctl\" \"$system_outerctl_path\"\n"
+        "    done\n"
+        "}\n", script);
+}
+
 static void write_linux_root_support_readiness_check(FILE *script, const char *quoted_outerctl) {
     fputs(
         "root_support_since=$(date '+%Y-%m-%d %H:%M:%S')\n"
@@ -6977,8 +7023,6 @@ static bool ensure_root_helper_installed(const char *sudo_password, bool *needs_
     default_outershell_install_root(user_install_root, sizeof(user_install_root));
     char user_daemon_root[PATH_MAX];
     default_outershelld_install_root(user_daemon_root, sizeof(user_daemon_root));
-    char user_outershelld[PATH_MAX];
-    snprintf(user_outershelld, sizeof(user_outershelld), "%s/outershelld", user_daemon_root);
     char user_version[PATH_MAX];
     snprintf(user_version, sizeof(user_version), "%s/version", user_daemon_root);
     char user_outerctl_parent[PATH_MAX];
@@ -7019,7 +7063,6 @@ static bool ensure_root_helper_installed(const char *sudo_password, bool *needs_
 
     char quoted_service_name[320];
     char quoted_socket_name[320];
-    char quoted_user_outershelld[PATH_MAX + 8];
     char quoted_user_version[PATH_MAX + 8];
     char quoted_user_outerctl[PATH_MAX + 8];
     char quoted_system_install_root[PATH_MAX + 8];
@@ -7031,7 +7074,6 @@ static bool ensure_root_helper_installed(const char *sudo_password, bool *needs_
     char quoted_system_user_marker[PATH_MAX + 8];
     shell_quote(service_name, quoted_service_name, sizeof(quoted_service_name));
     shell_quote(socket_name, quoted_socket_name, sizeof(quoted_socket_name));
-    shell_quote(user_outershelld, quoted_user_outershelld, sizeof(quoted_user_outershelld));
     shell_quote(user_version, quoted_user_version, sizeof(quoted_user_version));
     shell_quote(user_outerctl, quoted_user_outerctl, sizeof(quoted_user_outerctl));
     shell_quote(system_install_root, quoted_system_install_root, sizeof(quoted_system_install_root));
@@ -7067,9 +7109,50 @@ static bool ensure_root_helper_installed(const char *sudo_password, bool *needs_
             "chmod 1777 %s\n"
             "touch %s\n"
             "chown %ld:%ld %s 2>/dev/null || true\n"
-            "rm -f /usr/local/libexec/outershelld-root-helper\n"
-            "if [ \"$(readlink -f %s 2>/dev/null || printf '%%s' %s)\" != \"$(readlink -f %s 2>/dev/null || printf '%%s' %s)\" ]; then install -m 0755 %s %s; fi\n"
-            "if [ \"$(readlink -f %s 2>/dev/null || printf '%%s' %s)\" != \"$(readlink -f %s 2>/dev/null || printf '%%s' %s)\" ]; then install -m 0755 %s %s; fi\n"
+            "rm -f /usr/local/libexec/outershelld-root-helper\n",
+            quoted_service_name,
+            quoted_socket_name,
+            service_name,
+            socket_name,
+            quoted_system_install_root,
+            quoted_system_outerctl_parent,
+            quoted_system_root,
+            quoted_system_users_dir,
+            quoted_system_users_dir,
+            quoted_system_user_marker,
+            (long)owner_uid,
+            (long)owner_uid,
+            quoted_system_user_marker);
+    fprintf(script,
+            "system_binary_users_dir=%s\n"
+            "system_outershelld_path=%s\n"
+            "system_outerctl_path=%s\n",
+            quoted_system_users_dir,
+            quoted_system_outershelld,
+            quoted_system_outerctl);
+    write_linux_shared_binary_functions(script);
+    fprintf(script,
+            "user_version_value=$(cat %s 2>/dev/null || true)\n"
+            "system_version_value=$(cat %s 2>/dev/null || true)\n"
+            "if [ ! -x \"$system_outershelld_path\" ] || [ ! -x \"$system_outerctl_path\" ] ||\n"
+            "   outershell_version_newer \"$user_version_value\" \"$system_version_value\"; then\n"
+            "  detach_shared_binary_users\n"
+            "  if [ \"$(readlink -f %s 2>/dev/null || printf '%%s' %s)\" != \"$(readlink -f \"$system_outershelld_path\" 2>/dev/null || printf '%%s' \"$system_outershelld_path\")\" ]; then install -m 0755 %s \"$system_outershelld_path\"; fi\n"
+            "  if [ \"$(readlink -f %s 2>/dev/null || printf '%%s' %s)\" != \"$(readlink -f \"$system_outerctl_path\" 2>/dev/null || printf '%%s' \"$system_outerctl_path\")\" ]; then install -m 0755 %s \"$system_outerctl_path\"; fi\n"
+            "  printf '%%s\\n' \"${user_version_value:-root-support}\" > %s\n"
+            "fi\n"
+            "chmod 0644 %s\n",
+            quoted_user_version,
+            quoted_system_version,
+            quoted_executable,
+            quoted_executable,
+            quoted_executable,
+            quoted_user_outerctl,
+            quoted_user_outerctl,
+            quoted_user_outerctl,
+            quoted_system_version,
+            quoted_system_version);
+    fprintf(script,
             "cat > /etc/systemd/system/outershelld.socket <<'__OUTERSHELLD_SOCKET__'\n"
             "[Unit]\n"
             "Description=Outer Shell API Socket\n"
@@ -7098,52 +7181,11 @@ static bool ensure_root_helper_installed(const char *sudo_password, bool *needs_
             "[Install]\n"
             "WantedBy=multi-user.target\n"
             "__OUTERSHELLD_SERVICE__\n"
-            "if [ -f %s ]; then cp %s %s; else printf '%%s\\n' 'root-support' > %s; fi\n"
-            "chmod 0644 %s\n"
             "touch /var/log/outershell/outershelld.log\n"
             "chmod 0644 /var/log/outershell/outershelld.log\n"
-            "rm -f %s %s\n"
-            "ln -s %s %s\n"
-            "ln -s %s %s\n"
             "systemctl --system daemon-reload\n"
             "systemctl --system enable outershelld.socket >/dev/null 2>&1\n",
-            quoted_service_name,
-            quoted_socket_name,
-            service_name,
-            socket_name,
-            quoted_system_install_root,
-            quoted_system_outerctl_parent,
-            quoted_system_root,
-            quoted_system_users_dir,
-            quoted_system_users_dir,
-            quoted_system_user_marker,
-            (long)owner_uid,
-            (long)owner_uid,
-            quoted_system_user_marker,
-            quoted_executable,
-            quoted_system_outershelld,
-            quoted_system_outershelld,
-            quoted_system_outershelld,
-            quoted_executable,
-            quoted_system_outershelld,
-            quoted_user_outerctl,
-            quoted_system_outerctl,
-            quoted_system_outerctl,
-            quoted_system_outerctl,
-            quoted_user_outerctl,
-            quoted_system_outerctl,
-            g_home_screen_public_base_url,
-            quoted_user_version,
-            quoted_user_version,
-            quoted_system_version,
-            quoted_system_version,
-            quoted_system_version,
-            quoted_user_outershelld,
-            quoted_user_outerctl,
-            quoted_system_outershelld,
-            quoted_user_outershelld,
-            quoted_system_outerctl,
-            quoted_user_outerctl);
+            g_home_screen_public_base_url);
     write_linux_selinux_functions(script);
     fprintf(script, "restore_selinux_context %s\nrestore_selinux_context %s\n",
             quoted_system_outershelld, quoted_system_outerctl);
