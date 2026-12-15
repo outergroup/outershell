@@ -297,13 +297,17 @@ static unsigned posix_published_port(const ContainerRecord *record, const OrwvVa
 static bool posix_container_ui(const ContainerRecord *record, uint16_t route, const char *query, const char *body, size_t body_length,
                                uint32_t *status, StringBuilder *response, ContainerError *error);
 
-static OrwvValue *posix_running_services(const ContainerRecord *record) {
+// The services that the container's service manager runs now, and in known,
+// all those it manages; both NULL if they could not be read.
+static OrwvValue *posix_running_services(const ContainerRecord *record, OrwvValue **known) {
     uint32_t status = 0;
     StringBuilder body = {0};
     ContainerError error = {0};
     OrwvValue *services = NULL;
+    *known = NULL;
     if (posix_container_ui(record, 1, "", "", 0, &status, &body, &error) && status == 200 && body.length >= 12) {
         services = orwv_array();
+        *known = orwv_array();
         uint32_t count = read_uint32_le((const unsigned char *)body.data + 8);
         for (uint32_t i = 0; count <= 100000 && 12 + (size_t)count * 8 <= body.length && i < count; i++) {
             StringBuilder parent = body;
@@ -315,6 +319,7 @@ static OrwvValue *posix_running_services(const ContainerRecord *record) {
             uint32_t state_offset = read_uint32_le(backend + 40), state_length = read_uint32_le(backend + 44);
             if (id_offset > length || id_length > length - id_offset || state_offset > length || state_length > length - state_offset)
                 continue;
+            orwv_array_append(*known, container_text_n((const char *)backend + id_offset, id_length));
             if (state_length == 7 && !memcmp(backend + state_offset, "running", 7))
                 orwv_array_append(services, container_text_n((const char *)backend + id_offset, id_length));
         }
@@ -350,7 +355,7 @@ static OrwvValue *posix_app_snapshots(const ContainerRecord *record, const OrwvV
         free(error.text.data);
         return NULL;
     }
-    OrwvValue *running = posix_running_services(record);
+    OrwvValue *known = NULL, *running = posix_running_services(record, &known);
     size_t endpoint_count = 0;
     PosixDeclaredEndpoint *endpoints = posix_declared_endpoints(record, &endpoint_count);
     char name[80];
@@ -389,7 +394,7 @@ static OrwvValue *posix_app_snapshots(const ContainerRecord *record, const OrwvV
             socket = declared->socket;
         if (service[0] && socket[0]) {
             bool is_running = running && posix_service_listed(running, service);
-            if (!is_running && socket[0] == '/') {
+            if (!is_running && socket[0] == '/' && !(known && posix_service_listed(known, service))) {
                 const char *test[] = {"/usr/bin/test", "-S", socket, NULL};
                 is_running = posix_exec_succeeds(record, test);
             }
@@ -423,6 +428,7 @@ static OrwvValue *posix_app_snapshots(const ContainerRecord *record, const OrwvV
     free(port_error.text.data);
     free(endpoints);
     orwv_free(running);
+    orwv_free(known);
     return apps;
 }
 
@@ -557,13 +563,130 @@ static char *posix_ensure_relay(const ContainerRecord *record, const char *inner
     }
     ok = ok && posix_ensure_socket_bridge(record, error) && mkdir_p(directory) && chmod(directory, 0700) == 0 &&
          posix_authorize_container_socket(record, inner, error);
-    if (ok && !container_link_relay(record->id, posix_record_runtime(record), posix_container_name(record, name), inner, published))
+    if (ok && !container_link_relay(record->id, posix_record_runtime(record), posix_container_name(record, name), inner, published,
+                                    false))
         ok = container_fail(error, "The container socket relay did not start.");
     if (ok) posix_authorize_host_socket(published);
     free(directory);
     if (ok) return published;
     free(published);
     return NULL;
+}
+
+// A relay for a stopped container's socket, which starts the container when a
+// client connects. The socket was authorized in the container when it last ran.
+static char *posix_ensure_sleeping_relay(const ContainerRecord *record, const char *inner) {
+    char *published = posix_relay_path(record->id, inner, NULL), *directory = posix_relay_directory(record->id);
+    char name[80];
+    bool ok = published && directory;
+    if (ok && !container_link_serves(published))
+        ok = mkdir_p(directory) && chmod(directory, 0700) == 0 &&
+             container_link_relay(record->id, posix_record_runtime(record), posix_container_name(record, name), inner, published,
+                                  true);
+    if (ok) posix_authorize_host_socket(published);
+    free(directory);
+    if (ok) return published;
+    free(published);
+    return NULL;
+}
+
+// The containers being started for clients of their sleeping relays.
+static pthread_mutex_t g_waking_mutex = PTHREAD_MUTEX_INITIALIZER;
+static char **g_waking;
+static size_t g_waking_count;
+
+static bool posix_set_waking(const char *id, bool waking) {
+    pthread_mutex_lock(&g_waking_mutex);
+    bool found = false;
+    for (size_t i = 0; i < g_waking_count; i++)
+        if (!strcmp(g_waking[i], id)) {
+            found = true;
+            if (!waking) {
+                free(g_waking[i]);
+                g_waking[i--] = g_waking[--g_waking_count];
+            }
+        }
+    char **grown = waking && !found ? realloc(g_waking, (g_waking_count + 1) * sizeof(*grown)) : NULL;
+    if (grown) {
+        g_waking = grown;
+        g_waking[g_waking_count] = posix_copy(id);
+        if (g_waking[g_waking_count]) g_waking_count++;
+    }
+    pthread_mutex_unlock(&g_waking_mutex);
+    return found;
+}
+
+static bool posix_waking(const char *id) {
+    pthread_mutex_lock(&g_waking_mutex);
+    bool found = false;
+    for (size_t i = 0; i < g_waking_count; i++) found = found || !strcmp(g_waking[i], id);
+    pthread_mutex_unlock(&g_waking_mutex);
+    return found;
+}
+
+// Starts a container for clients of its sleeping relays. Once it has started,
+// posix_platform_started wakes the relays.
+static void posix_wake_container(void *argument) {
+    char *id = argument;
+    ContainerRequest request = {.operation = "start", .has_workspace = true};
+    snprintf(request.workspace, sizeof(request.workspace), "%s", id);
+    OrwvValue *result = orwv_dictionary();
+    ContainerError error = {0};
+    bool handled = false;
+    bool ok = container_operate(posix_platform(), &request, result, &error, &handled) && handled;
+#ifdef __APPLE__
+    if (ok) OuterShelldMarkBackendEventChanged();
+#endif
+    if (!ok) {
+        fprintf(stderr, "Could not start container %s for a connection: %s\n", id, error.text.data ? error.text.data : "");
+        posix_relays_wake_failed(id);
+    }
+    posix_set_waking(id, false);
+    orwv_free(result);
+    free(error.text.data);
+    free(id);
+}
+
+static bool posix_platform_background(void *context, void (*function)(void *argument), void *argument);
+
+static void posix_relays_wanted(const char *id) {
+    if (posix_set_waking(id, true)) return;
+    char *copy = posix_copy(id);
+    if (!copy || !posix_platform_background(NULL, posix_wake_container, copy)) {
+        free(copy);
+        posix_set_waking(id, false);
+        posix_relays_wake_failed(id);
+    }
+}
+
+// Waits, for at most 15 seconds, until the sockets that the container's service
+// manager serves for its apps exist, so that relays opened then reach them.
+static void posix_wait_for_app_sockets(const ContainerRecord *record) {
+    OrwvValue *configuration = posix_configuration(record->id);
+    OrwvValue *apps = posix_app_snapshots(record, configuration);
+    const char *command[64] = {"/bin/sh", "-c",
+                               "i=0; while [ $i -lt 60 ]; do ready=1; for socket; do [ -S \"$socket\" ] || ready=0; done; "
+                               "[ $ready = 1 ] && exit 0; sleep 0.25; i=$((i + 1)); done", "sh"};
+    size_t count = 4;
+    char *sockets[60] = {0};
+    for (size_t i = 0; i < orwv_count(apps) && count < 63; i++) {
+        char *socket = container_string(orwv_array_at(apps, i), "socketPath");
+        if (socket && !strncmp(socket, "/run/user/0/outershell/", 23)) {
+            sockets[count - 4] = socket;
+            command[count++] = socket;
+        } else {
+            free(socket);
+        }
+    }
+    command[count] = NULL;
+    PosixProcess process = {0};
+    ContainerError error = {0};
+    if (count > 4) posix_exec(record, command, &process, &error);
+    posix_process_free(&process);
+    free(error.text.data);
+    for (size_t i = 0; i < count - 4; i++) free(sockets[i]);
+    orwv_free(apps);
+    orwv_free(configuration);
 }
 
 static bool posix_read_all(int fd, void *buffer, size_t length) {

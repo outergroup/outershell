@@ -32,6 +32,37 @@ On Linux, `python3 Scripts/test_container_snapshot.py` covers shared cold
 discovery, immediate cached reads, background updates, and mutation/discovery
 races, with a fake Docker.
 
+## App relays
+
+Each app of a container that Outer Shell manages has a host relay: a Unix
+socket next to the container, which Outer Loop reaches over SSH, and whose
+connections reach the app's socket in the container through
+`outershell-socket-bridge`. The app's `externalSocketPath` in the snapshot is
+this relay. Discovery creates the relays and adds them to OuterSSH's allowlist:
+
+- For a running container, a relay for each app whose socket exists in the
+  container. Apps published with `outerctl image` have sockets that their
+  container's service manager serves from the time the container starts, and
+  that start the app on the first connection, so every such app has a relay.
+- For a stopped container whose runtime Outer Shell owns, a sleeping relay for
+  each app the container last reported. Stopping, restarting, rebuilding, or
+  duplicating a container, or changing its runtime, also puts its relays to
+  sleep, and deleting it closes them.
+
+A sleeping relay keeps listening. A connection to it starts the container, once
+at a time, the way the `start` operation does, and waits for at most two
+minutes. Once the container has started, Outer Shell waits for at most 15
+seconds until the sockets that its service manager serves exist, and the relays
+wake and carry the waiting connections. If the container can't start, they
+close. So a link to an app works whether or not its container runs. A
+container that someone else stopped is put to sleep at the next discovery.
+
+Discovery also publishes the apps' names for OuterSSH, as `outershell-containers`
+in `endpoints.d`: every running app, and every app whose socket the container's
+service manager serves and whose relay reaches it, live or sleeping, since a
+connection starts it. An app reached through a published TCP port is named only
+while it runs.
+
 ## Container messages
 
 Every container request is a binary message; no part of the container API uses

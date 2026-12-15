@@ -135,7 +135,9 @@ static void posix_set_common(OrwvValue *value, const ContainerRecord *record, co
 }
 
 // Apps, with the icon that OuterSSH cached for their endpoint when the container has none.
-static OrwvValue *posix_apps_with_icons(const OrwvValue *apps, const char *id, bool running) {
+// A container's apps with their icons. Apps of a stopped container keep only
+// the addresses of the relays that sleep for it.
+static OrwvValue *posix_apps_with_icons(const OrwvValue *apps, const char *id, bool running, bool sleeping) {
     OrwvValue *result = orwv_array();
     for (size_t i = 0; apps && apps->type == ORWV_ARRAY && i < orwv_count(apps); i++) {
         OrwvValue *app = container_copy(orwv_array_at(apps, i));
@@ -146,7 +148,9 @@ static OrwvValue *posix_apps_with_icons(const OrwvValue *apps, const char *id, b
         }
         if (!running) {
             container_set_flag(app, "isRunning", false);
-            orwv_dictionary_remove(app, "externalSocketPath");
+            char *relay = container_string(app, "externalSocketPath");
+            if (!sleeping || !relay || !container_link_serves(relay)) orwv_dictionary_remove(app, "externalSocketPath");
+            free(relay);
         }
         orwv_array_append(result, app);
     }
@@ -168,7 +172,7 @@ static OrwvValue *posix_unavailable_workspace(const ContainerRecord *record, con
     container_set(value, "runtime", posix_runtime_dictionary(posix_record_runtime(record), "Linux", ""));
     char *command = posix_shell_command(record, shell && shell[0] ? shell : "/bin/sh");
     container_set_text(value, "shellCommand", command ? command : "");
-    container_set(value, "apps", posix_apps_with_icons(orwv_dictionary_get(saved, "cachedApps"), record->id, false));
+    container_set(value, "apps", posix_apps_with_icons(orwv_dictionary_get(saved, "cachedApps"), record->id, false, false));
     container_set(value, "commands", orwv_array());
     container_set(value, "mounts", orwv_array());
     container_set(value, "persistentData", orwv_array());
@@ -214,6 +218,8 @@ static OrwvValue *posix_workspace(const ContainerRecord *record) {
     OrwvValue *apps = container_copy_array(saved, "cachedApps"), *commands = container_copy_array(saved, "cachedCommands");
     bool running = !strcmp(state, "running");
     bool available = running && support_status && !strcmp(support_status, "available");
+    bool sleeping = owns && !(transient && transient[0]) && !posix_waking(record->id) &&
+                    (!strcmp(runtime_state, "stopped") || !strcmp(runtime_state, "absent"));
     char runtime_name[80];
     container_link_watch(record->id, posix_record_runtime(record), posix_container_name(record, runtime_name), available);
     if (available) {
@@ -224,17 +230,20 @@ static OrwvValue *posix_workspace(const ContainerRecord *record) {
             for (size_t i = 0; i < orwv_count(discovered); i++) {
                 OrwvValue *app = (OrwvValue *)orwv_array_at(discovered, i);
                 char *socket = container_string(app, "socketPath"), *external = container_string(app, "externalSocketPath");
-                if (container_flag(app, "isRunning")) {
-                    const char *test[] = {"/usr/bin/test", "-S", socket ? socket : "", NULL};
-                    ContainerError error = {0};
-                    char *relay = socket && posix_exec_succeeds(record, test) ? posix_ensure_relay(record, socket, &error) : NULL;
-                    container_set_text(app, "externalSocketPath", relay ? relay : "");
+                char *relay = socket && socket[0] == '/' ? posix_relay_path(record->id, socket, NULL) : NULL;
+                if (relay && !container_link_serves(relay)) {
                     free(relay);
+                    const char *test[] = {"/usr/bin/test", "-S", socket, NULL};
+                    ContainerError error = {0};
+                    relay = posix_exec_succeeds(record, test) ? posix_ensure_relay(record, socket, &error) : NULL;
                     free(error.text.data);
+                }
+                if (relay || container_flag(app, "isRunning")) {
+                    container_set_text(app, "externalSocketPath", relay ? relay : "");
                 } else if (!external || external[0] != '/') {
                     container_set_text(app, "externalSocketPath", "");
                 }
-                free(socket); free(external);
+                free(relay); free(socket); free(external);
             }
             orwv_free(apps);
             apps = discovered;
@@ -242,6 +251,19 @@ static OrwvValue *posix_workspace(const ContainerRecord *record) {
         orwv_free(commands);
         commands = posix_command_snapshots(record);
         posix_state_set_if_changed(record->id, saved, "cachedCommands", container_copy(commands));
+    } else if (sleeping) {
+        bool awake = false;
+        for (size_t i = 0; i < orwv_count(apps); i++) {
+            OrwvValue *app = (OrwvValue *)orwv_array_at(apps, i);
+            char *socket = container_string(app, "socketPath");
+            char *relay = socket && socket[0] == '/' ? posix_relay_path(record->id, socket, NULL) : NULL;
+            awake = awake || (relay && container_link_serves(relay) && !container_link_sleeping(relay));
+            free(relay);
+            relay = socket && socket[0] == '/' ? posix_ensure_sleeping_relay(record, socket) : NULL;
+            if (relay) container_set_text(app, "externalSocketPath", relay);
+            free(relay); free(socket);
+        }
+        if (awake) posix_relays_sleep(record->id);
     }
     posix_set_common(value, record, state);
     char system[512], version[128];
@@ -267,7 +289,7 @@ static OrwvValue *posix_workspace(const ContainerRecord *record) {
     char *shell = posix_terminal_shell(record, state, saved), *command = posix_shell_command(record, shell ? shell : "/bin/sh");
     container_set_text(value, "shellCommand", command ? command : "");
     free(shell); free(command);
-    container_set(value, "apps", posix_apps_with_icons(apps, record->id, running));
+    container_set(value, "apps", posix_apps_with_icons(apps, record->id, running, sleeping));
     container_set(value, "commands", commands);
     commands = NULL;
     container_set(value, "mounts", orwv_array());
@@ -293,8 +315,20 @@ static char *posix_endpoint_layout_key(const char *id, const OrwvValue *app) {
     return NULL;
 }
 
-// Publishes the names of running container apps for OuterSSH, in endpoints.d
-// beside its socket allowlist.
+// Whether a connection to a container app's relay reaches it, though it isn't
+// running: its socket is one the container's service manager serves, which
+// starts it, and its relay reaches the running container or, for a stopped
+// container that Outer Shell manages, sleeps and starts it.
+static bool posix_app_starts_on_connect(const OrwvValue *app, bool container_running, bool container_sleeps) {
+    char *inner = container_string(app, "socketPath"), *relay = container_string(app, "externalSocketPath");
+    bool starts = inner && !strncmp(inner, "/run/user/0/outershell/", 23) && relay && relay[0] == '/' &&
+                  container_link_serves(relay) && (container_running || container_sleeps);
+    free(inner); free(relay);
+    return starts;
+}
+
+// Publishes the names of container apps for OuterSSH, in endpoints.d beside its
+// socket allowlist: those that are running, and those a connection starts.
 static void posix_publish_endpoint_names(const OrwvValue *workspaces) {
     char directory[PATH_MAX];
     outerssh_http_unix_allowlist_path(false, directory, sizeof(directory));
@@ -308,6 +342,11 @@ static void posix_publish_endpoint_names(const OrwvValue *workspaces) {
     for (size_t w = 0; ok && w < orwv_count(workspaces); w++) {
         const OrwvValue *workspace = orwv_array_at(workspaces, w);
         char *id = container_string(workspace, "id"), *workspace_name = container_string(workspace, "name");
+        char *state = container_string(workspace, "state");
+        bool container_running = state && !strcmp(state, "running");
+        bool container_sleeps = container_flag(workspace, "ownsContainer") && state &&
+                                (!strcmp(state, "stopped") || !strcmp(state, "absent"));
+        free(state);
         const OrwvValue *apps = orwv_dictionary_get(workspace, "apps");
         for (size_t a = 0; ok && id && workspace_name && a < orwv_count(apps); a++) {
             const OrwvValue *app = orwv_array_at(apps, a);
@@ -316,7 +355,8 @@ static void posix_publish_endpoint_names(const OrwvValue *workspaces) {
             unsigned port = container_number(app, "publishedPort", 0);
             const char *layout = key ? layout_names_find(&names, key) : NULL;
             const char *label = layout ? layout : display && display[0] ? display : service ? service : "";
-            if (!container_flag(app, "isRunning") || !label[0]) {
+            bool running = container_flag(app, "isRunning");
+            if (!label[0] || (!running && (port || !posix_app_starts_on_connect(app, container_running, container_sleeps)))) {
             } else if (port) {
                 const char *hosts[] = {"localhost", "127.0.0.1", "::1"};
                 for (size_t h = 0; ok && h < 3; h++) ok = endpoint_name_append(&text, "tcp", hosts[h], (int)port, workspace_name, label);

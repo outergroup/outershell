@@ -37,6 +37,7 @@ enum {
     OUTER_SERVICE_PROBE_TIMEOUT_MS = 2000,
     OUTER_SERVICE_FORWARD_BUFFER = 65536,
     OUTER_SERVICE_MAX_FORWARDS = 128,
+    OUTER_SERVICE_FORWARD_WAIT_MS = 120000,
 };
 
 typedef enum { START_MANUAL, START_EAGER, START_SOCKET } StartMode;
@@ -47,9 +48,11 @@ typedef enum { SOCKET_UNIX, SOCKET_TCP } SocketType;
 typedef enum { READY_HTTP, READY_CONNECT } ReadyMode;
 typedef enum { PROBE_IDLE, PROBE_CONNECTING, PROBE_READING } ProbePhase;
 
-// A connection to a forwarded socket, and the connection to the server's port it is joined to.
+// A connection to a forwarded socket, and the connection to the server it is
+// joined to. Until the server is ready, server is -1 and the connection waits.
 typedef struct {
     int client, server;
+    uint64_t accepted_ms;
     bool connected, client_done, server_done, client_shut, server_shut, pending;
     size_t to_server_length, to_server_sent, to_client_length, to_client_sent;
     char to_server[OUTER_SERVICE_FORWARD_BUFFER], to_client[OUTER_SERVICE_FORWARD_BUFFER];
@@ -95,8 +98,10 @@ typedef struct {
     unsigned stop_timeout_ms;
     ServiceSocket *sockets;
     size_t socket_count;
-    // A server on 127.0.0.1:tcp_port that outershelld serves at forward_socket
-    // once it is ready, or a server whose own ready_socket is checked.
+    // A server on 127.0.0.1:tcp_port or on its own ready_socket. When the
+    // service has a forward_socket, outershelld listens there from the time the
+    // service loads, starts the server on the first connection, and joins each
+    // connection to the server once it is ready.
     unsigned tcp_port;
     char *forward_socket;
     char *ready_socket;
@@ -216,26 +221,36 @@ static void close_forward(ServiceForward *forward) {
     free(forward);
 }
 
-// Stops serving a service's forwarded socket and probing its readiness.
-static void stop_forwarding(OuterService *service) {
-    for (size_t index = 0; index < service->forward_count; index++) close_forward(service->forwards[index]);
-    free(service->forwards);
-    service->forwards = NULL;
-    service->forward_count = 0;
-    if (service->forward_listener >= 0) {
-        close(service->forward_listener);
-        if (service->forward_socket) unlink(service->forward_socket);
-    }
-    service->forward_listener = -1;
+// Stops probing a service's readiness.
+static void stop_probing(OuterService *service) {
     if (service->probe_fd >= 0) close(service->probe_fd);
     service->probe_fd = -1;
     service->probe_phase = PROBE_IDLE;
     service->ready = false;
 }
 
+// Closes a service's forwarded connections, including those waiting for it to
+// be ready, and stops probing its readiness. Its ForwardSocket keeps listening.
+static void stop_forwarding(OuterService *service) {
+    for (size_t index = 0; index < service->forward_count; index++) close_forward(service->forwards[index]);
+    free(service->forwards);
+    service->forwards = NULL;
+    service->forward_count = 0;
+    stop_probing(service);
+}
+
+static void close_forward_listener(OuterService *service) {
+    if (service->forward_listener >= 0) {
+        close(service->forward_listener);
+        if (service->forward_socket) unlink(service->forward_socket);
+    }
+    service->forward_listener = -1;
+}
+
 static void free_service_definition(OuterService *service, bool unlink_paths) {
     if (!service) return;
     stop_forwarding(service);
+    close_forward_listener(service);
     free(service->forward_socket);
     free(service->ready_socket);
     close_service_sockets(service, unlink_paths);
@@ -538,8 +553,18 @@ static bool parse_service_file(const char *path,
         free_service(service);
         return false;
     }
-    if (!service->tcp_port != !service->forward_socket || (service->tcp_port && service->ready_socket)) {
-        snprintf(error, error_size, "%s: TcpPort and ForwardSocket go together, without ReadySocket", path);
+    if ((service->tcp_port && service->ready_socket) || (service->tcp_port && !service->forward_socket)) {
+        snprintf(error, error_size, "%s: TcpPort needs ForwardSocket, and can't be combined with ReadySocket", path);
+        free_service(service);
+        return false;
+    }
+    if (service->forward_socket && !service->tcp_port && !service->ready_socket) {
+        snprintf(error, error_size, "%s: ForwardSocket needs TcpPort or ReadySocket", path);
+        free_service(service);
+        return false;
+    }
+    if (service->forward_socket && service->ready_socket && strcmp(service->forward_socket, service->ready_socket) == 0) {
+        snprintf(error, error_size, "%s: ForwardSocket and ReadySocket must be different paths", path);
         free_service(service);
         return false;
     }
@@ -899,7 +924,7 @@ static bool spawn_service(OuterServiceManager *manager,
     service->pid = pid;
     service->stopping = false;
     service->failed = false;
-    stop_forwarding(service);
+    stop_probing(service);
     service->probe_at_ms = monotonic_ms();
     service->state = service_checks_readiness(service) ? "starting" : "running";
     notify_service(manager, service);
@@ -936,7 +961,8 @@ static void handle_exit(OuterServiceManager *manager, OuterService *service, int
     bool should_restart = service->restart_after_stop ||
                           (!explicitly_stopped && service->restart_mode == RESTART_ALWAYS) ||
                           (!explicitly_stopped && service->restart_mode == RESTART_ON_FAILURE && !clean);
-    bool activation_backoff = !explicitly_stopped && !clean && service->start_mode == START_SOCKET;
+    bool activation_backoff = !explicitly_stopped && !clean &&
+                              (service->start_mode == START_SOCKET || service->forward_socket);
     service->stopping = false;
     service->restart_after_stop = false;
     service->desired_running = should_restart;
@@ -967,8 +993,9 @@ static bool resolve_address(OuterServiceManager *manager, OuterService *service)
 // Readiness and forwarding. A service with TcpPort or ReadySocket counts as
 // running once its server answers: any HTTP status line, or with Ready=connect,
 // an accepted connection, checked every quarter second while the server runs.
-// A TcpPort service's ForwardSocket appears only then, and outershelld joins
-// each connection to it to a connection to the server's port.
+// A ForwardSocket listens for as long as its service is loaded. A connection to
+// it starts a stopped service, waits until the server is ready, and is then
+// joined to a connection to the server's port or socket.
 
 static int nonblocking_socket(int domain) {
     int fd = socket(domain, SOCK_STREAM, 0);
@@ -1037,20 +1064,31 @@ static int make_forward_listener(const char *path) {
     return fd;
 }
 
-static void probe_ready(OuterServiceManager *manager, OuterService *service, uint64_t now) {
+static bool open_forward_listener(OuterService *service, char *error, size_t error_size) {
+    if (!service->forward_socket) return true;
+    service->forward_listener = make_forward_listener(service->forward_socket);
+    if (service->forward_listener >= 0) return true;
+    snprintf(error, error_size, "cannot serve %s for %s: %s", service->forward_socket, service->id, strerror(errno));
+    return false;
+}
+
+static void remove_forward(OuterService *service, size_t index) {
+    close_forward(service->forwards[index]);
+    service->forwards[index] = service->forwards[--service->forward_count];
+}
+
+static void probe_ready(OuterServiceManager *manager, OuterService *service) {
     if (service->probe_fd >= 0) close(service->probe_fd);
     service->probe_fd = -1;
     service->probe_phase = PROBE_IDLE;
-    if (service->tcp_port) {
-        service->forward_listener = make_forward_listener(service->forward_socket);
-        if (service->forward_listener < 0) {
-            fprintf(stderr, "outershelld: cannot serve %s for %s: %s\n", service->forward_socket, service->id, strerror(errno));
-            service->probe_at_ms = now + 1000;
-            return;
-        }
-    }
     service->ready = true;
     service->state = "running";
+    for (size_t index = service->forward_count; index-- > 0;) {
+        ServiceForward *forward = service->forwards[index];
+        if (forward->server >= 0) continue;
+        forward->server = connect_server(service);
+        if (forward->server < 0) remove_forward(service, index);
+    }
     notify_service(manager, service);
 }
 
@@ -1072,7 +1110,7 @@ static void probe_progress(OuterServiceManager *manager, OuterService *service, 
         if (getsockopt(service->probe_fd, SOL_SOCKET, SO_ERROR, &problem, &size) != 0 || problem) {
             probe_retry(service, now);
         } else if (service->ready_mode == READY_CONNECT) {
-            probe_ready(manager, service, now);
+            probe_ready(manager, service);
         } else {
             char request[160];
             int length = snprintf(request, sizeof(request), "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n",
@@ -1090,7 +1128,7 @@ static void probe_progress(OuterServiceManager *manager, OuterService *service, 
         if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
         if (count > 0) service->probe_reply_length += (size_t)count;
         bool complete = false;
-        if (probe_answered(service, &complete)) probe_ready(manager, service, now);
+        if (probe_answered(service, &complete)) probe_ready(manager, service);
         else if (count <= 0 || complete) probe_retry(service, now);
     }
 }
@@ -1108,21 +1146,41 @@ static void probe_start(OuterService *service, uint64_t now) {
     service->probe_deadline_ms = now + OUTER_SERVICE_PROBE_TIMEOUT_MS;
 }
 
-static void forward_accept(OuterService *service) {
+// Starts a stopped service for a connection to its ForwardSocket, after any
+// backoff from a failed start.
+static void activate_for_connection(OuterServiceManager *manager, OuterService *service, uint64_t now) {
+    if (service->pid > 0 || service->desired_running) return;
+    service->desired_running = true;
+    service->failed = false;
+    if (service->restart_at_ms <= now) {
+        service->restart_at_ms = now;
+        service->state = "starting";
+    } else {
+        service->state = "waiting-to-restart";
+    }
+    notify_service(manager, service);
+}
+
+static void forward_accept(OuterServiceManager *manager, OuterService *service, uint64_t now) {
     for (;;) {
         int client = accept(service->forward_listener, NULL, NULL);
         if (client < 0) return;
         ServiceForward *forward = NULL;
         ServiceForward **grown = NULL;
-        bool ok = fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK) == 0 &&
+        bool ok = !service->stopping && !manager->shutting_down &&
+                  fcntl(client, F_SETFL, fcntl(client, F_GETFL) | O_NONBLOCK) == 0 &&
                   fcntl(client, F_SETFD, FD_CLOEXEC) == 0 && service->forward_count < OUTER_SERVICE_MAX_FORWARDS &&
                   (forward = calloc(1, sizeof(*forward))) &&
                   (grown = realloc(service->forwards, (service->forward_count + 1) * sizeof(*grown)));
         if (grown) service->forwards = grown;
         if (forward) {
             forward->client = client;
-            forward->server = ok ? connect_server(service) : -1;
-            ok = ok && forward->server >= 0;
+            forward->server = -1;
+            forward->accepted_ms = now;
+            if (ok && service->ready) {
+                forward->server = connect_server(service);
+                ok = forward->server >= 0;
+            }
         }
         if (!ok) {
             if (forward) close_forward(forward);
@@ -1130,7 +1188,17 @@ static void forward_accept(OuterService *service) {
             continue;
         }
         service->forwards[service->forward_count++] = forward;
+        if (!service->ready) activate_for_connection(manager, service, now);
     }
+}
+
+// Closes a connection that is waiting for its server when its client hangs up,
+// or when it has waited too long. Returns whether the connection remains.
+static bool forward_keep_waiting(ServiceForward *forward, uint64_t now) {
+    if (now >= forward->accepted_ms + OUTER_SERVICE_FORWARD_WAIT_MS) return false;
+    char byte;
+    ssize_t count = recv(forward->client, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return count > 0 || (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR));
 }
 
 // Moves what each side sent to the other. Returns false once both sides are
@@ -1184,6 +1252,7 @@ static bool forward_pump(ServiceForward *forward) {
 }
 
 static short forward_events(const ServiceForward *forward, bool client) {
+    if (forward->server < 0) return 0;
     if (!forward->connected) return client ? 0 : POLLOUT;
     if (client)
         return (short)((!forward->client_done && !forward->to_server_length ? POLLIN : 0) | (forward->to_client_length ? POLLOUT : 0));
@@ -1291,7 +1360,7 @@ static void *supervisor_thread(void *context) {
                 } else if (watch.kind == WATCH_PROBE && service->probe_fd == poll_fds[index].fd) {
                     probe_progress(manager, service, revents, dispatch_now);
                 } else if (watch.kind == WATCH_LISTENER && service->forward_listener == poll_fds[index].fd) {
-                    forward_accept(service);
+                    forward_accept(manager, service, dispatch_now);
                 } else if (watch.kind == WATCH_FORWARD) {
                     for (size_t forward_index = 0; forward_index < service->forward_count; forward_index++)
                         if (service->forwards[forward_index] == watch.forward) watch.forward->pending = true;
@@ -1303,12 +1372,17 @@ static void *supervisor_thread(void *context) {
                 OuterService *service = &manager->services[index];
                 for (size_t forward_index = service->forward_count; forward_index-- > 0;) {
                     ServiceForward *forward = service->forwards[forward_index];
+                    if (forward->server < 0) {
+                        bool hung_up = forward->pending;
+                        forward->pending = false;
+                        if ((hung_up || dispatch_now >= forward->accepted_ms + OUTER_SERVICE_FORWARD_WAIT_MS) &&
+                            !forward_keep_waiting(forward, dispatch_now))
+                            remove_forward(service, forward_index);
+                        continue;
+                    }
                     if (!forward->pending) continue;
                     forward->pending = false;
-                    if (!forward_pump(forward)) {
-                        close_forward(forward);
-                        service->forwards[forward_index] = service->forwards[--service->forward_count];
-                    }
+                    if (!forward_pump(forward)) remove_forward(service, forward_index);
                 }
                 if (service->probe_fd >= 0 && dispatch_now >= service->probe_deadline_ms) probe_retry(service, dispatch_now);
                 probe_start(service, dispatch_now);
@@ -1409,13 +1483,15 @@ static bool load_services(OuterServiceManager *manager, char *error, size_t erro
             free_strings(names, name_count);
             return false;
         }
-        for (size_t socket_index = 0; socket_index < services[index].socket_count; socket_index++) {
-            if (!make_listener(&services[index].sockets[socket_index], error, error_size)) {
-                for (size_t free_index = 0; free_index <= index; free_index++) free_service(&services[free_index]);
-                free(services);
-                free_strings(names, name_count);
-                return false;
-            }
+        bool listening = true;
+        for (size_t socket_index = 0; listening && socket_index < services[index].socket_count; socket_index++) {
+            listening = make_listener(&services[index].sockets[socket_index], error, error_size);
+        }
+        if (!listening || !open_forward_listener(&services[index], error, error_size)) {
+            for (size_t free_index = 0; free_index <= index; free_index++) free_service(&services[free_index]);
+            free(services);
+            free_strings(names, name_count);
+            return false;
         }
         services[index].desired_running = services[index].start_mode == START_EAGER;
         services[index].state = services[index].desired_running ? "starting" : "stopped";
@@ -1613,12 +1689,14 @@ bool outer_service_manager_load_service(OuterServiceManager *manager,
     }
 
     pthread_mutex_lock(&manager->mutex);
-    for (size_t socket_index = 0; socket_index < loaded.socket_count; socket_index++) {
-        if (!make_listener(&loaded.sockets[socket_index], error, error_size)) {
-            free_service(&loaded);
-            pthread_mutex_unlock(&manager->mutex);
-            return false;
-        }
+    bool listening = true;
+    for (size_t socket_index = 0; listening && socket_index < loaded.socket_count; socket_index++) {
+        listening = make_listener(&loaded.sockets[socket_index], error, error_size);
+    }
+    if (!listening || !open_forward_listener(&loaded, error, error_size)) {
+        free_service(&loaded);
+        pthread_mutex_unlock(&manager->mutex);
+        return false;
     }
     loaded.desired_running = loaded.start_mode == START_EAGER || was_running;
     loaded.state = loaded.desired_running ? "starting" : "stopped";
@@ -1662,7 +1740,7 @@ bool outer_service_manager_status(OuterServiceManager *manager,
     pthread_mutex_lock(&manager->mutex);
     OuterService *service = find_service(manager, service_id);
     if (service) {
-        status->available = service->socket_count > 0;
+        status->available = service->socket_count > 0 || service->forward_listener >= 0;
         status->running = service->pid > 0 && !service->stopping && (service->ready || !service_checks_readiness(service));
         status->failed = service->failed;
         status->exit_status = service->exit_status;

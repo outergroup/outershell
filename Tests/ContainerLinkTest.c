@@ -435,6 +435,55 @@ static void test_service_messages(void) {
     EXPECT(!container_service_reply_body("\30\0\0\0", 4, &body, &length));
 }
 
+static void test_dormant(void) {
+    ContainerLink link;
+    container_link_init(&link, false);
+    container_link_set_dormant(&link, true, 0);
+    EXPECT(!container_link_bridge_wanted(&link, 0) && !container_link_wants_wake(&link));
+    EXPECT(container_link_client_connected(&link, 1, 0));
+    ContainerLinkClient state;
+    EXPECT(container_link_wants_wake(&link) && !container_link_bridge_wanted(&link, 0));
+    EXPECT(client_state(&link, 1, &state) && !state.close && !state.read);
+    container_link_bridge_stopped(&link, 10);
+    EXPECT(client_state(&link, 1, &state) && !state.close);
+    EXPECT(container_link_wake_at(&link) == LINK_WAKE_MS);
+    container_link_tick(&link, LINK_WAKE_MS - 1);
+    EXPECT(client_state(&link, 1, &state) && !state.close);
+    container_link_set_dormant(&link, false, 1000);
+    EXPECT(!container_link_wants_wake(&link) && container_link_bridge_wanted(&link, 1000));
+    container_link_bridge_started(&link, 1000);
+    Frame frames[8];
+    size_t count = drain(&link, frames, 8);
+    EXPECT(count == 1 && frames[0].type == LINK_OPEN);
+    uint32_t id = count ? frames[0].stream : 0;
+    free_frames(frames, count < 8 ? count : 8);
+    feed(&link, LINK_OPEN_OK, id, NULL, 0, 1000);
+    EXPECT(client_state(&link, 1, &state) && state.read && !state.close);
+    container_link_free(&link);
+
+    container_link_init(&link, false);
+    container_link_set_dormant(&link, true, 0);
+    EXPECT(container_link_client_connected(&link, 2, 0));
+    container_link_tick(&link, LINK_WAKE_MS);
+    EXPECT(client_state(&link, 2, &state) && state.close && !container_link_wants_wake(&link));
+    EXPECT(container_link_client_connected(&link, 3, LINK_WAKE_MS));
+    container_link_wake_failed(&link);
+    EXPECT(client_state(&link, 3, &state) && state.close && !container_link_wants_wake(&link));
+    container_link_free(&link);
+
+    container_link_init(&link, false);
+    container_link_bridge_started(&link, 0);
+    open_client(&link, 4, 0);
+    container_link_set_dormant(&link, true, 5);
+    EXPECT(!container_link_bridge_wanted(&link, 5));
+    EXPECT(container_link_client_connected(&link, 5, 5));
+    free_frames(frames, drain(&link, frames, 8));
+    container_link_bridge_stopped(&link, 6);
+    EXPECT(client_state(&link, 4, &state) && state.close);
+    EXPECT(client_state(&link, 5, &state) && !state.close && container_link_wants_wake(&link));
+    container_link_free(&link);
+}
+
 int main(void) {
     test_frame_splitting();
     test_many_streams();
@@ -442,6 +491,7 @@ int main(void) {
     test_client_disconnects();
     test_bridge_dies();
     test_deadlines();
+    test_dormant();
     test_watch();
     test_service_messages();
     if (failures) {

@@ -24,10 +24,12 @@ that runs the backend's server. These options describe that server, and go
 before `--`:
 
 - `--working-directory PATH`: where the server starts. Defaults to `/root`.
-- `--start manual|eager`: with `manual`, the default, the server starts the
-  first time the user opens one of its endpoints after the container starts.
-  Use `eager` for a service that should run whenever the container does, such
-  as one that works in the background. Either way, it's restarted if it fails.
+- `--start manual|eager`: with `manual`, the default, the server starts on
+  the first connection to one of its endpoints, whether the user opens it in
+  Outer Shell or follows a link to it. Use `eager` for a service that should
+  run whenever the container does, such as one that works in the background.
+  Either way, it's restarted if it fails. A server that exits cleanly stays
+  stopped until the next connection.
 - `--ready http|connect`: see below.
 - `--needs-address`: see below.
 
@@ -42,11 +44,18 @@ Backend IDs are 1–90 letters, digits, periods, underscores, or hyphens.
 upsert`: `--backend ID`, `--name NAME`, `--url PATH`, `--icon-path PATH`,
 `--endpoint-id ID`, and one of these, which says how to reach the endpoint:
 
-- `--port PORT`: the backend's server listens on `127.0.0.1:PORT`. Outer Shell
-  serves that port at the endpoint's Unix socket, `/run/user/0/BACKEND`, so the
-  image needs nothing else. A backend's server has one port, and several
-  endpoints can use it with different `--url`s.
+- `--port PORT`: the backend's server listens on `127.0.0.1:PORT`. A backend's
+  server has one port, and several endpoints can use it with different
+  `--url`s.
 - `--socket-path PATH`: the server listens on this Unix socket itself.
+
+Either way, the endpoint's address is a Unix socket that Outer Shell serves,
+`/run/user/0/outershell/BACKEND`, from the time the container starts. A
+connection to it starts the server if it isn't running, waits until it's
+ready, and then reaches the server's port or socket. So the image needs nothing
+else, and a link to the endpoint works even when its server isn't running, or
+when the container is stopped: a connection starts the container too.
+Don't have the server listen on that path itself.
 
 Declare the backend before its endpoints. `--endpoint-id` defaults to
 `BACKEND:main`. Give each further endpoint of a backend its own `--endpoint-id`,

@@ -36,7 +36,7 @@ struct Distribution {
     struct Wsl *owner;
     char *id, *name, *user;
     DWORD uid;
-    bool present, running, managed, owns_build_context, self_modifying;
+    bool present, running, managed, owns_build_context, self_modifying, waking;
     char *build_context;
     Relay *watch;
     volatile LONG watching;
@@ -445,6 +445,10 @@ static void serve_guest_backends(Distribution *d, Connection *client);
 // bridge's exit, and a timer wakes the engine. A relay's lock serializes its
 // calls into the engine. Each connection, and each watcher, keeps Outer Shell
 // running. Lock order: a relay's lock, then gate.
+//
+// The relays of a stopped container that Outer Shell manages sleep: their
+// pipes accept connections, which wait while a wake job starts the container
+// and waits for the sockets its service manager serves, and then reach them.
 #define RELAY_SNIFF_LIMIT 8192
 #define RELAY_WRITE_LIMIT (1024u * 1024u)
 #define RELAY_LISTEN_RETRY_MS 15000
@@ -486,9 +490,10 @@ struct Relay {
     RelayClient *clients, *listening;
     RelayBridge *bridges, *bridge;
     size_t objects;
-    bool started, stopping, sniffs, system, watching;
+    bool started, stopping, sniffs, system, watching, wake_requested;
     char *runtime_id;
 };
+static void relays_wanted(Distribution *d);
 
 static void CALLBACK relay_client_io(PTP_CALLBACK_INSTANCE instance, void *context, void *overlapped,
                                      ULONG result, ULONG_PTR transferred, PTP_IO io);
@@ -690,7 +695,19 @@ static void relay_service(Relay *relay) {
     if (relay->stopping) return;
     ContainerLink *engine = &relay->engine;
     int64_t now = relay_now();
+    Distribution *d = relay->distribution;
+    if (relay->endpoint && d->container) {
+        EnterCriticalSection(&d->owner->gate);
+        bool sleeping = d->managed && d->present && (!d->running || d->waking);
+        LeaveCriticalSection(&d->owner->gate);
+        container_link_set_dormant(engine, sleeping, now);
+        if (!sleeping) relay->wake_requested = false;
+    }
     container_link_tick(engine, now);
+    if (!relay->wake_requested && container_link_wants_wake(engine)) {
+        relay->wake_requested = true;
+        relays_wanted(d);
+    }
     bool wanted = (relay->endpoint || relay->watching) && container_link_bridge_wanted(engine, now);
     if (relay->bridge && !wanted) relay_bridge_end(relay->bridge, true);
     else if (!relay->bridge && wanted) relay_bridge_start(relay);
@@ -776,7 +793,7 @@ static void relay_accepted(RelayClient *client) {
     client->connected = true;
     pipe_servers_hold(true);
     EnterCriticalSection(&d->owner->gate);
-    bool enabled = endpoint->enabled && d->present && (!d->container || d->running);
+    bool enabled = endpoint->enabled && d->present && (!d->container || d->running || d->managed);
     relay->system = endpoint->system;
     LeaveCriticalSection(&d->owner->gate);
     if (!enabled) {
@@ -1356,6 +1373,78 @@ static bool contains_line(const char *list, const char *name) {
 #include "ContainerStorage.inc"
 #include "ContainerPlatform.inc"
 
+// Starts a container for clients of its sleeping relays, waits for at most 15
+// seconds until the sockets its service manager serves exist, and then wakes
+// the relays, or, if it could not start, closes the clients.
+static void wake_container(void *argument) {
+    Distribution *d = argument;
+    Wsl *w = d->owner;
+    ContainerRequest request = {.operation = "start", .has_workspace = true};
+    snprintf(request.workspace, sizeof(request.workspace), "%s", d->id);
+    OrwvValue *result = orwv_dictionary();
+    ContainerError error = {0};
+    bool handled = false;
+    EnterCriticalSection(&w->commands);
+    bool ok = container_operate(w->platform, &request, result, &error, &handled) && handled;
+    LeaveCriticalSection(&w->commands);
+    if (!ok) fprintf(stderr, "Could not start container %s for a connection: %s\n", d->id, error.text.data ? error.text.data : "");
+    orwv_free(result);
+    free(error.text.data);
+    static const char wait[] = "i=0; while [ $i -lt 60 ]; do ready=1; for socket; do [ -S \"$socket\" ] || ready=0; done; "
+                               "[ $ready = 1 ] && exit 0; sleep 0.25; i=$((i + 1)); done";
+    const char *command[64] = {"/bin/sh", "-c", wait, "sh"};
+    size_t count = 4;
+    char *sockets[60] = {0}, *runtime_id = NULL;
+    EnterCriticalSection(&w->gate);
+    ok = ok && d->present && d->running && d->runtime_id && *d->runtime_id;
+    if (ok) runtime_id = win_strdup(d->runtime_id);
+    for (Endpoint *e = w->endpoints; ok && e && count < 63; e = e->next)
+        if (e->distribution == d && !strncmp(e->socket, "/run/user/0/outershell/", 23)) {
+            sockets[count - 4] = win_strdup(e->socket);
+            command[count] = sockets[count - 4];
+            count++;
+        }
+    LeaveCriticalSection(&w->gate);
+    command[count] = NULL;
+    if (ok && count > 4) {
+        ContainerArguments args = {0};
+        StringBuilder output = {0};
+        if (container_exec_arguments(runtime_id, command, &args))
+            capture_runtime(w, (const char *const *)args.values, &output, d->container);
+        container_arguments_free(&args);
+        free(output.data);
+    }
+    for (size_t i = 0; i < count - 4; i++) free(sockets[i]);
+    free(runtime_id);
+    Relay *relays[256];
+    size_t relay_count = 0;
+    EnterCriticalSection(&w->gate);
+    d->waking = false;
+    for (Endpoint *e = w->endpoints; e && relay_count < 256; e = e->next)
+        if (e->distribution == d && e->relay) relays[relay_count++] = e->relay;
+    LeaveCriticalSection(&w->gate);
+    for (size_t i = 0; i < relay_count; i++) {
+        Relay *relay = relays[i];
+        AcquireSRWLockExclusive(&relay->lock);
+        if (!ok) container_link_wake_failed(&relay->engine);
+        relay->wake_requested = false;
+        relay_service(relay);
+        ReleaseSRWLockExclusive(&relay->lock);
+    }
+}
+
+static void relays_wanted(Distribution *d) {
+    Wsl *w = d->owner;
+    EnterCriticalSection(&w->gate);
+    bool start = !d->waking && d->managed && d->present;
+    if (start) d->waking = true;
+    LeaveCriticalSection(&w->gate);
+    if (!start || windows_platform_background(w, wake_container, d)) return;
+    EnterCriticalSection(&w->gate);
+    d->waking = false;
+    LeaveCriticalSection(&w->gate);
+}
+
 static void discover_impl(Wsl *w) {
     StringBuilder running = {0};
     const char *args[] = {"--list", "--running", "--quiet", NULL};
@@ -1480,6 +1569,23 @@ static OrwvValue *distribution_snapshot(Distribution *d) {
     container_set(snapshot, "persistentData", orwv_array());
     return snapshot;
 }
+// The names of a stopped container's apps that a connection starts: those whose
+// sockets its service manager serves, at pipes that sleep until a connection
+// starts the container. Call with gate held.
+static void sleeping_endpoint_names(Distribution *d, StringBuilder *names) {
+    if (!d->container || !d->managed || d->running) return;
+    for (size_t i = 0; i < orwv_count(d->apps); i++) {
+        const OrwvValue *app = orwv_array_at(d->apps, i);
+        char *socket = container_string(app, "socketPath"), *pipe = container_string(app, "externalSocketPath");
+        char *name = container_string(app, "displayName");
+        bool served = false;
+        for (Endpoint *e = d->owner->endpoints; e && !served; e = e->next)
+            served = e->distribution == d && e->enabled && e->relay && pipe && !_stricmp(e->pipe, pipe);
+        if (served && socket && !strncmp(socket, "/run/user/0/outershell/", 23) && name && *name)
+            endpoint_name_append(names, "pipe", pipe, 0, d->name, name);
+        free(socket); free(pipe); free(name);
+    }
+}
 static void publish_snapshot(Wsl *w) {
     StringBuilder encoded = {0}, names = {0};
     append(&names, "outerssh-endpoints-v2\n");
@@ -1492,6 +1598,7 @@ static void publish_snapshot(Wsl *w) {
         if (!d->present)
             continue;
         if (d->running && d->endpoint_names.data) bytes(&names, d->endpoint_names.data, d->endpoint_names.length);
+        sleeping_endpoint_names(d, &names);
         orwv_array_append(workspaces, d->container ? container_snapshot(d) : distribution_snapshot(d));
     }
     container_set(snapshot, "providers", providers);

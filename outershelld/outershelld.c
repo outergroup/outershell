@@ -4720,11 +4720,12 @@ static void registered_backend_status(const RegistryBackendRecord *record,
     } else if (units.outerservice && g_outer_service_manager) {
         OuterServiceStatus service_status = {0};
         if (outer_service_manager_status(g_outer_service_manager, service_id, &service_status)) {
+            bool starting = service_status.state && !strcmp(service_status.state, "starting");
             snprintf(status, status_size, "%s",
                      service_status.running ? "running" :
-                     (service_status.available ? "available" :
-                      (service_status.failed ? "failed" :
-                       (service_status.state && !strcmp(service_status.state, "starting") ? "starting" : "stopped"))));
+                     (starting ? "starting" :
+                      (service_status.available ? "available" :
+                       (service_status.failed ? "failed" : "stopped"))));
         }
     }
 }

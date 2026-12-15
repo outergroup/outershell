@@ -12,6 +12,11 @@
 //
 // The bridge speaks frames of a 16-byte header (magic, version, type, stream,
 // length) and data.
+//
+// A relay is dormant while its container is stopped: it wants no bridge, and
+// its clients wait, for at most LINK_WAKE_MS, while container_link_wants_wake
+// asks the platform to start the container. container_link_set_dormant(false)
+// opens their streams, and container_link_wake_failed closes them.
 
 enum {
     LINK_MAGIC = 0x3142524F,
@@ -26,6 +31,7 @@ enum {
     LINK_REPLY_LIMIT = 4 * 1024 * 1024,
     LINK_PING_MS = 15000,
     LINK_OPEN_MS = 10000,
+    LINK_WAKE_MS = 120000,
     LINK_LINGER_MS = 30000,
     LINK_WATCH_RETRY_MS = 5000,
 };
@@ -43,7 +49,7 @@ typedef struct {
 } LinkStream;
 
 typedef struct {
-    bool watcher, running, broken;
+    bool watcher, running, broken, dormant;
     StringBuilder incoming, outgoing;
     size_t written;
     LinkStream *streams;
@@ -286,7 +292,7 @@ static void link_frame(ContainerLink *link, uint16_t type, uint32_t id, const ch
 // Whether the link needs a bridge now. While the bridge runs and this is false,
 // the platform stops it and reports container_link_bridge_stopped.
 static bool container_link_bridge_wanted(const ContainerLink *link, int64_t now) {
-    if (link->broken) return false;
+    if (link->broken || link->dormant) return false;
     if (link->watcher) return link->running || now >= link->retry_at;
     for (size_t i = 0; i < link->stream_count; i++) {
         const LinkStream *stream = &link->streams[i];
@@ -322,6 +328,7 @@ static void container_link_bridge_stopped(ContainerLink *link, int64_t now) {
             link_remove_stream(link, stream);
             continue;
         }
+        if (link->dormant && !stream->sent_open) continue;
         stream->attached = stream->remote_open = false;
         stream->finished = true;
     }
@@ -378,9 +385,39 @@ static bool container_link_client_connected(ContainerLink *link, uint64_t client
     if (!grown) return false;
     link->streams = grown;
     LinkStream *stream = &link->streams[link->stream_count++];
-    *stream = (LinkStream){.client = client, .remote_open = true, .local_open = true, .deadline = now + LINK_OPEN_MS};
-    if (link->running && !link->broken) link_open(link, stream);
+    *stream = (LinkStream){.client = client, .remote_open = true, .local_open = true,
+                           .deadline = now + (link->dormant ? LINK_WAKE_MS : LINK_OPEN_MS)};
+    if (link->running && !link->broken && !link->dormant) link_open(link, stream);
     return true;
+}
+
+// Whether a relay's container is stopped. A dormant relay's clients wait for it
+// to wake; a relay that wakes opens their streams once its bridge runs.
+static void container_link_set_dormant(ContainerLink *link, bool dormant, int64_t now) {
+    if (link->watcher || link->dormant == dormant) return;
+    link->dormant = dormant;
+    for (size_t i = 0; i < link->stream_count; i++) {
+        LinkStream *stream = &link->streams[i];
+        if (stream->client && !stream->sent_open) stream->deadline = now + (dormant ? LINK_WAKE_MS : LINK_OPEN_MS);
+    }
+}
+
+// Whether a dormant relay has clients waiting for its container to start.
+static bool container_link_wants_wake(const ContainerLink *link) {
+    if (!link->dormant) return false;
+    for (size_t i = 0; i < link->stream_count; i++) {
+        const LinkStream *stream = &link->streams[i];
+        if (stream->client && !stream->sent_open && !stream->closing) return true;
+    }
+    return false;
+}
+
+// The container could not start: the clients waiting for it close.
+static void container_link_wake_failed(ContainerLink *link) {
+    for (size_t i = 0; i < link->stream_count; i++) {
+        LinkStream *stream = &link->streams[i];
+        if (stream->client && !stream->sent_open) stream->closing = true;
+    }
 }
 
 // Bytes a client sent. Bytes that arrive before the bridge runs wait for it.
@@ -455,6 +492,12 @@ static bool container_link_client_at(const ContainerLink *link, size_t index, Co
 // Handles the link's deadlines: pings, streams the bridge never opened, and the
 // watcher's next long-poll.
 static void container_link_tick(ContainerLink *link, int64_t now) {
+    if (link->dormant) {
+        for (size_t i = 0; i < link->stream_count; i++) {
+            LinkStream *stream = &link->streams[i];
+            if (stream->client && !stream->sent_open && now >= stream->deadline) stream->closing = true;
+        }
+    }
     if (!link->running || link->broken) return;
     if (now >= link->ping_at) {
         link->ping_at = now + LINK_PING_MS;
@@ -477,6 +520,12 @@ static void container_link_tick(ContainerLink *link, int64_t now) {
 // When the platform should call container_link_tick next.
 static int64_t container_link_wake_at(const ContainerLink *link) {
     int64_t wake = LINK_NEVER;
+    if (link->dormant) {
+        for (size_t i = 0; i < link->stream_count; i++) {
+            const LinkStream *stream = &link->streams[i];
+            if (stream->client && !stream->sent_open && !stream->closing && stream->deadline < wake) wake = stream->deadline;
+        }
+    }
     if (link->running && !link->broken) {
         wake = link->ping_at;
         bool clients = false, polling = false;

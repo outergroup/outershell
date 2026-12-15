@@ -5,6 +5,12 @@
 // ContainerCore/ContainerLink.inc does the protocol; this drives it with poll().
 // Request threads ask for links through a queue; only the reactor touches the
 // links themselves.
+//
+// A container's app relays sleep while it is stopped, and keep listening. When
+// a client connects to a sleeping relay, the reactor asks for the container to
+// start, and the relays wake once it has started and its apps' sockets exist.
+// The relay to the container's service manager never sleeps: Outer Shell uses
+// it while it starts the container.
 
 enum {
     LINK_MAX_LINKS = 256,
@@ -21,20 +27,27 @@ typedef struct {
     int listener;
     pid_t process;
     int input, output;
+    bool wake_requested;
     ContainerLink engine;
 } PosixLink;
 
 typedef struct {
-    enum { LINK_ADD_RELAY, LINK_WATCH, LINK_UNWATCH, LINK_STOP } kind;
+    enum { LINK_ADD_RELAY, LINK_WATCH, LINK_UNWATCH, LINK_STOP, LINK_SLEEP, LINK_WAKE, LINK_WAKE_FAILED } kind;
     char id[37];
     const PosixRuntime *runtime;
     char *runtime_name, *inner, *published;
     int listener;
+    bool dormant;
 } LinkCommand;
+
+// Starts a stopped container whose sleeping relays have clients waiting.
+static void posix_relays_wanted(const char *id);
 
 static pthread_mutex_t g_link_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char **g_link_served;
 static size_t g_link_served_count;
+static char **g_link_sleeping;
+static size_t g_link_sleeping_count;
 static LinkCommand *g_link_commands;
 static size_t g_link_command_count;
 static int g_link_wake[2] = {-1, -1};
@@ -66,35 +79,49 @@ static bool link_queue(LinkCommand command) {
     return ok;
 }
 
-static void link_set_served(const char *published, bool served) {
+// Adds published to, or removes it from, a list of paths guarded by g_link_mutex.
+static void link_set_listed(char ***list, size_t *count, const char *published, bool listed) {
     pthread_mutex_lock(&g_link_mutex);
-    for (size_t i = 0; i < g_link_served_count; i++)
-        if (!strcmp(g_link_served[i], published)) {
-            free(g_link_served[i]);
-            g_link_served[i--] = g_link_served[--g_link_served_count];
+    for (size_t i = 0; i < *count; i++)
+        if (!strcmp((*list)[i], published)) {
+            free((*list)[i]);
+            (*list)[i--] = (*list)[--*count];
         }
-    char **grown = served ? realloc(g_link_served, (g_link_served_count + 1) * sizeof(*grown)) : NULL;
+    char **grown = listed ? realloc(*list, (*count + 1) * sizeof(*grown)) : NULL;
     if (grown) {
-        g_link_served = grown;
-        g_link_served[g_link_served_count] = posix_copy(published);
-        if (g_link_served[g_link_served_count]) g_link_served_count++;
+        *list = grown;
+        (*list)[*count] = posix_copy(published);
+        if ((*list)[*count]) ++*count;
     }
     pthread_mutex_unlock(&g_link_mutex);
 }
 
-// Whether a host socket is served by a relay of this outershelld.
-static bool container_link_serves(const char *published) {
+static bool link_listed(char ***list, size_t *count, const char *published) {
     pthread_mutex_lock(&g_link_mutex);
-    bool served = false;
-    for (size_t i = 0; i < g_link_served_count; i++) served = served || !strcmp(g_link_served[i], published);
+    bool listed = false;
+    for (size_t i = 0; i < *count; i++) listed = listed || !strcmp((*list)[i], published);
     pthread_mutex_unlock(&g_link_mutex);
-    return served && posix_exists(published);
+    return listed;
 }
 
-// Serves published, a host socket, with a relay to inner in a running container.
-// Returns once the socket listens.
+static void link_set_served(const char *published, bool served) {
+    link_set_listed(&g_link_served, &g_link_served_count, published, served);
+    if (!served) link_set_listed(&g_link_sleeping, &g_link_sleeping_count, published, false);
+}
+
+static void link_set_sleeping(const char *published, bool sleeping) {
+    if (published) link_set_listed(&g_link_sleeping, &g_link_sleeping_count, published, sleeping);
+}
+
+// Whether a host socket is served by a relay of this outershelld.
+static bool container_link_serves(const char *published) {
+    return link_listed(&g_link_served, &g_link_served_count, published) && posix_exists(published);
+}
+
+// Serves published, a host socket, with a relay to inner in a container: a
+// running one, or when dormant, a stopped one. Returns once the socket listens.
 static bool container_link_relay(const char *id, const PosixRuntime *runtime, const char *runtime_name, const char *inner,
-                                 const char *published) {
+                                 const char *published, bool dormant) {
     int listener = posix_socket(true);
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     bool ok = listener >= 0 && strlen(published) < sizeof(address.sun_path);
@@ -107,7 +134,7 @@ static bool container_link_relay(const char *id, const PosixRuntime *runtime, co
         umask(previous);
     }
     LinkCommand command = {.kind = LINK_ADD_RELAY, .listener = listener, .runtime = runtime, .runtime_name = posix_copy(runtime_name),
-                           .inner = posix_copy(inner), .published = posix_copy(published)};
+                           .inner = posix_copy(inner), .published = posix_copy(published), .dormant = dormant};
     snprintf(command.id, sizeof(command.id), "%s", id);
     ok = ok && command.runtime_name && command.inner && command.published && link_queue(command);
     if (!ok) {
@@ -131,6 +158,32 @@ static void container_link_stop(const char *id) {
     LinkCommand command = {.kind = LINK_STOP, .listener = -1};
     snprintf(command.id, sizeof(command.id), "%s", id);
     link_queue(command);
+}
+
+// The container stopped: its relays keep listening, and its watcher closes.
+static void posix_relays_sleep(const char *id) {
+    LinkCommand command = {.kind = LINK_SLEEP, .listener = -1};
+    snprintf(command.id, sizeof(command.id), "%s", id);
+    link_queue(command);
+}
+
+// The container started, as runtime_name in runtime: its relays reach it there.
+static void posix_relays_wake(const char *id, const PosixRuntime *runtime, const char *runtime_name) {
+    LinkCommand command = {.kind = LINK_WAKE, .listener = -1, .runtime = runtime, .runtime_name = posix_copy(runtime_name)};
+    snprintf(command.id, sizeof(command.id), "%s", id);
+    if (!command.runtime_name || !link_queue(command)) free(command.runtime_name);
+}
+
+// The container could not start: clients waiting for it close.
+static void posix_relays_wake_failed(const char *id) {
+    LinkCommand command = {.kind = LINK_WAKE_FAILED, .listener = -1};
+    snprintf(command.id, sizeof(command.id), "%s", id);
+    link_queue(command);
+}
+
+// Whether a relay of this outershelld serves published while its container is stopped.
+static bool container_link_sleeping(const char *published) {
+    return link_listed(&g_link_sleeping, &g_link_sleeping_count, published);
 }
 
 static void link_stop_bridge(PosixLink *link) {
@@ -198,6 +251,10 @@ static void link_service(PosixLink *link) {
     ContainerLink *engine = &link->engine;
     int64_t now = posix_now_ms();
     container_link_tick(engine, now);
+    if (!link->wake_requested && container_link_wants_wake(engine)) {
+        link->wake_requested = true;
+        posix_relays_wanted(link->id);
+    }
     bool wanted = container_link_bridge_wanted(engine, now);
     if (link->process > 0 && !wanted) link_stop_bridge(link);
     else if (link->process <= 0 && wanted) link_start_bridge(link);
@@ -262,6 +319,7 @@ static PosixLink *link_new(const LinkCommand *command, bool watcher) {
     link->process = -1;
     link->input = link->output = -1;
     container_link_init(&link->engine, watcher);
+    container_link_set_dormant(&link->engine, command->dormant, posix_now_ms());
     g_links[g_link_count++] = link;
     return link;
 }
@@ -280,6 +338,35 @@ static void link_apply_commands(void) {
     pthread_mutex_unlock(&g_link_mutex);
     for (size_t c = 0; c < count; c++) {
         LinkCommand *command = &commands[c];
+        if (command->kind == LINK_SLEEP || command->kind == LINK_WAKE || command->kind == LINK_WAKE_FAILED) {
+            int64_t now = posix_now_ms();
+            for (size_t i = g_link_count; i-- > 0;) {
+                PosixLink *link = g_links[i];
+                if (strcmp(link->id, command->id)) continue;
+                if (link->engine.watcher) {
+                    if (command->kind == LINK_SLEEP) link_remove(i);
+                    continue;
+                }
+                if (!strcmp(link->inner, container_link_api_socket)) continue;
+                link->wake_requested = false;
+                if (command->kind == LINK_SLEEP) {
+                    container_link_set_dormant(&link->engine, true, now);
+                    link_set_sleeping(link->published, true);
+                } else if (command->kind == LINK_WAKE) {
+                    if (link->engine.dormant && command->runtime_name && strcmp(link->runtime_name, command->runtime_name)) {
+                        char *name = posix_copy(command->runtime_name);
+                        if (name) { free(link->runtime_name); link->runtime_name = name; }
+                    }
+                    if (link->engine.dormant && command->runtime) link->runtime = command->runtime;
+                    container_link_set_dormant(&link->engine, false, now);
+                    link_set_sleeping(link->published, false);
+                } else {
+                    container_link_wake_failed(&link->engine);
+                }
+            }
+            free(command->runtime_name); free(command->inner); free(command->published);
+            continue;
+        }
         bool keep_watcher = false;
         for (size_t i = g_link_count; i-- > 0;) {
             PosixLink *link = g_links[i];
@@ -301,6 +388,7 @@ static void link_apply_commands(void) {
             if (link) {
                 command->listener = -1;
                 link_set_served(command->published, true);
+                link_set_sleeping(command->published, command->dormant);
             }
             else { close(command->listener); unlink(command->published); }
         } else if (command->kind == LINK_WATCH && !keep_watcher) {

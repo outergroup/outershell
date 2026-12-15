@@ -146,6 +146,40 @@ static ContainerRow *container_reconnect_rebuilt(ContainerRuntime runtime, const
     return NULL;
 }
 
+// Remembers a running container's apps, without their icons, so that its pipes
+// can be served while it is stopped, after Outer Shell restarts.
+static void container_remember_apps(Wsl *w, Distribution *d, const OrwvValue *apps) {
+    if (!d->managed) return;
+    OrwvValue *remembered = orwv_array();
+    for (size_t i = 0; i < orwv_count(apps); i++) {
+        OrwvValue *app = container_copy(orwv_array_at(apps, i));
+        orwv_dictionary_remove(app, "iconData");
+        container_set_flag(app, "isRunning", false);
+        orwv_array_append(remembered, app);
+    }
+    OrwvValue *state = w->platform->state(w->platform->context, d->id);
+    if (container_values_equal(orwv_dictionary_get(state, "cachedApps"), remembered)) orwv_free(remembered);
+    else w->platform->set_state(w->platform->context, d->id, "cachedApps", remembered);
+    orwv_free(state);
+}
+
+// Serves the pipes of a stopped container that Outer Shell manages, from the
+// apps it last had, so that a connection to one starts it. Call with gate held.
+static void container_serve_remembered(Wsl *w, Distribution *d) {
+    if (!d->managed || d->apps) return;
+    OrwvValue *state = w->platform->state(w->platform->context, d->id);
+    const OrwvValue *apps = orwv_dictionary_get(state, "cachedApps");
+    for (size_t i = 0; i < orwv_count(apps); i++) {
+        const OrwvValue *app = orwv_array_at(apps, i);
+        char *socket = container_string(app, "socketPath"), *scope = container_string(app, "serviceScope");
+        if (socket && socket[0] == '/') publish(d, socket, scope && !strcmp(scope, "system"));
+        free(socket);
+        free(scope);
+    }
+    if (orwv_count(apps)) d->apps = container_copy(apps);
+    orwv_free(state);
+}
+
 static void discover_containers(Wsl *w, ContainerRuntime runtime) {
     const char *args[] = {runtime == RUNTIME_DOCKER ? "ps" : "list", "--all", "--no-trunc", "--format", runtime == RUNTIME_DOCKER ? "{{json .}}" : "json", NULL};
     StringBuilder output = {0};
@@ -231,10 +265,12 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
             }
             d->present = true;
             d->running = !strcmp(state, "running");
+            if (!d->running) container_serve_remembered(w, d);
             LeaveCriticalSection(&w->gate);
             if (d->running) {
                 OrwvValue *apps = app_list(d);
                 if (apps) {
+                    container_remember_apps(w, d, apps);
                     EnterCriticalSection(&w->gate);
                     orwv_free(d->apps);
                     d->apps = apps;
@@ -262,6 +298,7 @@ static void discover_containers(Wsl *w, ContainerRuntime runtime) {
         d->runtime_id = win_strdup("");
         d->present = true;
         d->running = false;
+        container_serve_remembered(w, d);
     }
     for (Distribution *d = w->distributions; d; d = d->next) {
         if (d->container != runtime || container_busy(w->platform, d->id)) continue;

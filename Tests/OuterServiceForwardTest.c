@@ -72,7 +72,8 @@ static char pattern(size_t index) {
 }
 
 // Answers one HTTP request: / with "ready", /big with a large body, /echo with
-// what it was sent, and /exit by exiting the server with a failure.
+// what it was sent, /exit by exiting the server with a failure, and /quit by
+// exiting it cleanly.
 static void *answer(void *argument) {
     int fd = (int)(intptr_t)argument;
     char request[65536];
@@ -85,6 +86,7 @@ static void *answer(void *argument) {
     }
     char header[256];
     if (!strncmp(request, "GET /exit ", 10)) exit(1);
+    if (!strncmp(request, "GET /quit ", 10)) exit(0);
     if (!strncmp(request, "GET /big ", 9)) {
         char *body = malloc(big_length);
         for (size_t i = 0; i < big_length; i++) body[i] = pattern(i);
@@ -210,6 +212,10 @@ static bool service_running(void *id) {
     return outer_service_manager_status(manager, id, &status) && status.running;
 }
 
+static bool service_not_running(void *id) {
+    return !service_running(id);
+}
+
 static bool write_file(const char *path, const char *contents) {
     FILE *file = fopen(path, "w");
     if (!file) return false;
@@ -251,11 +257,15 @@ int main(int argc, char **argv) {
         return 2;
     }
     char services[4096], forward[4096], echo_http[4096], echo_connect[4096], unix_server[4096], contents[16384];
+    char lazy[4096], lazy_unix[4096], lazy_unix_server[4096];
     snprintf(services, sizeof(services), "%s/services", argv[1]);
     snprintf(forward, sizeof(forward), "%s/run/forward.sock", argv[1]);
     snprintf(echo_http, sizeof(echo_http), "%s/run/echo-http.sock", argv[1]);
     snprintf(echo_connect, sizeof(echo_connect), "%s/run/echo-connect.sock", argv[1]);
     snprintf(unix_server, sizeof(unix_server), "%s/unix-server.sock", argv[1]);
+    snprintf(lazy, sizeof(lazy), "%s/run/lazy.sock", argv[1]);
+    snprintf(lazy_unix, sizeof(lazy_unix), "%s/run/lazy-unix.sock", argv[1]);
+    snprintf(lazy_unix_server, sizeof(lazy_unix_server), "%s/lazy-unix-server.sock", argv[1]);
     mkdir(argv[1], 0755);
     mkdir(services, 0755);
     int base = 20000 + (int)(getpid() % 20000);
@@ -277,8 +287,8 @@ int main(int argc, char **argv) {
     OuterServiceStatus status = {0};
     EXPECT(outer_service_manager_status(manager, "slow", &status) && !status.running && status.state &&
            !strcmp(status.state, "starting"));
-    EXPECT(!exists(forward));
-    EXPECT(wait_for(socket_exists, forward, 5000) && service_running("slow"));
+    EXPECT(exists(forward));
+    EXPECT(wait_for(service_running, "slow", 5000));
     struct stat mode;
     EXPECT(lstat(forward, &mode) == 0 && S_ISSOCK(mode.st_mode) && (mode.st_mode & 0777) == 0600);
     size_t length = 0;
@@ -308,14 +318,12 @@ int main(int argc, char **argv) {
     int left_open = connect_unix(forward);
     response = exchange(forward, "GET /exit HTTP/1.1\r\nHost: x\r\n\r\n", 31, &length);
     free(response);
-    EXPECT(wait_for(socket_gone, forward, 3000));
     char ended;
     EXPECT(left_open >= 0 && read(left_open, &ended, 1) <= 0);
     if (left_open >= 0) close(left_open);
-    EXPECT(!service_running("slow"));
-    pause_milliseconds(400);
-    EXPECT(!exists(forward));
-    EXPECT(wait_for(socket_exists, forward, 5000) && service_running("slow"));
+    EXPECT(wait_for(service_not_running, "slow", 1000));
+    EXPECT(exists(forward));
+    EXPECT(wait_for(service_running, "slow", 5000));
     response = exchange(forward, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27, &length);
     EXPECT(response && strstr(response, "ready"));
     free(response);
@@ -330,11 +338,11 @@ int main(int argc, char **argv) {
              "TcpPort=%d\nForwardSocket=%s\nReady=connect\n",
              argv[0], base + 2, base + 2, echo_connect);
     EXPECT(load(services, "echo-connect", contents));
-    EXPECT(wait_for(socket_exists, echo_connect, 5000) && service_running("echo-connect"));
+    EXPECT(exists(echo_connect) && wait_for(service_running, "echo-connect", 5000));
     response = exchange(echo_connect, "no http here", 12, &length);
     EXPECT(response && length == 12 && !memcmp(response, "no http here", 12));
     free(response);
-    EXPECT(!exists(echo_http) && !service_running("echo-http"));
+    EXPECT(exists(echo_http) && !service_running("echo-http"));
 
     snprintf(contents, sizeof(contents),
              "[Service]\nFormat=1\nExecutable=%s\nArgument=--slow-unix-http\nArgument=%s\nArgument=1200\n"
@@ -344,17 +352,61 @@ int main(int argc, char **argv) {
     EXPECT(wait_for(socket_exists, unix_server, 3000) && !service_running("unix"));
     EXPECT(wait_for(service_running, "unix", 5000));
 
+    // Manual services with a ForwardSocket start on their first connection, which
+    // waits until the server is ready.
+    snprintf(contents, sizeof(contents),
+             "[Service]\nFormat=1\nExecutable=%s\nArgument=--slow-http\nArgument=%d\nArgument=800\n"
+             "Start=manual\nRestart=on-failure\nStopTimeoutMilliseconds=500\nTcpPort=%d\nForwardSocket=%s\n",
+             argv[0], base + 3, base + 3, lazy);
+    EXPECT(load(services, "lazy", contents));
+    pause_milliseconds(300);
+    EXPECT(exists(lazy) && outer_service_manager_status(manager, "lazy", &status) && !status.running && status.available &&
+           status.state && !strcmp(status.state, "stopped"));
+    response = exchange(lazy, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27, &length);
+    EXPECT(response && strstr(response, "ready"));
+    free(response);
+    EXPECT(service_running("lazy"));
+    response = exchange(lazy, "GET /quit HTTP/1.1\r\nHost: x\r\n\r\n", 31, &length);
+    free(response);
+    pause_milliseconds(600);
+    EXPECT(outer_service_manager_status(manager, "lazy", &status) && !status.running && !status.failed &&
+           status.state && !strcmp(status.state, "stopped") && exists(lazy));
+    response = exchange(lazy, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27, &length);
+    EXPECT(response && strstr(response, "ready"));
+    free(response);
+
+    snprintf(contents, sizeof(contents),
+             "[Service]\nFormat=1\nExecutable=%s\nArgument=--slow-unix-http\nArgument=%s\nArgument=600\n"
+             "Start=manual\nStopTimeoutMilliseconds=500\nReadySocket=%s\nForwardSocket=%s\n",
+             argv[0], lazy_unix_server, lazy_unix_server, lazy_unix);
+    EXPECT(load(services, "lazy-unix", contents));
+    EXPECT(exists(lazy_unix) && !exists(lazy_unix_server) && !service_running("lazy-unix"));
+    response = exchange(lazy_unix, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27, &length);
+    EXPECT(response && strstr(response, "ready"));
+    free(response);
+    EXPECT(service_running("lazy-unix"));
+    EXPECT(outer_service_manager_operate(manager, "lazy-unix", "stop", error, sizeof(error)));
+    EXPECT(wait_for(socket_exists, lazy_unix, 2000) && !service_running("lazy-unix"));
+    pause_milliseconds(700);
+    response = exchange(lazy_unix, "GET / HTTP/1.1\r\nHost: x\r\n\r\n", 27, &length);
+    EXPECT(response && strstr(response, "ready"));
+    free(response);
+
     char bad[4096];
     snprintf(bad, sizeof(bad), "%s/bad.outerservice", services);
     write_file(bad, "[Service]\nFormat=1\nExecutable=/bin/true\nTcpPort=80\n");
     EXPECT(!outer_service_manager_load_service(manager, "bad", error, sizeof(error)) && strstr(error, "ForwardSocket"));
+    write_file(bad, "[Service]\nFormat=1\nExecutable=/bin/true\nForwardSocket=/tmp/x.sock\n");
+    EXPECT(!outer_service_manager_load_service(manager, "bad", error, sizeof(error)) && strstr(error, "ReadySocket"));
+    write_file(bad, "[Service]\nFormat=1\nExecutable=/bin/true\nForwardSocket=/tmp/x.sock\nReadySocket=/tmp/x.sock\n");
+    EXPECT(!outer_service_manager_load_service(manager, "bad", error, sizeof(error)) && strstr(error, "different"));
     write_file(bad, "[Service]\nFormat=1\nExecutable=/bin/true\nReady=maybe\n");
     EXPECT(!outer_service_manager_load_service(manager, "bad", error, sizeof(error)));
     unlink(bad);
 
     EXPECT(outer_service_manager_unload_service(manager, "slow", error, sizeof(error)) && !exists(forward));
     outer_service_manager_destroy(manager);
-    EXPECT(!exists(echo_connect));
+    EXPECT(!exists(echo_connect) && !exists(lazy) && !exists(lazy_unix));
     if (failures) {
         fprintf(stderr, "%d forwarding checks failed\n", failures);
         return 1;

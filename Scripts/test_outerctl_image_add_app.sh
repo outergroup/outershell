@@ -25,9 +25,14 @@ grep -Fx 'Start=manual' "${native_service}"
 grep -Fx 'Executable=/opt/venvs/default/bin/jupyter-lab' "${native_service}"
 grep -Fx 'Argument=--ServerApp.sock=/run/user/0/org.outershell.image.jupyter-work' "${native_service}"
 grep -Fx 'ReadySocket=/run/user/0/org.outershell.image.jupyter-work' "${native_service}"
+grep -Fx 'ForwardSocket=/run/user/0/outershell/org.outershell.image.jupyter-work' "${native_service}"
 grep -Fx 'Ready=http' "${native_service}"
 grep -Fx -- 'Argument=/lab' "${native_registration}"
-grep -Fx -- 'Argument=/run/user/0/org.outershell.image.jupyter-work' "${native_registration}"
+grep -Fx -- 'Argument=/run/user/0/outershell/org.outershell.image.jupyter-work' "${native_registration}"
+if grep -Fx -- 'Argument=/run/user/0/org.outershell.image.jupyter-work' "${native_registration}"; then
+    echo "error: the endpoint was recorded at the server's own socket instead of the forwarded one" >&2
+    exit 1
+fi
 test -d "${native_root}/work"
 test ! -e "${native_root}/etc/outershell/apps.d"
 
@@ -43,7 +48,7 @@ grep -Fx 'Executable=/usr/lib/rstudio-server/bin/rserver' "${tcp_service}"
 grep -Fx 'Argument=--server-daemonize=0' "${tcp_service}"
 grep -Fx 'Start=manual' "${tcp_service}"
 grep -Fx 'TcpPort=8787' "${tcp_service}"
-grep -Fx 'ForwardSocket=/run/user/0/org.outershell.image.rstudio' "${tcp_service}"
+grep -Fx 'ForwardSocket=/run/user/0/outershell/org.outershell.image.rstudio' "${tcp_service}"
 grep -Fx 'Ready=http' "${tcp_service}"
 grep -Fx 'EnvironmentPolicy=inherit' "${tcp_service}"
 if grep -E '^Environment=PATH=|^EnvironmentPolicy=clean' "${tcp_service}"; then
@@ -90,7 +95,7 @@ named_service="${named_root}/var/lib/outershell/services/notebook.outerservice"
 named_registration="${named_root}/etc/outershell/registrations.d/notebook.outerregistration"
 grep -Fx 'Name=Notebook 2' "${named_service}"
 grep -Fx 'TcpPort=8888' "${named_service}"
-grep -Fx 'ForwardSocket=/run/user/0/notebook' "${named_service}"
+grep -Fx 'ForwardSocket=/run/user/0/outershell/notebook' "${named_service}"
 grep -Fx 'Start=eager' "${named_service}"
 grep -Fx 'Ready=connect' "${named_service}"
 [ "$(grep -c '^\[Command\]$' "${named_registration}")" -eq 6 ]
@@ -186,7 +191,7 @@ short backend upsert --backend my-app -- /usr/bin/python3 -m http.server 8000 --
 short endpoint upsert --backend my-app --name "My App" --port 8000
 short_registration="${short_root}/etc/outershell/registrations.d/my-app.outerregistration"
 grep -Fx 'Argument=my-app:main' "${short_registration}"
-grep -Fx 'ForwardSocket=/run/user/0/my-app' "${short_root}/var/lib/outershell/services/my-app.outerservice"
+grep -Fx 'ForwardSocket=/run/user/0/outershell/my-app' "${short_root}/var/lib/outershell/services/my-app.outerservice"
 if short endpoint upsert --backend my-app --port 8000 2>/dev/null; then
     echo "error: an endpoint with no name, of a backend with no name, was accepted" >&2
     exit 1

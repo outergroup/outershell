@@ -149,9 +149,17 @@ static void posix_platform_links_stop(void *context, const char *id) {
     posix_stop_relays(id);
 }
 
+static void posix_platform_links_sleep(void *context, const char *id) {
+    (void)context;
+    posix_relays_sleep(id);
+}
+
 static void posix_platform_started(void *context, const ContainerRecord *record) {
     (void)context;
+    char name[80];
     posix_assign_addresses_after_start(record);
+    posix_wait_for_app_sockets(record);
+    posix_relays_wake(record->id, posix_record_runtime(record), posix_container_name(record, name));
 }
 
 // Tells a container the address of an app before it starts.
@@ -436,6 +444,7 @@ static const ContainerPlatform posix_platform_value = {
     .remove_image = posix_platform_remove_image,
     .prune = posix_platform_prune,
     .links_stop = posix_platform_links_stop,
+    .links_sleep = posix_platform_links_sleep,
     .started = posix_platform_started,
     .prepare_app = posix_platform_prepare_app,
     .background = posix_platform_background,

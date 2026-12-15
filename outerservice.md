@@ -71,7 +71,7 @@ Backlog=64
 | `Essential` | Shut down the internal manager if this service exits permanently | `false` |
 | `NeedsAddress` | Don't start until the service's app address is known | `false` |
 | `TcpPort` | The server listens on `127.0.0.1:TcpPort`; requires `ForwardSocket` | none |
-| `ForwardSocket` | Absolute Unix socket path at which `outershelld` serves `TcpPort`, mode `0600` | none |
+| `ForwardSocket` | Absolute Unix socket path at which `outershelld` serves the server's `TcpPort` or `ReadySocket`, mode `0600`; requires one of them | none |
 | `ReadySocket` | The server's own Unix socket, checked for readiness | none |
 | `Ready` | `http` or `connect` | `http` |
 
@@ -80,10 +80,17 @@ is ready. With `Ready=http` (the default), `outershelld` sends `GET /` with
 `Connection: close` every quarter second while the server runs, and the server is
 ready when it answers with an HTTP status line, whatever the status. With
 `Ready=connect`, it is ready once it accepts a connection. Until then the service
-reports `starting`. Once a `TcpPort` server is ready, `outershelld` creates
-`ForwardSocket` and joins each connection to it to a new connection to the
-server's port; when the server exits or stops, it closes those connections and
-removes the socket.
+reports `starting`.
+
+`ForwardSocket` listens for as long as the service is loaded, whether or not its
+server runs. A connection to it starts a stopped server, with any `Start` mode,
+after the restart delay if the last start failed. The connection waits until the
+server is ready, for at most two minutes, and is then joined to a new connection
+to the server's `TcpPort` or `ReadySocket`. When the server exits or stops,
+`outershelld` closes the connections it joined, and the next connection starts
+the server again. So a server may exit cleanly when it has been idle for a while,
+and its socket keeps working. `ForwardSocket` and `ReadySocket` must be different
+paths. A service with a `ForwardSocket` reports `available` while it is stopped.
 
 Every service also receives `OUTERSHELLD_API_SOCKET` and, when its backend has
 app endpoints on Unix sockets, the browser addresses Outer Loop uses for them:
@@ -149,11 +156,11 @@ variables (`HOME`, `USER`, `LOGNAME`, `XDG_RUNTIME_DIR`,
 before this have `EnvironmentPolicy=clean`, and keep it until they are rebuilt.
 
 An endpoint's `--port PORT` adds `TcpPort` and `ForwardSocket` to the
-backend's service file, and `outershelld` serves the port at the endpoint's
-Unix socket, `/run/user/0/BACKEND`, itself; the endpoint is recorded with that
-`--socket-path`. An endpoint's `--socket-path` adds `ReadySocket`. The
-backend's `--ready connect` writes `Ready=connect`.
+backend's service file, and an endpoint's `--socket-path PATH` adds
+`ReadySocket=PATH` and `ForwardSocket`. Either way, `ForwardSocket` is
+`/run/user/0/outershell/BACKEND`, and the endpoint is recorded with that
+`--socket-path`. The backend's `--ready connect` writes `Ready=connect`.
 
 The internal manager is intentionally not used on a working launchd/systemd host. The same registry remains compatible across all three managers.
 
-Image apps default to `Start=manual`: they are registered at container boot and start when opened through Outer Shell. Use `--start eager` with `outerctl image backend upsert` for an app that should start with the container. Rebuild existing images to regenerate their service definitions with the new default.
+Image apps default to `Start=manual`: they are registered at container boot, and their endpoints' sockets start them on the first connection. Use `--start eager` with `outerctl image backend upsert` for an app that should start with the container. Rebuild existing images to regenerate their service definitions.

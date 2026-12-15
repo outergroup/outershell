@@ -136,6 +136,9 @@ struct ContainerPlatform {
 
     // Closes the relays and watcher of a container.
     void (*links_stop)(void *context, const char *id);
+    // Optional. The container stopped: its relays keep listening, and start it
+    // when a client connects. Without it, links_stop.
+    void (*links_sleep)(void *context, const char *id);
     // A container started: tells it its apps' addresses.
     void (*started)(void *context, const ContainerRecord *record);
     // Optional. Before an app starts.
@@ -221,6 +224,11 @@ static bool container_record(const ContainerPlatform *platform, const char *id, 
 static bool container_require_managed(const ContainerRecord *record, ContainerError *error) {
     return container_owns(record) ||
            container_fail(error, "This container is managed outside Outer Shell. Its Dockerfile and runtime cannot be changed here.");
+}
+
+static void container_links_sleep(const ContainerPlatform *platform, const char *id) {
+    if (platform->links_sleep) platform->links_sleep(platform->context, id);
+    else platform->links_stop(platform->context, id);
 }
 
 static const char *container_record_name(const ContainerPlatform *platform, const ContainerRecord *record, char name[80]) {
@@ -460,7 +468,7 @@ static void container_rebuild_now(const ContainerPlatform *platform, const char 
         if (target) {
             subject.cpus = container_runnable_cpus(platform, target, record.cpus);
             subject.memory_mb = container_runnable_memory(platform, target, record.memory_mb);
-            platform->links_stop(platform->context, record.id);
+            container_links_sleep(platform, record.id);
         }
         char *log = subject.directory ? container_join(&host, subject.directory, "build.log") : NULL;
         if (log && hosts) host.remove_file(host.context, log);
@@ -477,7 +485,7 @@ static void container_rebuild_now(const ContainerPlatform *platform, const char 
             free(output.data);
         }
         free(log);
-        if (result.replaced) platform->links_stop(platform->context, record.id);
+        if (result.replaced) container_links_sleep(platform, record.id);
         if (hosts) container_platform_host_free(platform, &host);
         if (previous_ready) container_platform_host_free(platform, &previous_host);
         container_subject_free(&subject);
@@ -920,7 +928,7 @@ static bool container_operation_start(const ContainerPlatform *platform, const C
     StringBuilder output = {0}, detail = {0};
     bool ok = container_run(&host, arguments, &output) ||
               container_fail_text(error, output.data ? output.data : "", output.length);
-    if (ok && !strcmp(verb, "restart")) platform->links_stop(platform->context, record->id);
+    if (ok && !strcmp(verb, "restart")) container_links_sleep(platform, record->id);
     if (ok && host.check_started && !host.check_started(host.context, container_record_name(platform, record, name), &detail))
         ok = container_fail_text(error, detail.data ? detail.data : "", detail.length);
     container_platform_host_free(platform, &host);
@@ -940,7 +948,7 @@ static bool container_operation_stop(const ContainerPlatform *platform, const Co
     StringBuilder output = {0};
     bool ok = container_run(&host, host.supports_stop_timeout ? stop : plain, &output) ||
               container_fail_text(error, output.data ? output.data : "", output.length);
-    platform->links_stop(platform->context, record->id);
+    container_links_sleep(platform, record->id);
     container_platform_host_free(platform, &host);
     free(output.data);
     return ok;
@@ -982,7 +990,7 @@ static bool container_copy_persistent_data(const ContainerPlatform *platform, co
     if (ok && running) {
         ok = container_command(&host, "stop", NULL, container_record_name(platform, &source, name)) ||
              container_fail(error, "Could not stop the source container to copy its data.");
-        platform->links_stop(platform->context, source.id);
+        container_links_sleep(platform, source.id);
     }
     ContainerRecord target = {.provider_id = source.provider_id};
     snprintf(target.id, sizeof(target.id), "%s", id);

@@ -2418,8 +2418,36 @@ void imageServiceName(const char *backend, char path[PATH_MAX]) {
     snprintf(path, PATH_MAX, "%s/%s.outerservice", kImageServicesDirectory, backend);
 }
 
-void imageForwardSocket(const char *backend, char path[108]) {
+// The socket that outershelld serves for a backend's endpoint: it starts the
+// server on the first connection, and joins connections to it once it's ready.
+bool imageForwardSocket(const char *backend, char path[108]) {
+    return snprintf(path, 108, "/run/user/0/outershell/%s", backend) < 108;
+}
+
+// The socket that add-endpoint tells a server to listen on.
+void imageServerSocket(const char *backend, char path[108]) {
     snprintf(path, 108, "/run/user/0/%s", backend);
+}
+
+// Records an endpoint at the backend's forwarded socket, in place of its --port or --socket-path.
+bool recordForwardedEndpoint(RecordedCommand &recorded, const char *option, const char *forward) {
+    RecordedCommand record;
+    const size_t optionLength = strlen(option);
+    bool ok = true;
+    for (int index = 0; ok && index < recorded.count; index += 1) {
+        const char *argument = recorded.arguments[index];
+        if (strcmp(argument, option) == 0 && index + 1 < recorded.count) {
+            ok = appendRecordedArgument(record, "--socket-path") && appendRecordedArgument(record, forward);
+            index += 1;
+        } else if (strncmp(argument, option, optionLength) == 0 && argument[optionLength] == '=') {
+            ok = appendRecordedArgument(record, "--socket-path") && appendRecordedArgument(record, forward);
+        } else {
+            ok = appendRecordedArgument(record, argument);
+        }
+    }
+    clearRecordedCommand(recorded);
+    recorded = record;
+    return ok;
 }
 
 // The lines of a service file that its endpoints added: kept when the server is declared again.
@@ -2605,28 +2633,27 @@ int handleImageEndpointUpsert(ImageCommand &command) {
             fprintf(stderr, "The server of %s already provides port %s. A backend's server provides one port.\n", backend, existing);
             return 1;
         }
-        imageForwardSocket(backend, forward);
+        if (!imageForwardSocket(backend, forward)) {
+            fprintf(stderr, "The backend ID %s is too long for an endpoint socket path.\n", backend);
+            return 1;
+        }
         const char *keys[] = {"TcpPort", "ForwardSocket"};
         const char *values[] = {port, forward};
-        ok = setServiceKeys(hostServicePath, keys, values, 2);
-        RecordedCommand record;
-        for (int index = 0; ok && index < command.record.count; index += 1) {
-            if (strcmp(command.record.arguments[index], "--port") == 0 && index + 1 < command.record.count) {
-                ok = appendRecordedArgument(record, "--socket-path") && appendRecordedArgument(record, forward);
-                index += 1;
-            } else if (strncmp(command.record.arguments[index], "--port=", 7) == 0) {
-                ok = appendRecordedArgument(record, "--socket-path") && appendRecordedArgument(record, forward);
-            } else {
-                ok = appendRecordedArgument(record, command.record.arguments[index]);
-            }
-        }
-        clearRecordedCommand(command.record);
-        command.record = record;
+        ok = setServiceKeys(hostServicePath, keys, values, 2) && recordForwardedEndpoint(command.record, "--port", forward);
     } else if (hasService && command.request.socketPath[0] &&
                !readServiceKey(hostServicePath, "TcpPort", existing, sizeof(existing))) {
-        const char *keys[] = {"ReadySocket"};
-        const char *values[] = {command.request.socketPath};
-        ok = setServiceKeys(hostServicePath, keys, values, 1);
+        if (!imageForwardSocket(backend, forward)) {
+            fprintf(stderr, "The backend ID %s is too long for an endpoint socket path.\n", backend);
+            return 1;
+        }
+        if (strcmp(command.request.socketPath, forward) == 0) {
+            fprintf(stderr, "%s is where Outer Shell serves the endpoint. Have the server listen on another socket.\n", forward);
+            return 1;
+        }
+        const char *keys[] = {"ReadySocket", "ForwardSocket"};
+        const char *values[] = {command.request.socketPath, forward};
+        ok = setServiceKeys(hostServicePath, keys, values, 2) &&
+             recordForwardedEndpoint(command.record, "--socket-path", forward);
     }
     ok = ok && recordImageCommand(command.root, backend, command.record);
     if (!ok) {
@@ -2648,9 +2675,11 @@ void printImageCommandUsage(FILE *stream) {
           "  --start manual|eager       Start when an endpoint is opened, or with the container (default: manual)\n"
           "  --ready http|connect       When the server is ready (default: http)\n"
           "  --needs-address            Don't start until OUTERSHELL_APP_ORIGINS is known\n"
-          "endpoint upsert --port PORT serves the server's loopback port at the endpoint's\n"
-          "Unix socket once the server is ready. --endpoint-id defaults to BACKEND:main, and\n"
-          "the endpoint's --name to its backend's.\n",
+          "endpoint upsert --port PORT or --socket-path PATH records the endpoint at\n"
+          "/run/user/0/outershell/BACKEND, which Outer Shell serves from the time the\n"
+          "container starts: a connection starts the server and reaches its port or\n"
+          "socket once it is ready. --endpoint-id defaults to BACKEND:main, and the\n"
+          "endpoint's --name to its backend's.\n",
           stream);
 }
 
@@ -2758,7 +2787,7 @@ int handleImageAddApp(int argc, char *argv[]) {
     char backend[96], endpoint[112], socketPath[108], socketArgument[256], port[16];
     snprintf(backend, sizeof(backend), "org.outershell.image.%s", request.id);
     snprintf(endpoint, sizeof(endpoint), "%s:main", backend);
-    imageForwardSocket(backend, socketPath);
+    imageServerSocket(backend, socketPath);
     snprintf(socketArgument, sizeof(socketArgument), "%s=%s", request.socketArgument, socketPath);
     snprintf(port, sizeof(port), "%u", request.tcpPort);
     const char *backendArguments[300] = {argv[0], "image", "backend", "upsert", "--backend", backend, "--name",
