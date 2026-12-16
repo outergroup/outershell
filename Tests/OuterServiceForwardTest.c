@@ -76,7 +76,7 @@ static char pattern(size_t index) {
 // exiting it cleanly.
 static void *answer(void *argument) {
     int fd = (int)(intptr_t)argument;
-    char request[65536];
+    char request[65536] = {0};
     size_t length = 0;
     while (length < sizeof(request) - 1 && !strstr(request, "\r\n\r\n")) {
         ssize_t count = read(fd, request + length, sizeof(request) - 1 - length);
